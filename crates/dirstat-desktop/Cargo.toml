@@ -1,0 +1,16 @@
+[package]
+name = "dirstat-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+desktop = ["dep:tao", "dep:wry"]
+
+[dependencies]
+dirstat-core = { path = "../dirstat-core" }
+dirstat-server = { path = "../dirstat-server" }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "signal"] }
+tao = { version = "0.38", optional = true }
+wry = { version = "0.58", optional = true }

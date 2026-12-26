@@ -1,0 +1,18 @@
+[package]
+name = "finderstat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "finderstat"
+path = "src/main.rs"
+
+[features]
+default = ["desktop"]
+desktop = ["dirstat-desktop/desktop"]
+
+[dependencies]
+clap.workspace = true
+dirstat-core = { path = "../../crates/dirstat-core" }
+dirstat-desktop = { path = "../../crates/dirstat-desktop" }

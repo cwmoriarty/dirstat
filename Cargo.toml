@@ -3,6 +3,10 @@ resolver = "2"
 members = [
     "crates/dirstat-core",
     "crates/dirstat-server",
+    "crates/dirstat-desktop",
+    "apps/syndirstat",
+    "apps/lindirstat",
+    "apps/finderstat",
 ]
 
 [workspace.package]

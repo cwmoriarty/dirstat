@@ -1,0 +1,15 @@
+[package]
+name = "syndirstat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "syndirstat"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+dirstat-core = { path = "../../crates/dirstat-core" }
+dirstat-server = { path = "../../crates/dirstat-server" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
