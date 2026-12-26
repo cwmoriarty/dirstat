@@ -1,0 +1,105 @@
+pub mod alerts;
+pub mod auth;
+pub mod media;
+pub mod scheduler;
+pub mod server;
+pub mod watcher;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use dirstat_core::db::Database;
+use dirstat_core::platform::RealPlatform;
+use dirstat_core::product::ProductKind;
+use dirstat_core::scanner::Scanner;
+use tokio::net::TcpListener;
+use tokio::sync::{oneshot, watch};
+use tokio::task::JoinHandle;
+
+use crate::server::{AppState, build_router};
+use crate::watcher::FsWatcher;
+
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub product: ProductKind,
+    pub host: String,
+    pub port: u16,
+    pub data_dir: PathBuf,
+    pub web_dir: Option<PathBuf>,
+    pub launch_token: Option<String>,
+    pub allow_unauth_localhost: bool,
+}
+
+pub struct BoundServer {
+    pub addr: SocketAddr,
+    pub shutdown_tx: oneshot::Sender<()>,
+    pub handle: JoinHandle<Result<(), String>>,
+}
+
+/// Generates a cryptographically random 256-bit hex token for desktop loopback sessions.
+pub fn generate_launch_token() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| format!("failed to generate launch token: {e}"))?;
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+/// Starts the shared `dirstat-server` Axum HTTP + SSE + Media server bound to `cfg.host:cfg.port`.
+pub async fn start_server(cfg: ServerConfig) -> Result<BoundServer, String> {
+    let db = Arc::new(Database::new(&cfg.data_dir).map_err(|e| {
+        format!(
+            "failed to initialize database at {}: {e}",
+            cfg.data_dir.display()
+        )
+    })?);
+    let scanner = Arc::new(Scanner::new(Arc::new(RealPlatform)));
+    let watcher = Some(FsWatcher::start(Arc::clone(&db)));
+    let version = env!("CARGO_PKG_VERSION").to_string();
+
+    let state = AppState::with_product_and_desktop_token(
+        Arc::clone(&db),
+        scanner,
+        watcher,
+        cfg.web_dir,
+        cfg.product,
+        cfg.launch_token,
+        version,
+    );
+
+    let (sched_tx, sched_rx) = watch::channel(false);
+    state.start_scheduler(sched_rx);
+
+    let app = build_router(state);
+    let bind_addr = format!("{}:{}", cfg.host, cfg.port);
+    let listener = TcpListener::bind(&bind_addr)
+        .await
+        .map_err(|e| format!("failed to bind {bind_addr}: {e}"))?;
+    let local_addr = listener
+        .local_addr()
+        .map_err(|e| format!("failed to query local_addr: {e}"))?;
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        let res = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = shutdown_rx.await;
+            let _ = sched_tx.send(true);
+        })
+        .await;
+        res.map_err(|e| format!("server exited with error: {e}"))
+    });
+
+    Ok(BoundServer {
+        addr: local_addr,
+        shutdown_tx,
+        handle,
+    })
+}
