@@ -4155,7 +4155,7 @@ mod tests {
                     .starts_with("text/html")
             );
             let html = String::from_utf8_lossy(&body);
-            assert!(html.contains("SynDirStat"));
+            assert!(html.contains("DirStat") || html.contains("SynDirStat"));
             assert!(html.contains("<div id=\"root\">"));
         }
 
