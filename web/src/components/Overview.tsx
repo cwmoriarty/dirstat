@@ -388,10 +388,7 @@ export const Overview: React.FC<OverviewProps> = ({
                   const allocated = entry?.allocated_bytes ?? logical;
                   const fileCount = entry?.file_count ?? 0;
                   const hasData = logical > 0 || allocated > 0 || fileCount > 0;
-                  const isTrashCat =
-                    category === 'recycle_bin' ||
-                    category === 'macos_trash' ||
-                    category === 'linux_trash';
+                  const isTrashCat = category === 'recycle_bin';
                   return (
                     <div key={category} className="summary-row">
                       <span className="mono">{label}</span>

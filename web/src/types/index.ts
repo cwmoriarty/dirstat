@@ -62,16 +62,9 @@ export type BloatCategory =
   | 'syno_metadata'
   | 'docker'
   | 'snapshots'
-  | 'macos_caches'
-  | 'macos_xcode'
-  | 'macos_ios_backups'
-  | 'macos_trash'
-  | 'macos_local_snapshots'
-  | 'linux_pkg_cache'
-  | 'linux_logs'
-  | 'linux_containers'
-  | 'linux_trash'
-  | 'linux_flatpak_snap';
+  | 'system_caches'
+  | 'developer_data'
+  | 'package_caches';
 
 export interface BloatCategorySpec {
   category: BloatCategory;
