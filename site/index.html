@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark light">
+  <title>dirstat — Storage Analyzers for Synology, Linux, and macOS</title>
+  <meta name="description" content="One Rust storage-analysis engine powering SynDirStat for Synology DSM, LinDirStat for Linux, and FinderStat for macOS.">
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap header-row">
+      <a class="brand" href="/">
+        <svg class="brand-mark" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <rect x="1" y="1" width="10" height="11" rx="2" fill="currentColor" opacity="0.9" />
+          <rect x="13" y="1" width="6" height="6" rx="1.5" fill="var(--accent)" />
+          <rect x="13" y="9" width="6" height="10" rx="1.5" fill="currentColor" opacity="0.45" />
+          <rect x="1" y="14" width="10" height="5" rx="1.5" fill="currentColor" opacity="0.25" />
+        </svg>
+        <span>dirstat</span>
+      </a>
+      <nav class="header-links" aria-label="Primary">
+        <a href="#apps">Apps</a>
+        <a href="#features">Features</a>
+        <a href="https://github.com/cwmoriarty/dirstat">GitHub</a>
+        <a href="https://github.com/cwmoriarty/dirstat/releases/latest">Releases</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="hero">
+      <div class="eyebrow mono">v3.3.0 · Rust Core · Native Desktop &amp; Browser Mode</div>
+      <h1>See what fills your disks. Reclaim space safely.</h1>
+      <p class="lead">
+        One shared Rust engine powering three platform-native storage analyzers:
+        <strong>SynDirStat</strong> for Synology NAS, <strong>LinDirStat</strong> for Linux, and
+        <strong>FinderStat</strong> for macOS.
+      </p>
+      <div class="hero-actions">
+        <a class="btn btn-primary" href="https://github.com/cwmoriarty/dirstat/releases/latest">Download v3.3.0</a>
+        <a class="btn" href="https://github.com/cwmoriarty/dirstat">Source Code</a>
+      </div>
+    </section>
+
+    <section id="apps" class="section">
+      <h2>Three platforms, one interface</h2>
+      <div class="product-grid">
+        <article class="card">
+          <div class="card-head">
+            <h3>FinderStat</h3>
+            <span class="badge mono">macOS</span>
+          </div>
+          <p class="card-desc">
+            Native macOS app built on WKWebView. Reveals files in Finder, tracks Xcode and cache bloat, and moves staged items to macOS Trash.
+          </p>
+          <div class="card-meta mono">
+            <span>Apple Silicon .dmg</span>
+            <span>--browser / --serve</span>
+          </div>
+          <div class="card-actions">
+            <a class="btn btn-primary btn-sm" href="https://github.com/cwmoriarty/dirstat/releases/latest">Download .dmg</a>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <h3>LinDirStat</h3>
+            <span class="badge mono">Linux</span>
+          </div>
+          <p class="card-desc">
+            Native Linux desktop app built on WebKitGTK. Tracks package caches, logs, and container bloat, and moves staged items to FreeDesktop Trash.
+          </p>
+          <div class="card-meta mono">
+            <span>.deb &amp; .tar.gz</span>
+            <span>--browser / --serve</span>
+          </div>
+          <div class="card-actions">
+            <a class="btn btn-primary btn-sm" href="https://github.com/cwmoriarty/dirstat/releases/latest">Download Linux</a>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <h3>SynDirStat</h3>
+            <span class="badge mono">Synology DSM 7</span>
+          </div>
+          <p class="card-desc">
+            Native DSM 7 package and multi-arch Docker image. Tracks @eaDir, #recycle, and @synologydrive bloat, with Btrfs reflink deduplication.
+          </p>
+          <div class="card-meta mono">
+            <span>Universal .spk</span>
+            <span>Docker GHCR</span>
+          </div>
+          <div class="card-actions">
+            <a class="btn btn-primary btn-sm" href="https://cpan.zip">Package Center (cpan.zip)</a>
+            <a class="btn btn-sm" href="https://github.com/cwmoriarty/dirstat/releases/latest">SPK</a>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <section id="features" class="section">
+      <h2>Shared capabilities</h2>
+      <div class="feature-grid">
+        <div class="panel">
+          <h3>Radial Sunburst &amp; Cushion Treemap</h3>
+          <p>Explore storage in concentric rings or 120fps cushion treemaps. Click any ring or tile to drill in and inspect exact logical and allocated bytes.</p>
+        </div>
+        <div class="panel">
+          <h3>Collector Cleanup Tray</h3>
+          <p>Stage large files and folders across any view, run a dry-run check, then move everything safely to OS Trash or Synology #recycle.</p>
+        </div>
+        <div class="panel">
+          <h3>Four-Tier Deduplication</h3>
+          <p>Find exact byte duplicates (BLAKE3/XXH3), similar photos (pHash + bundled MobileNetV3 ONNX), similar videos with 5-frame storyboards, and duplicate archive entries.</p>
+        </div>
+        <div class="panel">
+          <h3>Native Window or Browser Mode</h3>
+          <p>Launch FinderStat or LinDirStat as a standalone desktop window, or pass <code>--browser</code> / <code>--serve</code> to run the same web interface on any port.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <h2>Browser mode</h2>
+      <div class="panel code-panel">
+        <pre class="mono"><code># Launch native desktop window (default)
+finderstat
+lindirstat
+
+# Run in local browser or headless server mode
+finderstat --browser
+lindirstat --serve --host 127.0.0.1 --port 8742
+syndirstat --host 0.0.0.0 --port 8742</code></pre>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-row">
+      <span class="mono">dirstat.app · MIT License</span>
+      <span>Built by <a href="https://cwmoriarty.com">cwmoriarty</a></span>
+    </div>
+  </footer>
+</body>
+</html>

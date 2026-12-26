@@ -1,5 +1,6 @@
 # Build outputs
 /build/
+/packages/
 /target/
 *.tmp
 __pycache__/

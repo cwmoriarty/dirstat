@@ -191,17 +191,29 @@ pub fn probe_onnx_model_path() -> Option<PathBuf> {
 
 fn probe_onnx_model_path_with_exe(exe_dir: Option<&Path>) -> Option<PathBuf> {
     let mut candidates = Vec::new();
-    if let Some(raw) = std::env::var_os("SYNDIRSTAT_ONNX_MODEL")
-        && !raw.is_empty()
-    {
-        candidates.push(PathBuf::from(raw));
+    for env_key in ["DIRSTAT_ONNX_MODEL", "SYNDIRSTAT_ONNX_MODEL"] {
+        if let Some(raw) = std::env::var_os(env_key)
+            && !raw.is_empty()
+        {
+            candidates.push(PathBuf::from(raw));
+        }
     }
     if let Some(dir) = exe_dir {
         candidates.push(dir.join("models").join("mobilenetv3.onnx"));
         candidates.push(dir.join("..").join("models").join("mobilenetv3.onnx"));
+        // macOS .app bundle: Contents/MacOS/finderstat -> Contents/Resources/models/mobilenetv3.onnx
+        candidates.push(
+            dir.join("..")
+                .join("Resources")
+                .join("models")
+                .join("mobilenetv3.onnx"),
+        );
     }
     candidates.push(PathBuf::from(
         "/var/packages/syn-dirstat/target/models/mobilenetv3.onnx",
+    ));
+    candidates.push(PathBuf::from(
+        "/usr/share/lindirstat/models/mobilenetv3.onnx",
     ));
     candidates.push(PathBuf::from(
         "/usr/local/share/syndirstat/models/mobilenetv3.onnx",

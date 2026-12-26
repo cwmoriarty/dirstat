@@ -1,0 +1,223 @@
+name: CI & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  test-and-lint:
+    name: Test & Lint (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev pkg-config
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Fetch MobileNetV3 ONNX model
+        run: ./scripts/fetch-onnx-model.sh
+
+      - name: Test & build shared Web UI
+        working-directory: web
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+      - name: Format, clippy, and unit tests
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p dirstat-core --no-default-features --all-targets -- -D warnings
+          cargo test --workspace
+          cargo test -p dirstat-core --no-default-features
+
+      - name: License policy check
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses
+
+  build-synology:
+    name: Build SynDirStat SPKs & Docker
+    needs: test-and-lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust with musl targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+
+      - name: Install zig and cargo-zigbuild
+        uses: taiki-e/install-action@v2
+        with:
+          tool: zig,cargo-zigbuild
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build shared Web UI
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Fetch ONNX model & build static ffmpeg
+        run: |
+          ./scripts/fetch-onnx-model.sh
+          ./scripts/build-ffmpeg.sh
+
+      - name: Cross-compile SynDirStat & assemble SPKs
+        run: |
+          ./scripts/build-synology.sh
+          ./scripts/package-synology.sh
+
+      - name: Upload SPK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: syndirstat-spks
+          path: packages/syndirstat/*.spk
+
+      - name: Set up QEMU & Buildx
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build & push multi-arch SynDirStat Docker image
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/synology/Dockerfile.ci
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/cwmoriarty/syndirstat:latest
+            ghcr.io/cwmoriarty/syndirstat:${{ github.ref_name }}
+
+  build-linux:
+    name: Build LinDirStat (.deb & .tar.gz)
+    needs: test-and-lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux desktop dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev pkg-config dpkg-dev
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install Web UI dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Package LinDirStat
+        run: ./packaging/linux/package-linux.sh
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lindirstat-linux
+          path: |
+            build/linux/*.deb
+            build/linux/*.tar.gz
+
+  build-macos:
+    name: Build FinderStat (.dmg)
+    needs: test-and-lint
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install Web UI dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Package FinderStat
+        run: ./packaging/macos/package-macos.sh
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: finderstat-macos
+          path: build/macos/*.dmg
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-synology, build-linux, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

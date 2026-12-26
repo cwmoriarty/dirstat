@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=LinDirStat
+Comment=Storage analyzer and multi-tier duplicate finder
+Exec=lindirstat %f
+Icon=lindirstat
+Terminal=false
+Type=Application
+Categories=System;Utility;FileTools;
+StartupNotify=true
