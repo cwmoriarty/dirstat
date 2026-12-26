@@ -28,6 +28,14 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
@@ -54,9 +62,7 @@ jobs:
           cargo test -p dirstat-core --no-default-features
 
       - name: License policy check
-        uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          command: check licenses
+        run: cargo deny check licenses
 
   test-macos:
     name: Test & Lint (macOS)
@@ -68,6 +74,14 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -104,10 +118,28 @@ jobs:
         with:
           targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
 
-      - name: Install zig and cargo-zigbuild
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Zig
+        uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: 0.13.0
+
+      - name: Install cargo-zigbuild
         uses: taiki-e/install-action@v2
         with:
-          tool: zig,cargo-zigbuild
+          tool: cargo-zigbuild
+
+      - name: Cache static ffmpeg & ONNX model
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/bin/ffmpeg-amd64
+            build/bin/ffmpeg-arm64
+            build/ffmpeg-cache/ffmpeg-7.1.1.tar.xz
+            build/models/mobilenetv3.onnx
+          key: assets-ffmpeg-7.1.1-onnx-${{ hashFiles('scripts/build-ffmpeg.sh', 'scripts/fetch-onnx-model.sh') }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
