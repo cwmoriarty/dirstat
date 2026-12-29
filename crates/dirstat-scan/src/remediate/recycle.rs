@@ -55,6 +55,7 @@ pub(super) fn ensure_recycle_root(
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create recycle parent {}: {e}", parent.display()))?;
     }
+    #[allow(unused_mut)]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {

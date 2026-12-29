@@ -18,6 +18,7 @@ use dirstat_scan::tree::{NodeId, ScanTree};
 use dirstat_scan::volumes::lexical_clean;
 
 const PARTIAL_CHUNK_BYTES: usize = 4096;
+#[cfg(unix)]
 const XATTR_BLAKE3_KEY: &str = "user.syndirstat.blake3";
 const DB_BATCH_SIZE: usize = 500;
 
@@ -1995,6 +1996,7 @@ pub(crate) fn lookup_cached_digest(
         return Some(digest);
     }
 
+    #[cfg(unix)]
     if xattr_cache
         && algo == HashAlgo::Blake3
         && let Ok(Some(raw)) = xattr::get(path, XATTR_BLAKE3_KEY)
@@ -2016,9 +2018,13 @@ pub(crate) fn lookup_cached_digest(
         return Some(digest);
     }
 
+    #[cfg(not(unix))]
+    let _ = (xattr_cache, pending_db_rows);
+
     None
 }
 
+#[cfg(unix)]
 fn parse_xattr_blake3(
     raw: &[u8],
     expected_size: u64,
@@ -2050,10 +2056,14 @@ fn parse_xattr_blake3(
     Some(hex.to_ascii_lowercase())
 }
 
+#[cfg(unix)]
 fn write_xattr_digest(path: &Path, size: u64, mtime_sec: i64, mtime_nsec: u32, digest: &str) {
     let val = format!("v1:{size}:{mtime_sec}:{mtime_nsec}:{digest}");
     let _ = xattr::set(path, XATTR_BLAKE3_KEY, val.as_bytes());
 }
+
+#[cfg(not(unix))]
+fn write_xattr_digest(_path: &Path, _size: u64, _mtime_sec: i64, _mtime_nsec: u32, _digest: &str) {}
 
 pub(crate) fn flush_db_cache(db: Option<&Database>, pending: &mut Vec<CachedHashRow>) {
     if pending.is_empty() {
@@ -2539,10 +2549,14 @@ mod tests {
             .unwrap(),
             None
         );
-        let xattr_val = xattr::get(&p2, "user.syndirstat.blake3").ok().flatten();
-        assert!(xattr_val.is_none());
+        #[cfg(unix)]
+        {
+            let xattr_val = xattr::get(&p2, "user.syndirstat.blake3").ok().flatten();
+            assert!(xattr_val.is_none());
+        }
     }
 
+    #[cfg(unix)]
     #[test]
     fn xattr_cache_hits_and_misses_when_supported() {
         let dir = tempfile::tempdir().unwrap();

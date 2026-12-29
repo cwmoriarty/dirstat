@@ -272,6 +272,7 @@ fn collect_quick_subfolders(home: &Path) -> Vec<SharedFolder> {
     out
 }
 
+#[cfg(target_os = "macos")]
 fn collect_macos_top_folders() -> Vec<SharedFolder> {
     let mut out = Vec::new();
     for (label, path) in [

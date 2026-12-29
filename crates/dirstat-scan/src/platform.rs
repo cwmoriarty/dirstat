@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+#[cfg(unix)]
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -255,6 +256,7 @@ fn existing_stat_target(dir: &Path) -> Result<PathBuf, String> {
     ))
 }
 
+#[cfg(unix)]
 fn path_to_cstring(path: &Path) -> Result<CString, String> {
     #[cfg(unix)]
     let bytes = path.as_os_str().as_bytes();

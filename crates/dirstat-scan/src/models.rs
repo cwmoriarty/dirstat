@@ -1006,6 +1006,7 @@ static UUID_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub fn new_uuid_v4() -> String {
     let mut bytes = [0u8; 16];
+    #[allow(unused_mut)]
     let mut filled = false;
 
     #[cfg(unix)]
