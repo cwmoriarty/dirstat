@@ -9,9 +9,10 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use dirstat_core::image_dedupe::render_oriented_image_preview;
-use dirstat_core::video_dedupe::probe_media_capabilities;
-use dirstat_core::volumes::lexical_clean;
+use dirstat_dedupe::image_dedupe::render_oriented_image_preview;
+#[cfg(feature = "video-dedupe")]
+use dirstat_dedupe::video_dedupe::probe_media_capabilities;
+use dirstat_scan::volumes::lexical_clean;
 use futures_util::stream;
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -79,9 +80,16 @@ const STORYBOARD_MIN_FRAMES: u8 = 3;
 const STORYBOARD_MAX_FRAMES: u8 = 8;
 
 pub async fn handle_media_capabilities() -> Response {
-    match tokio::task::spawn_blocking(probe_media_capabilities).await {
-        Ok(caps) => axum::Json(caps).into_response(),
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    #[cfg(feature = "video-dedupe")]
+    {
+        match tokio::task::spawn_blocking(probe_media_capabilities).await {
+            Ok(caps) => axum::Json(caps).into_response(),
+            Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        }
+    }
+    #[cfg(not(feature = "video-dedupe"))]
+    {
+        axum::Json(dirstat_scan::models::MediaCapabilities::default()).into_response()
     }
 }
 
@@ -286,7 +294,7 @@ pub async fn handle_media_video(
 }
 
 enum StoryboardLookup {
-    Hit(dirstat_core::models::VideoStoryboard),
+    Hit(dirstat_scan::models::VideoStoryboard),
     Miss {
         canon: PathBuf,
         canon_str: String,
@@ -393,16 +401,28 @@ pub async fn handle_media_video_storyboard(
                         .ok()
                         .flatten()
                 });
-                let sb = dirstat_core::video_dedupe::generate_video_storyboard(
-                    &canon,
-                    frames,
-                    cached_duration_ms,
-                )
-                .map_err(|err| (StatusCode::UNPROCESSABLE_ENTITY, err))?;
-                let _ = state_gen
-                    .db
-                    .put_cached_video_storyboard(&canon_str, mtime_ns, size, &sb);
-                Ok(sb)
+                #[cfg(feature = "video-dedupe")]
+                {
+                    let sb = dirstat_dedupe::video_dedupe::generate_video_storyboard(
+                        &canon,
+                        frames,
+                        cached_duration_ms,
+                    )
+                    .map_err(|err| (StatusCode::UNPROCESSABLE_ENTITY, err))?;
+                    let _ = state_gen
+                        .db
+                        .put_cached_video_storyboard(&canon_str, mtime_ns, size, &sb);
+                    Ok(sb)
+                }
+                #[cfg(not(feature = "video-dedupe"))]
+                {
+                    let _ = (&canon, frames, cached_duration_ms);
+                    Err((
+                        StatusCode::NOT_IMPLEMENTED,
+                        "Video deduplication and storyboards are not enabled in this build"
+                            .to_string(),
+                    ))
+                }
             })
             .await;
 
@@ -839,7 +859,7 @@ fn open_verified_regular_media(
     expected_lstat: &std::fs::Metadata,
 ) -> Result<(std::fs::File, std::fs::Metadata), (StatusCode, String)> {
     let (file, file_meta) =
-        dirstat_core::platform::open_regular_nofollow(canon, false).map_err(|e| {
+        dirstat_scan::platform::open_regular_nofollow(canon, false).map_err(|e| {
             match e.kind() {
                 std::io::ErrorKind::NotFound => {
                     (StatusCode::NOT_FOUND, format!("Media file not found: {e}"))

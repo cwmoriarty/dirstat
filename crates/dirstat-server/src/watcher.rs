@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use dirstat_core::db::Database;
-use dirstat_core::volumes::lexical_clean;
+use dirstat_scan::db::Database;
+use dirstat_scan::volumes::lexical_clean;
 use notify::{
     Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as NotifyWatcher,
 };
@@ -219,7 +219,7 @@ impl FsWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dirstat_core::models::CachedHashRow;
+    use dirstat_scan::models::CachedHashRow;
     use std::fs;
     use tempfile::TempDir;
 

@@ -1,14 +1,14 @@
 FROM alpine:3.20
 ARG TARGETARCH
 RUN apk add --no-cache ca-certificates tzdata ffmpeg \
-    && mkdir -p /data/index /volume1 /usr/local/share/syndirstat/models
+    && mkdir -p /data/index /volume1 /usr/local/share/syndirstat
 COPY build/bin/syndirstat-${TARGETARCH} /usr/local/bin/syndirstat
-COPY build/models/mobilenetv3.onnx /usr/local/share/syndirstat/models/mobilenetv3.onnx
+COPY LICENSE /usr/local/share/syndirstat/LICENSE
+COPY THIRD_PARTY_NOTICES.md /usr/local/share/syndirstat/THIRD_PARTY_NOTICES.md
 RUN chmod 755 /usr/local/bin/syndirstat \
     && ln -sf /usr/local/bin/syndirstat /usr/local/bin/syndirstatd \
-    && chmod 644 /usr/local/share/syndirstat/models/mobilenetv3.onnx
+    && chmod 644 /usr/local/share/syndirstat/LICENSE /usr/local/share/syndirstat/THIRD_PARTY_NOTICES.md
 
-ENV SYNDIRSTAT_ONNX_MODEL=/usr/local/share/syndirstat/models/mobilenetv3.onnx
 EXPOSE 8742
 VOLUME ["/data/index"]
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \

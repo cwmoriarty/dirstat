@@ -10,10 +10,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use dirstat_core::db::Database;
-use dirstat_core::platform::RealPlatform;
-use dirstat_core::product::ProductKind;
-use dirstat_core::scanner::Scanner;
+use dirstat_scan::db::Database;
+use dirstat_scan::platform::RealPlatform;
+use dirstat_scan::product::ProductKind;
+use dirstat_scan::scanner::Scanner;
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
@@ -31,6 +31,7 @@ pub struct ServerConfig {
     pub web_dir: Option<PathBuf>,
     pub launch_token: Option<String>,
     pub allow_unauth_localhost: bool,
+    pub daemon_features: bool,
 }
 
 pub struct BoundServer {
@@ -96,29 +97,37 @@ pub async fn start_server(cfg: ServerConfig) -> Result<BoundServer, String> {
         )
     })?);
     let scanner = Arc::new(Scanner::new(Arc::new(RealPlatform)));
-    let watcher = FsWatcher::start(Arc::clone(&db));
 
-    // Seed filesystem watcher with recent snapshot roots (best-effort, non-fatal on watch limits).
-    if let Ok(recent) = db.list_snapshots(8) {
-        for snap in recent {
-            watcher.watch_path(Path::new(&snap.root_path));
+    // Only run background filesystem watcher and cron scheduler in daemon / --serve mode.
+    let watcher = if cfg.daemon_features {
+        let w = FsWatcher::start(Arc::clone(&db));
+        if let Ok(recent) = db.list_snapshots(8) {
+            for snap in recent {
+                w.watch_path(Path::new(&snap.root_path));
+            }
         }
-    }
+        Some(w)
+    } else {
+        None
+    };
 
     let version = env!("CARGO_PKG_VERSION").to_string();
 
-    let state = AppState::with_product_and_desktop_token(
+    let state = AppState::with_product_desktop_and_daemon(
         Arc::clone(&db),
         Arc::clone(&scanner),
-        Some(watcher),
+        watcher,
         cfg.web_dir,
         cfg.product,
         cfg.launch_token,
+        cfg.daemon_features,
         version,
     );
 
     let (sched_tx, sched_rx) = watch::channel(false);
-    state.start_scheduler(sched_rx);
+    if cfg.daemon_features {
+        state.start_scheduler(sched_rx);
+    }
 
     let app = build_router(Arc::clone(&state));
     let bind_addr = format!("{}:{}", cfg.host, cfg.port);

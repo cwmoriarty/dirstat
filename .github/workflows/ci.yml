@@ -43,9 +43,6 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
-      - name: Fetch MobileNetV3 ONNX model
-        run: ./scripts/fetch-onnx-model.sh
-
       - name: Test & build shared Web UI
         working-directory: web
         run: |
@@ -57,9 +54,9 @@ jobs:
         run: |
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo clippy -p dirstat-core --no-default-features --all-targets -- -D warnings
+          cargo clippy -p dirstat-server --all-features --all-targets -- -D warnings
           cargo test --workspace
-          cargo test -p dirstat-core --no-default-features
+          cargo test -p dirstat-server --all-features
 
       - name: License policy check
         run: cargo deny check licenses
@@ -78,20 +75,12 @@ jobs:
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Install cargo-deny
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-deny
-
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '22'
           cache: npm
           cache-dependency-path: web/package-lock.json
-
-      - name: Fetch MobileNetV3 ONNX model
-        run: ./scripts/fetch-onnx-model.sh
 
       - name: Test & build shared Web UI
         working-directory: web
@@ -105,6 +94,97 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
+
+  test-windows:
+    name: Test & Lint (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Test & build shared Web UI
+        working-directory: web
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+      - name: Clippy and unit tests (Windows)
+        run: |
+          cargo clippy -p dirstat-scan -p dirstat-dedupe -p dirstat-server -p dirstat-win --all-targets -- -D warnings
+          cargo test -p dirstat-scan -p dirstat-dedupe -p dirstat-server -p dirstat-win
+
+  build-windows-classic:
+    name: Build DirStat Classic (Windows XP–11)
+    needs: test-linux
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: 0.14.0
+
+      - name: Build & verify zero-CRT PE32 XP binary
+        run: |
+          ./apps/dirstat-classic/build.sh
+          VERSION=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          cp build/windows/dirstat-classic.exe "build/windows/dirstat-classic-${VERSION}-win32-xp.exe"
+
+      - name: Upload DirStat Classic artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dirstat-windows-classic
+          path: build/windows/dirstat-classic-*-win32-xp.exe
+
+  build-windows:
+    name: Build DirStat (Windows 10/11 Portable)
+    needs: test-windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install Web UI dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Package DirStat Windows portable zip
+        shell: pwsh
+        run: .\packaging\windows\package-windows.ps1
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dirstat-windows
+          path: build/windows/DirStat-*-windows-x86_64.zip
 
   build-synology:
     name: Build SynDirStat SPKs & Docker
@@ -124,22 +204,21 @@ jobs:
       - name: Setup Zig
         uses: goto-bus-stop/setup-zig@v2
         with:
-          version: 0.13.0
+          version: 0.14.0
 
       - name: Install cargo-zigbuild
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-zigbuild
 
-      - name: Cache static ffmpeg & ONNX model
+      - name: Cache static ffmpeg
         uses: actions/cache@v4
         with:
           path: |
             build/bin/ffmpeg-amd64
             build/bin/ffmpeg-arm64
             build/ffmpeg-cache/ffmpeg-7.1.1.tar.xz
-            build/models/mobilenetv3.onnx
-          key: assets-ffmpeg-7.1.1-onnx-${{ hashFiles('scripts/build-ffmpeg.sh', 'scripts/fetch-onnx-model.sh') }}
+          key: assets-ffmpeg-7.1.1-${{ hashFiles('scripts/build-ffmpeg.sh') }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -154,10 +233,8 @@ jobs:
           npm ci
           npm run build
 
-      - name: Fetch ONNX model & build static ffmpeg
-        run: |
-          ./scripts/fetch-onnx-model.sh
-          ./scripts/build-ffmpeg.sh
+      - name: Build static ffmpeg
+        run: ./scripts/build-ffmpeg.sh
 
       - name: Cross-compile SynDirStat & assemble SPKs
         run: |
@@ -213,6 +290,9 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
@@ -245,6 +325,9 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
@@ -266,19 +349,65 @@ jobs:
           path: build/macos/*.dmg
 
   release:
-    name: Publish GitHub Release
+    name: Publish Option C Releases
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-synology, build-linux, build-macos]
+    needs: [build-windows, build-windows-classic, build-synology, build-linux, build-macos]
     runs-on: ubuntu-latest
     steps:
-      - name: Download all release artifacts
+      - name: Download Windows artifacts
         uses: actions/download-artifact@v4
         with:
-          path: dist
+          pattern: dirstat-windows*
+          path: dist/windows
           merge-multiple: true
 
-      - name: Create or update GitHub Release
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: finderstat-macos
+          path: dist/macos
+
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: lindirstat-linux
+          path: dist/linux
+
+      - name: Download Synology artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: syndirstat-spks
+          path: dist/synology
+
+      - name: Generate per-platform SHA256SUMS.txt
+        run: |
+          for dir in dist/windows dist/macos dist/linux dist/synology; do
+            (cd "$dir" && sha256sum * > SHA256SUMS.txt)
+          done
+
+      - name: Publish Windows DirStat & Classic release on cwmoriarty/dirstat
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/*
+          files: dist/windows/*
           generate_release_notes: true
+
+      - name: Mirror FinderStat / LinDirStat / SynDirStat releases (Option C)
+        if: ${{ secrets.RELEASE_DISPATCH_TOKEN != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_DISPATCH_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          publish_repo() {
+            local REPO="$1"
+            local DIR="$2"
+            local TITLE="$3"
+            local NOTES="$4"
+            if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+              gh release upload "$TAG" "$DIR"/* --clobber -R "$REPO"
+            else
+              gh release create "$TAG" "$DIR"/* -R "$REPO" --title "$TITLE" --notes "$NOTES"
+            fi
+          }
+          publish_repo "cwmoriarty/finderstat" "dist/macos" "FinderStat $TAG" "macOS release built from https://github.com/cwmoriarty/dirstat/releases/tag/$TAG"
+          publish_repo "cwmoriarty/lindirstat" "dist/linux" "LinDirStat $TAG" "Linux release built from https://github.com/cwmoriarty/dirstat/releases/tag/$TAG"
+          publish_repo "cwmoriarty/syndirstat" "dist/synology" "SynDirStat $TAG" "Synology DSM 7 release built from https://github.com/cwmoriarty/dirstat/releases/tag/$TAG"

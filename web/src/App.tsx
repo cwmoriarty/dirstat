@@ -3,6 +3,7 @@ import { X } from 'lucide-react';
 import {
   AppSettings,
   CollectedItem,
+  CollectorAction,
   ProductProfile,
   ViewTab,
   VolumeInfo,
@@ -13,8 +14,10 @@ import {
   AUTH_REQUIRED_EVENT,
   fetchAuthStatus,
   fetchProductProfile,
+  fetchSubtree,
   fetchVolumes,
   fetchSettings,
+  formatBytes,
   saveSettings,
   startScan,
   cancelScan,
@@ -23,6 +26,11 @@ import {
   fetchSnapshotById,
   subscribeScanEvents,
 } from './api/client';
+import {
+  findNodeByPath,
+  mergeSubtreeAtPath,
+  prunePathsFromSnapshot,
+} from './utils/treeOps';
 import { Navigation } from './components/Navigation';
 import { Overview } from './components/Overview';
 import { SunburstView } from './components/SunburstView';
@@ -40,12 +48,15 @@ const DEFAULT_PRODUCT: ProductProfile = {
   id: 'syndirstat',
   name: 'DirStat',
   platform: 'synology',
-  version: '3.3.0',
+  version: '4.0.0',
   radar_title: 'Space Radar',
   trash_label: 'Trash',
   reveal_label: 'Copy Path',
   can_reveal_in_os: false,
   supports_desktop_window: false,
+  supports_video_dedupe: false,
+  supports_reflink: false,
+  daemon_features: false,
   default_port: 8742,
   bloat_categories: [],
 };
@@ -105,6 +116,7 @@ export const App: React.FC = () => {
   const [selectedPath, setSelectedPath] = useState<string>('');
   const [snapshot, setSnapshot] = useState<ScanSnapshot | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [collectorNotice, setCollectorNotice] = useState<string | null>(null);
   const [collectedItems, setCollectedItems] = useState<CollectedItem[]>([]);
 
   const collectedPaths = useMemo(
@@ -114,9 +126,16 @@ export const App: React.FC = () => {
 
   // Cross-tab navigation handoffs
   const [treemapFocusPath, setTreemapFocusPath] = useState<string | null>(null);
+  const [activeFolderPath, setActiveFolderPath] = useState<string | null>(null);
   const [dirFilter, setDirFilter] = useState<string | undefined>(undefined);
   const [fileExtFilter, setFileExtFilter] = useState<string | undefined>(undefined);
   const [dedupeScopePath, setDedupeScopePath] = useState<string | undefined>(undefined);
+  const hydratingPathsRef = useRef<Set<string>>(new Set());
+
+  const activeFolderNode = useMemo(
+    () => findNodeByPath(snapshot?.root, activeFolderPath),
+    [snapshot?.root, activeFolderPath],
+  );
 
   const [settings, setSettings] = useState<AppSettings>(() => ({
     ...DEFAULT_SETTINGS,
@@ -334,6 +353,14 @@ export const App: React.FC = () => {
     );
   }, []);
 
+  const handleStageItems = useCallback((incoming: CollectedItem[]) => {
+    setCollectedItems((prev) => {
+      const existing = new Set(prev.map((i) => i.path));
+      const added = incoming.filter((i) => !existing.has(i.path));
+      return added.length > 0 ? [...prev, ...added] : prev;
+    });
+  }, []);
+
   const handleRemoveCollected = useCallback((path: string) => {
     setCollectedItems((prev) => prev.filter((item) => item.path !== path));
   }, []);
@@ -342,10 +369,44 @@ export const App: React.FC = () => {
     setCollectedItems([]);
   }, []);
 
+  const handleExpandTruncated = useCallback(
+    async (path: string) => {
+      const snapId = snapshot?.id;
+      if (!snapId || hydratingPathsRef.current.has(path)) return;
+      hydratingPathsRef.current.add(path);
+      try {
+        const subtree = await fetchSubtree(path, snapId);
+        setSnapshot((prev) => {
+          if (!prev || prev.id !== snapId || !prev.root) return prev;
+          const merged = mergeSubtreeAtPath(prev.root, path, subtree);
+          return merged ? { ...prev, root: merged } : prev;
+        });
+      } catch {
+        // Keep stub visible if subtree fetch fails
+      } finally {
+        hydratingPathsRef.current.delete(path);
+      }
+    },
+    [snapshot?.id],
+  );
+
   const handleCollectorCompleted = useCallback(
-    (removedPaths: string[]) => {
+    (removedPaths: string[], freedBytes: number, action: CollectorAction) => {
       const removedSet = new Set(removedPaths);
       setCollectedItems((prev) => prev.filter((item) => !removedSet.has(item.path)));
+      setSnapshot((prev) => prunePathsFromSnapshot(prev, removedPaths));
+      const verb = action === 'trash' ? `Moved to ${product.trash_label}` : 'Deleted';
+      setCollectorNotice(
+        `${verb}: ${removedPaths.length} ${removedPaths.length === 1 ? 'item' : 'items'} (${formatBytes(freedBytes)}).`,
+      );
+      refreshVolumes();
+    },
+    [product.trash_label, refreshVolumes],
+  );
+
+  const handleDuplicatePathsRemoved = useCallback(
+    (removedPaths: string[]) => {
+      setSnapshot((prev) => prunePathsFromSnapshot(prev, removedPaths));
       refreshVolumes();
     },
     [refreshVolumes],
@@ -394,6 +455,34 @@ export const App: React.FC = () => {
         </div>
       )}
 
+      {collectorNotice && (
+        <div className="app-banner app-banner-ok" role="status">
+          <span>{collectorNotice}</span>
+          <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+            {snapshot?.root_path && !progress.active && (
+              <button
+                type="button"
+                className="dsm-btn dsm-btn-sm dsm-btn-primary"
+                onClick={() => {
+                  setCollectorNotice(null);
+                  runScan(snapshot.root_path);
+                }}
+              >
+                Rescan
+              </button>
+            )}
+            <button
+              type="button"
+              className="dsm-btn dsm-btn-sm"
+              onClick={() => setCollectorNotice(null)}
+              aria-label="Dismiss notice"
+            >
+              <X size={14} strokeWidth={1.5} />
+            </button>
+          </div>
+        </div>
+      )}
+
       <main className="app-main-content">
         {currentTab === 'overview' && (
           <Overview
@@ -405,6 +494,7 @@ export const App: React.FC = () => {
             onInspectExtension={handleInspectExtension}
             onInspectDirectoriesFilter={handleInspectDirectoriesFilter}
             onScanPath={handleScanPath}
+            onStageItems={handleStageItems}
             scanActive={progress.active}
           />
         )}
@@ -413,9 +503,12 @@ export const App: React.FC = () => {
           <SunburstView
             rootNode={snapshot?.root || null}
             product={product}
+            theme={settings.theme}
             collectedPaths={collectedPaths}
             onToggleCollect={handleToggleCollect}
             onFindDuplicates={handleFindDuplicatesAt}
+            onActiveFolderChange={setActiveFolderPath}
+            onExpandTruncated={handleExpandTruncated}
           />
         )}
 
@@ -430,6 +523,8 @@ export const App: React.FC = () => {
             onShadingChange={(mode) => handleUpdateSettings({ treemap_shading: mode })}
             onColorByChange={(mode) => handleUpdateSettings({ treemap_color_by: mode })}
             onFindDuplicates={handleFindDuplicatesAt}
+            onActiveFolderChange={setActiveFolderPath}
+            onExpandTruncated={handleExpandTruncated}
             collectedPaths={collectedPaths}
             onToggleCollect={handleToggleCollect}
           />
@@ -441,6 +536,7 @@ export const App: React.FC = () => {
             product={product}
             initialFilter={dirFilter}
             onOpenInTreemap={handleOpenInTreemap}
+            onExpandTruncated={handleExpandTruncated}
             collectedPaths={collectedPaths}
             onToggleCollect={handleToggleCollect}
           />
@@ -458,23 +554,36 @@ export const App: React.FC = () => {
 
         {currentTab === 'duplicates' && (
           <DuplicatesView
+            product={product}
             snapshotId={snapshot?.id}
             rootPath={snapshot?.root_path}
             scopePath={dedupeScopePath}
             onClearScope={() => setDedupeScopePath(undefined)}
+            onPathsRemoved={handleDuplicatePathsRemoved}
           />
         )}
 
         {currentTab === 'filetypes' && (
-          <FileTypes extensions={snapshot?.extensions || []} onSelectExtension={handleInspectExtension} />
+          <FileTypes
+            extensions={snapshot?.extensions || []}
+            activeFolderNode={activeFolderNode}
+            rootPath={snapshot?.root_path}
+            onSelectExtension={handleInspectExtension}
+          />
         )}
 
         {currentTab === 'history' && (
-          <HistoryView onLoadSnapshot={handleLoadSnapshot} latestSnapshotId={snapshot?.id} defaultPath={selectedPath} />
+          <HistoryView
+            product={product}
+            onLoadSnapshot={handleLoadSnapshot}
+            latestSnapshotId={snapshot?.id}
+            defaultPath={selectedPath}
+          />
         )}
 
         {currentTab === 'settings' && (
           <SettingsView
+            product={product}
             settings={settings}
             onUpdateSettings={handleUpdateSettings}
             authEnabled={authEnabled}

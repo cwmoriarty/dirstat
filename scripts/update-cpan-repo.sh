@@ -10,10 +10,10 @@ SRC_PACKAGES="${ROOT_DIR}/packages/syndirstat"
 PACKAGES_DIR="${DEST_ROOT}/packages/syndirstat"
 REPO_DIR="${DEST_ROOT}/repository"
 
-VERSION="3.3.0"
-SPK_VERSION="3.3.0-0001"
+VERSION="4.0.0"
+SPK_VERSION="4.0.0-0001"
 BASE_URL="https://cpan.zip"
-RELEASE_BASE="https://github.com/cwmoriarty/cwmoriarty/releases/download/v${VERSION}"
+RELEASE_BASE="https://github.com/cwmoriarty/syndirstat/releases/download/v${VERSION}"
 
 mkdir -p "${PACKAGES_DIR}" "${REPO_DIR}"
 rm -f "${PACKAGES_DIR}"/syn-dirstat-*.spk
@@ -61,7 +61,7 @@ cat <<EOF > "${REPO_DIR}/packages.json"
       "version": "${SPK_VERSION}",
       "dname": "SynDirStat",
       "name": "SynDirStat",
-      "desc": "Storage visualizer and multi-tier duplicate finder for Synology DSM 7. Provides Radial Sunburst and cushion treemaps, Collector Tray cleanup, DSM Bloat Radar, LBA-sorted exact, Archive X-Ray, and perceptual Image (MobileNetV3 ONNX) or Video (5-frame storyboards) deduplication, scheduled dedupe digests, bundled LGPLv2.1 ffmpeg, and Btrfs reflink or #recycle remediation.",
+      "desc": "Storage visualizer and duplicate finder for Synology DSM 7. Provides Radial Sunburst and cushion treemaps, Collector Tray cleanup, DSM Bloat Radar, LBA-sorted exact, perceptual Image, and Video (5-frame storyboards) deduplication, scheduled dedupe digests, bundled LGPLv2.1 ffmpeg, and Btrfs reflink or #recycle remediation.",
       "link": "${BASE_URL}/packages/syndirstat/syn-dirstat-all-${VERSION}.spk",
       "fallback_link": "${RELEASE_BASE}/syn-dirstat-all-${VERSION}.spk",
       "md5": "${ALL_MD5}",
@@ -89,7 +89,7 @@ cat <<EOF > "${REPO_DIR}/packages.json"
       "maintainer_url": "https://github.com/cwmoriarty",
       "distributor": "cwmoriarty",
       "distributor_url": "${BASE_URL}/",
-      "changelog": "${SPK_VERSION}: Unified dirstat platform release adding DaisyDisk-style Radial Sunburst view, docked Collector Tray cleanup with dry-run preview and #recycle/delete execution, dynamic product profiles, --reset-password CLI support, and smaller SPK footprint.",
+      "changelog": "${SPK_VERSION}: Lean v4.0 release with smaller SPK footprint, reqwest webhook TLS, cloud-placeholder guards, live Collector tree pruning, folder-scoped File Types, and lazy depth-capped subtrees for million-file volumes.",
       "arch": [
         "noarch",
         "all",
@@ -200,7 +200,7 @@ cat <<EOF > "${DEST_ROOT}/index.html"
         <span class="version-meta">v${SPK_VERSION}</span>
       </div>
       <p style="margin: 0; color: var(--text-secondary);">
-        Storage visualizer and multi-tier duplicate finder for Synology DSM 7. Scans volumes into Radial Sunburst and cushion treemaps, stages cleanup items in the Collector Tray, tracks DSM bloat, finds exact, Archive X-Ray, and perceptual Image (MobileNetV3 ONNX) or Video (5-frame storyboards) duplicates, and reclaims space via Btrfs reflink or #recycle.
+        Storage visualizer and duplicate finder for Synology DSM 7. Maps volumes into Radial Sunburst and cushion treemaps, stages cleanup in the Collector Tray, tracks DSM bloat, finds exact, perceptual image, and video duplicates, and reclaims space via Btrfs reflink or #recycle.
       </p>
 
       <div class="spk-links">
@@ -219,7 +219,7 @@ cat <<EOF > "${DEST_ROOT}/index.html"
       </div>
 
       <p class="note">
-        Looking for Linux (LinDirStat) or macOS (FinderStat)? Visit <a href="https://dirstat.app">dirstat.app</a>.
+        Looking for macOS (FinderStat), Linux (LinDirStat), or Windows (DirStat)? Visit <a href="https://dirstat.app">dirstat.app</a>.
       </p>
     </div>
 

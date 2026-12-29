@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, Datelike, Days, Local, NaiveDate, NaiveTime, TimeZone, Timelike};
-use dirstat_core::db::Database;
-use dirstat_core::models::ScanSchedule;
-use dirstat_core::scanner::Scanner;
+use dirstat_scan::db::Database;
+use dirstat_scan::models::ScanSchedule;
+use dirstat_scan::scanner::Scanner;
 use tokio::sync::watch;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

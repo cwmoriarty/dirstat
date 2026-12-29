@@ -11,9 +11,6 @@ mkdir -p "${OUT_DIR}"
 echo ">>> Building shared Web UI..."
 (cd "${ROOT_DIR}/web" && npm run build)
 
-echo ">>> Ensuring pinned MobileNetV3-Small ONNX model is available..."
-"${SCRIPT_DIR}/fetch-onnx-model.sh"
-
 build_target() {
     local RUST_TARGET="$1"
     local ARCH_SUFFIX="$2"

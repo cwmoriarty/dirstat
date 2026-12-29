@@ -6,11 +6,14 @@ license.workspace = true
 
 [features]
 default = []
-desktop = ["dep:tao", "dep:wry"]
+desktop = ["dep:tao", "dep:wry", "dep:muda"]
 
 [dependencies]
-dirstat-core = { path = "../dirstat-core" }
+dirstat-scan = { path = "../dirstat-scan" }
 dirstat-server = { path = "../dirstat-server" }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "signal"] }
 tao = { version = "0.38", optional = true }
 wry = { version = "0.58", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+muda = { version = "0.22", default-features = false, optional = true }

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
-use dirstat_core::product::ProductKind;
+use dirstat_scan::product::ProductKind;
 use dirstat_server::{ServerConfig, reset_password, shutdown_signal, start_server};
 
 #[derive(Debug, Parser)]
@@ -86,6 +86,7 @@ async fn main() {
         web_dir: cli.web_dir,
         launch_token: None,
         allow_unauth_localhost: true,
+        daemon_features: true,
     })
     .await
     {

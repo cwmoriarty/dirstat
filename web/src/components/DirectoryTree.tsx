@@ -24,6 +24,7 @@ interface DirectoryTreeProps {
   product?: ProductProfile;
   initialFilter?: string;
   onOpenInTreemap?: (path: string) => void;
+  onExpandTruncated?: (path: string) => Promise<void> | void;
   collectedPaths?: Set<string>;
   onToggleCollect?: (item: CollectedItem) => void;
 }
@@ -47,6 +48,7 @@ export const DirectoryTree: React.FC<DirectoryTreeProps> = ({
   product,
   initialFilter,
   onOpenInTreemap,
+  onExpandTruncated,
   collectedPaths,
   onToggleCollect,
 }) => {
@@ -72,7 +74,12 @@ export const DirectoryTree: React.FC<DirectoryTreeProps> = ({
     }
   }, [rootNode]);
 
-  const toggleExpand = (path: string) => {
+  const toggleExpand = (node: FileNode) => {
+    const path = node.path;
+    const willExpand = !expandedPaths.has(path);
+    if (willExpand && node.truncated && onExpandTruncated) {
+      onExpandTruncated(path);
+    }
     setExpandedPaths((prev) => {
       const next = new Set(prev);
       if (next.has(path)) {
@@ -299,11 +306,12 @@ export const DirectoryTree: React.FC<DirectoryTreeProps> = ({
 
               const node = row.node!;
               const isExpanded = expandedPaths.has(node.path) || Boolean(normalizedFilter);
-              const hasKids = node.is_dir && Boolean(node.children && node.children.length > 0);
+              const hasKids =
+                node.is_dir && (Boolean(node.children && node.children.length > 0) || Boolean(node.truncated));
               const pct = Math.min(100, (node.size / totalRootSize) * 100);
 
               return (
-                <tr key={row.key} onDoubleClick={() => node.is_dir && toggleExpand(node.path)}>
+                <tr key={row.key} onDoubleClick={() => node.is_dir && toggleExpand(node)}>
                   <td>
                     <div className="tree-cell" style={{ paddingLeft: `${row.depth * 20}px` }}>
                       <button
@@ -312,7 +320,7 @@ export const DirectoryTree: React.FC<DirectoryTreeProps> = ({
                         disabled={!hasKids || Boolean(normalizedFilter)}
                         onClick={(e) => {
                           e.stopPropagation();
-                          if (node.is_dir) toggleExpand(node.path);
+                          if (node.is_dir) toggleExpand(node);
                         }}
                         aria-label={isExpanded ? 'Collapse folder' : 'Expand folder'}
                       >

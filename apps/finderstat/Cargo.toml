@@ -14,5 +14,5 @@ desktop = ["dirstat-desktop/desktop"]
 
 [dependencies]
 clap.workspace = true
-dirstat-core = { path = "../../crates/dirstat-core" }
+dirstat-scan = { path = "../../crates/dirstat-scan" }
 dirstat-desktop = { path = "../../crates/dirstat-desktop" }

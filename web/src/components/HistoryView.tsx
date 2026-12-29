@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { ArrowRight, CalendarClock, History, Play, Plus, Trash2 } from 'lucide-react';
-import { SnapshotSummary, ComparisonResult, ScanSchedule, DedupeMode } from '../types';
+import { SnapshotSummary, ComparisonResult, ScanSchedule, DedupeMode, ProductProfile } from '../types';
 import {
   fetchHistory,
   compareSnapshots,
@@ -13,6 +13,7 @@ import {
 } from '../api/client';
 
 interface HistoryViewProps {
+  product: ProductProfile;
   onLoadSnapshot: (id: string) => void;
   latestSnapshotId?: string;
   defaultPath?: string;
@@ -26,10 +27,10 @@ const DEDUPE_MODE_LABELS: Record<DedupeMode, string> = {
   exact: 'Exact',
   image: 'Images',
   video: 'Videos',
-  archive: 'Archives',
 };
 
 export const HistoryView: React.FC<HistoryViewProps> = ({
+  product,
   onLoadSnapshot,
   latestSnapshotId,
   defaultPath,
@@ -65,7 +66,9 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
     try {
       const [list, scheds] = await Promise.all([
         fetchHistory(100),
-        fetchSchedules().catch(() => [] as ScanSchedule[]),
+        product.daemon_features
+          ? fetchSchedules().catch(() => [] as ScanSchedule[])
+          : Promise.resolve([] as ScanSchedule[]),
       ]);
       setSnapshots(list);
       setSchedules(scheds);
@@ -76,7 +79,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to load history');
     }
-  }, []);
+  }, [product.daemon_features]);
 
   useEffect(() => {
     loadData();
@@ -440,69 +443,77 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
     <div className="history-container">
       {renderTrendChart()}
 
-      <div className="panel-box">
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '12px' }}>
-          <CalendarClock size={16} strokeWidth={1.5} className="text-secondary" />
-          <h3 style={{ margin: 0 }}>Scheduled scans</h3>
-        </div>
-        <p className="text-secondary" style={{ marginBottom: '12px' }}>
-          Automate snapshots to build storage history.
-        </p>
+      {product.daemon_features && (
+        <div className="panel-box">
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '12px' }}>
+            <CalendarClock size={16} strokeWidth={1.5} className="text-secondary" />
+            <h3 style={{ margin: 0 }}>Scheduled scans</h3>
+          </div>
+          <p className="text-secondary" style={{ marginBottom: '12px' }}>
+            Automate snapshots to build storage history.
+          </p>
 
-        <form className="schedule-form" onSubmit={handleAddSchedule}>
-          <input
-            type="text"
-            className="dsm-input mono"
-            style={{ flex: 1, minWidth: '220px' }}
-            placeholder="/volume1"
-            value={schedPath}
-            onChange={(e) => setSchedPath(e.target.value)}
-            aria-label="Schedule target directory"
-          />
-          <select
-            className="dsm-select"
-            value={schedFreq}
-            onChange={(e) => setSchedFreq(e.target.value as 'hourly' | 'daily' | 'weekly')}
-            aria-label="Schedule frequency"
-          >
-            <option value="hourly">Hourly</option>
-            <option value="daily">Daily</option>
-            <option value="weekly">Weekly</option>
-          </select>
-          {schedFreq === 'weekly' && (
+          <form className="schedule-form" onSubmit={handleAddSchedule}>
+            <input
+              type="text"
+              className="dsm-input mono"
+              style={{ flex: 1, minWidth: '220px' }}
+              placeholder={
+                product.platform === 'macos'
+                  ? '/Users'
+                  : product.platform === 'linux'
+                    ? '/home'
+                    : product.platform === 'windows'
+                      ? 'C:\\'
+                      : '/volume1'
+              }
+              value={schedPath}
+              onChange={(e) => setSchedPath(e.target.value)}
+              aria-label="Schedule target directory"
+            />
             <select
               className="dsm-select"
-              value={schedWeekday}
-              onChange={(e) => setSchedWeekday(Number(e.target.value))}
-              aria-label="Day of week"
+              value={schedFreq}
+              onChange={(e) => setSchedFreq(e.target.value as 'hourly' | 'daily' | 'weekly')}
+              aria-label="Schedule frequency"
             >
-              {WEEKDAYS.map((day, idx) => (
-                <option key={day} value={idx}>{day}</option>
-              ))}
+              <option value="hourly">Hourly</option>
+              <option value="daily">Daily</option>
+              <option value="weekly">Weekly</option>
             </select>
-          )}
-          <input
-            type="time"
-            className="dsm-input tabular"
-            value={schedTime}
-            onChange={(e) => setSchedTime(e.target.value)}
-            aria-label="Run time"
-          />
-          <label className="keep-rule-field">
-            <span className="tb-label">Post-scan dedupe</span>
-            <select
-              className="dsm-select"
-              value={schedDedupeMode}
-              onChange={(e) => setSchedDedupeMode(e.target.value as '' | DedupeMode)}
-              aria-label="Post-scan dedupe mode"
-            >
-              <option value="">Off</option>
-              <option value="exact">Exact</option>
-              <option value="image">Images</option>
-              <option value="video">Videos</option>
-              <option value="archive">Archives</option>
-            </select>
-          </label>
+            {schedFreq === 'weekly' && (
+              <select
+                className="dsm-select"
+                value={schedWeekday}
+                onChange={(e) => setSchedWeekday(Number(e.target.value))}
+                aria-label="Day of week"
+              >
+                {WEEKDAYS.map((day, idx) => (
+                  <option key={day} value={idx}>{day}</option>
+                ))}
+              </select>
+            )}
+            <input
+              type="time"
+              className="dsm-input tabular"
+              value={schedTime}
+              onChange={(e) => setSchedTime(e.target.value)}
+              aria-label="Run time"
+            />
+            <label className="keep-rule-field">
+              <span className="tb-label">Post-scan dedupe</span>
+              <select
+                className="dsm-select"
+                value={schedDedupeMode}
+                onChange={(e) => setSchedDedupeMode(e.target.value as '' | DedupeMode)}
+                aria-label="Post-scan dedupe mode"
+              >
+                <option value="">Off</option>
+                <option value="exact">Exact</option>
+                <option value="image">Images</option>
+                {product.supports_video_dedupe && <option value="video">Videos</option>}
+              </select>
+            </label>
           {schedDedupeMode !== '' && (
             <label className="keep-rule-field">
               <span className="tb-label">Alert above (GB)</span>
@@ -638,6 +649,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
           </div>
         )}
       </div>
+      )}
 
       <div className="panel-box">
         <h3>Compare snapshots</h3>

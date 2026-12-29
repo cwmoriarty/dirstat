@@ -79,7 +79,14 @@ export function computeSunburstArcs(
     const positiveKids = kids.filter((c) => Number.isFinite(c.size) && c.size > 0);
     if (positiveKids.length === 0) continue;
 
-    const sorted = [...positiveKids].sort((a, b) => b.size - a.size);
+    let alreadySorted = true;
+    for (let i = 1; i < positiveKids.length; i++) {
+      if (positiveKids[i].size > positiveKids[i - 1].size) {
+        alreadySorted = false;
+        break;
+      }
+    }
+    const sorted = alreadySorted ? positiveKids : [...positiveKids].sort((a, b) => b.size - a.size);
     const totalChildBytes = sorted.reduce((acc, c) => acc + c.size, 0);
     if (!Number.isFinite(totalChildBytes) || totalChildBytes <= 0) continue;
 

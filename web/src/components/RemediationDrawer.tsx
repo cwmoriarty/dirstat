@@ -1,33 +1,44 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Eye, Play, X } from 'lucide-react';
 import {
+  ProductProfile,
   RemediationAction,
   RemediationOp,
   RemediationOutcome,
   RemediationPlan,
 } from '../types';
 import { executeRemediation, formatBytes, planRemediation } from '../api/client';
+import { isCloudSyncPath } from '../utils/treeOps';
 
 interface RemediationDrawerProps {
+  product: ProductProfile;
   operations: RemediationOp[];
   scanRoot: string;
   onClearSelection: () => void;
   onExecuted: (action: RemediationAction, outcome: RemediationOutcome) => void;
 }
 
-const ACTION_LABELS: Record<RemediationAction, string> = {
-  recycle: 'Move to #recycle',
-  reflink: 'Reflink Btrfs extents',
-  hardlink: 'Replace with hardlink',
-  delete: 'Permanent delete',
-};
+function availableActions(product: ProductProfile): { key: RemediationAction; label: string }[] {
+  const list: { key: RemediationAction; label: string }[] = [
+    { key: 'recycle', label: `Move to ${product.trash_label}` },
+  ];
+  if (product.supports_reflink) {
+    list.push({ key: 'reflink', label: 'Reflink Btrfs extents' });
+  }
+  list.push({ key: 'hardlink', label: 'Replace with hardlink' });
+  list.push({ key: 'delete', label: 'Permanent delete' });
+  return list;
+}
 
 export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
+  product,
   operations,
   scanRoot,
   onClearSelection,
   onExecuted,
 }) => {
+  const actionOptions = useMemo(() => availableActions(product), [product]);
+  const isSynology = product.platform === 'synology';
   const [action, setAction] = useState<RemediationAction>('recycle');
   const [confirmPermanent, setConfirmPermanent] = useState(false);
   const [createRecycleIfMissing, setCreateRecycleIfMissing] = useState(false);
@@ -46,6 +57,15 @@ export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
 
   const totalTargets = useMemo(
     () => operations.reduce((sum, op) => sum + op.target_paths.length, 0),
+    [operations],
+  );
+
+  const cloudSyncCount = useMemo(
+    () =>
+      operations.reduce(
+        (sum, op) => sum + op.target_paths.filter((p) => isCloudSyncPath(p)).length,
+        0,
+      ),
     [operations],
   );
 
@@ -209,14 +229,14 @@ export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
               onChange={(e) => setAction(e.target.value as RemediationAction)}
               disabled={executing}
             >
-              {(Object.keys(ACTION_LABELS) as RemediationAction[]).map((key) => (
+              {actionOptions.map(({ key, label }) => (
                 <option key={key} value={key}>
-                  {ACTION_LABELS[key]}
+                  {label}
                 </option>
               ))}
             </select>
 
-            {action === 'recycle' && (
+            {action === 'recycle' && isSynology && (
               <label className="dsm-check-label">
                 <input
                   type="checkbox"
@@ -262,8 +282,20 @@ export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
           </div>
         </div>
 
-        {(planning || planError || execError || (plan && (plan.pinned_bytes > 0 || plan.warnings.length > 0))) && (
+        {(planning ||
+          planError ||
+          execError ||
+          (cloudSyncCount > 0 && (action === 'recycle' || action === 'delete')) ||
+          (plan && (plan.pinned_bytes > 0 || plan.warnings.length > 0))) && (
           <div className="remediation-notices">
+            {cloudSyncCount > 0 && (action === 'recycle' || action === 'delete') && (
+              <span className="remediation-notice text-warn">
+                <AlertTriangle size={13} strokeWidth={1.75} aria-hidden="true" />
+                <span>
+                  {cloudSyncCount} {cloudSyncCount === 1 ? 'target is' : 'targets are'} inside a cloud-synced folder. Removing them also deletes synced copies in cloud storage.
+                </span>
+              </span>
+            )}
             {planning && <span className="text-muted">Calculating physical space freed…</span>}
             {plan && plan.pinned_bytes > 0 && (
               <span className="remediation-notice text-warn">
@@ -289,12 +321,22 @@ export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
         ref={dryRunDialogRef}
         aria-labelledby="dry-run-dialog-title"
         className="dsm-dialog"
-        onMouseDown={(e) => {
-          dryRunBackdropDownRef.current = e.target === dryRunDialogRef.current;
+        {...({ closedby: 'any' } as Record<string, string>)}
+        onPointerDown={(e) => {
+          const dlg = dryRunDialogRef.current;
+          if (!dlg) return;
+          const r = dlg.getBoundingClientRect();
+          dryRunBackdropDownRef.current =
+            e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
         }}
-        onClick={(e) => {
-          if (dryRunBackdropDownRef.current && e.target === dryRunDialogRef.current) {
-            dryRunDialogRef.current?.close();
+        onPointerUp={(e) => {
+          const dlg = dryRunDialogRef.current;
+          if (!dlg) return;
+          const r = dlg.getBoundingClientRect();
+          const outside =
+            e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+          if (dryRunBackdropDownRef.current && outside && !('closedBy' in HTMLDialogElement.prototype)) {
+            dlg.close();
           }
           dryRunBackdropDownRef.current = false;
         }}
@@ -315,7 +357,7 @@ export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
             <div className="diff-stats-strip" style={{ marginBottom: '12px' }}>
               <div className="diff-stat-item">
                 <span>Action</span>
-                <strong>{ACTION_LABELS[action]}</strong>
+                <strong>{actionOptions.find((o) => o.key === action)?.label || action}</strong>
               </div>
               <div className="diff-stat-item">
                 <span>Planned</span>

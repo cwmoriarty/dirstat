@@ -5,13 +5,17 @@ import {
   ChevronRight,
   Disc,
   Download,
+  ExternalLink,
+  FileSpreadsheet,
   FolderTree,
   Grid2x2,
   Lock,
+  Plus,
   Trash2,
 } from 'lucide-react';
-import { BloatCategory, BloatResponse, ProductProfile, ScanSnapshot, ViewTab, VolumeInfo } from '../types';
-import { fetchBloat, findMatchingVolume, formatBytes, getExportUrl, getExtensionColor } from '../api/client';
+import { BloatCategory, BloatResponse, CollectedItem, ProductProfile, ScanSnapshot, ViewTab, VolumeInfo } from '../types';
+import { fetchBloat, findMatchingVolume, formatBytes, getExportUrl, getExtensionColor, openFullDiskAccess } from '../api/client';
+import { downloadAuditReport } from '../utils/exportReport';
 
 const BLOAT_CATEGORIES: { category: BloatCategory; label: string; filter: string }[] = [
   { category: 'synology_drive', label: '@synologydrive', filter: '@synologydrive' },
@@ -30,6 +34,7 @@ interface OverviewProps {
   onInspectExtension: (ext: string) => void;
   onInspectDirectoriesFilter: (filter: string) => void;
   onScanPath: (path: string) => void;
+  onStageItems?: (items: CollectedItem[]) => void;
   scanActive: boolean;
 }
 
@@ -42,6 +47,7 @@ export const Overview: React.FC<OverviewProps> = ({
   onInspectExtension,
   onInspectDirectoriesFilter,
   onScanPath,
+  onStageItems,
   scanActive,
 }) => {
   const [showAccessDetails, setShowAccessDetails] = useState(false);
@@ -99,6 +105,8 @@ export const Overview: React.FC<OverviewProps> = ({
 
   const recycleBytes = snapshot?.recycle_bytes ?? 0;
   const hardlinkSaved = snapshot?.hardlink_saved_bytes ?? 0;
+  const cloudOnlyFiles = snapshot?.cloud_only_files ?? 0;
+  const cloudOnlyBytes = snapshot?.cloud_only_bytes ?? 0;
   const inaccessibleDirs = snapshot?.inaccessible_dirs ?? 0;
   const btrfs = snapshot?.btrfs_info;
   const bloatReport = bloatResp?.bloat_report || snapshot?.bloat_report;
@@ -107,6 +115,7 @@ export const Overview: React.FC<OverviewProps> = ({
   const totalBytes = currentVol?.total_bytes ?? 0;
   const usedBytes = currentVol?.used_bytes ?? 0;
   const freeBytes = currentVol?.free_bytes ?? 0;
+  const purgeableBytes = currentVol?.purgeable_bytes ?? 0;
   const scannedOnVol = snapshot ? Math.min(usedBytes, snapshot.total_allocated || snapshot.total_bytes) : 0;
   const otherUsedBytes = snapshot ? Math.max(0, usedBytes - scannedOnVol) : 0;
   const scannedPct = totalBytes > 0 ? (scannedOnVol / totalBytes) * 100 : 0;
@@ -199,6 +208,15 @@ export const Overview: React.FC<OverviewProps> = ({
                   <div className="vol-legend-val tabular">{currentVol ? formatBytes(freeBytes) : '—'}</div>
                 </div>
               </div>
+              {purgeableBytes > 0 && (
+                <div className="vol-legend-item" title="macOS APFS purgeable space reclaimable by the OS">
+                  <span className="vol-legend-dot vol-dot-purgeable" aria-hidden="true" />
+                  <div>
+                    <div className="vol-legend-label">Purgeable</div>
+                    <div className="vol-legend-val tabular">{formatBytes(purgeableBytes)}</div>
+                  </div>
+                </div>
+              )}
             </>
           ) : (
             <>
@@ -216,6 +234,15 @@ export const Overview: React.FC<OverviewProps> = ({
                   <div className="vol-legend-val tabular">{currentVol ? formatBytes(freeBytes) : '—'}</div>
                 </div>
               </div>
+              {purgeableBytes > 0 && (
+                <div className="vol-legend-item" title="macOS APFS purgeable space reclaimable by the OS">
+                  <span className="vol-legend-dot vol-dot-purgeable" aria-hidden="true" />
+                  <div>
+                    <div className="vol-legend-label">Purgeable</div>
+                    <div className="vol-legend-val tabular">{formatBytes(purgeableBytes)}</div>
+                  </div>
+                </div>
+              )}
             </>
           )}
         </div>
@@ -318,6 +345,15 @@ export const Overview: React.FC<OverviewProps> = ({
                   <FolderTree size={15} strokeWidth={1.5} />
                   <span>Directories</span>
                 </button>
+                <button
+                  type="button"
+                  className="dsm-btn"
+                  onClick={() => downloadAuditReport(snapshot, product, currentVol)}
+                  title="Download standalone HTML/PDF storage audit report"
+                >
+                  <FileSpreadsheet size={15} strokeWidth={1.5} />
+                  <span>Report</span>
+                </button>
                 <a className="dsm-btn" href={getExportUrl('csv', snapshot.id)}>
                   <Download size={15} strokeWidth={1.5} />
                   <span>CSV</span>
@@ -331,7 +367,9 @@ export const Overview: React.FC<OverviewProps> = ({
           ) : (
             <div className="quick-start">
               <p className="text-secondary">
-                Pick a volume or shared folder to map. Scans are read-only and run in the background.
+                {product.platform === 'synology'
+                  ? 'Pick a volume or shared folder to map. Scans are read-only and run in the background.'
+                  : 'Pick a drive or folder to map. Scans are read-only and run in the background.'}
               </p>
               <div className="quick-start-list">
                 {volumes.flatMap((v) => [
@@ -411,6 +449,33 @@ export const Overview: React.FC<OverviewProps> = ({
                             <span>Inspect</span>
                           </button>
                         )}
+                        {hasData &&
+                          onStageItems &&
+                          entry &&
+                          entry.paths.length > 0 &&
+                          (category === 'recycle_bin' ||
+                            category === 'system_caches' ||
+                            category === 'developer_data') && (
+                            <button
+                              type="button"
+                              className="dsm-btn dsm-btn-sm"
+                              onClick={() => {
+                                const perPathBytes = Math.round(logical / entry.paths.length);
+                                onStageItems(
+                                  entry.paths.map((p) => ({
+                                    path: p,
+                                    name: p.split('/').filter(Boolean).pop() || p,
+                                    size: perPathBytes,
+                                    is_dir: true,
+                                  })),
+                                );
+                              }}
+                              title={`Stage ${label} folders in Collector Tray`}
+                            >
+                              <Plus size={12} strokeWidth={1.75} />
+                              <span>Collect</span>
+                            </button>
+                          )}
                       </div>
                     </div>
                   );
@@ -431,6 +496,14 @@ export const Overview: React.FC<OverviewProps> = ({
                   <span>Hardlink deduplication savings</span>
                   <strong className="tabular text-positive">{formatBytes(hardlinkSaved)}</strong>
                 </div>
+                {cloudOnlyFiles > 0 && (
+                  <div className="summary-row" title="Cloud placeholders occupy 0 B locally and are never downloaded during scanning or deduplication">
+                    <span>Cloud-only placeholders</span>
+                    <strong className="tabular text-secondary">
+                      {cloudOnlyFiles.toLocaleString()} {cloudOnlyFiles === 1 ? 'file' : 'files'} ({formatBytes(cloudOnlyBytes)} remote · 0 B local)
+                    </strong>
+                  </div>
+                )}
                 {btrfs?.is_btrfs && (
                   <div className="summary-row">
                     <span>Btrfs mount options</span>
@@ -476,12 +549,26 @@ export const Overview: React.FC<OverviewProps> = ({
                   </div>
                   <p className="text-secondary" style={{ fontSize: '12px', marginTop: '6px' }}>
                     {product.platform === 'macos' ? (
-                      <>
-                        On macOS, grant Full Disk Access under System Settings ➔ Privacy &amp; Security ➔ Full Disk Access for <code>{product.name}</code>.
-                      </>
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                        <span>
+                          On macOS, grant Full Disk Access under System Settings ➔ Privacy &amp; Security ➔ Full Disk Access for <code>{product.name}</code>.
+                        </span>
+                        <button
+                          type="button"
+                          className="dsm-btn dsm-btn-sm"
+                          onClick={() => openFullDiskAccess().catch(() => {})}
+                        >
+                          <ExternalLink size={12} strokeWidth={1.5} />
+                          <span>Open Full Disk Access</span>
+                        </button>
+                      </span>
                     ) : product.platform === 'linux' ? (
                       <>
                         Some system folders require elevated read permissions or group membership to inspect.
+                      </>
+                    ) : product.platform === 'windows' ? (
+                      <>
+                        Protected system directories require Administrator access to inspect.
                       </>
                     ) : (
                       <>
@@ -502,14 +589,45 @@ export const Overview: React.FC<OverviewProps> = ({
           ) : (
             <ul className="insight-list">
               <li>
-                <strong>Hardlink deduplication:</strong> Shared inodes are counted once in physical allocation while keeping apparent logical sizes intact.
+                <strong>Hardlink deduplication:</strong> Shared inodes are counted once in physical allocation while keeping logical sizes intact.
               </li>
-              <li>
-                <strong>Btrfs CoW and compression:</strong> Copy-on-write clones and transparent zstd/zlib compression reduce physical blocks relative to logical bytes.
-              </li>
-              <li>
-                <strong>Snapshot isolation:</strong> Read-only <code>#snapshot</code> and <code>@sharesnap</code> trees are skipped by default to avoid double-counting.
-              </li>
+              {product.platform === 'macos' ? (
+                <>
+                  <li>
+                    <strong>macOS Space Radar:</strong> Tracks <code>Library/Caches</code>, Xcode <code>DerivedData</code>, simulators, containers, and <code>.Trash</code>.
+                  </li>
+                  <li>
+                    <strong>Safe cleanup:</strong> Stage files in the Collector Tray and move them to macOS Trash, or reveal any item directly in Finder.
+                  </li>
+                </>
+              ) : product.platform === 'linux' ? (
+                <>
+                  <li>
+                    <strong>Linux Space Radar:</strong> Tracks package caches, systemd journals, Docker/Podman storage, snapshots, and FreeDesktop Trash.
+                  </li>
+                  <li>
+                    <strong>Safe cleanup:</strong> Stage files in the Collector Tray, move them to Trash, or reclaim space via Btrfs reflink deduplication.
+                  </li>
+                </>
+              ) : product.platform === 'windows' ? (
+                <>
+                  <li>
+                    <strong>Windows Space Radar:</strong> Tracks <code>$Recycle.Bin</code>, temp caches, build directories, WSL/Docker data, and <code>Windows.old</code>.
+                  </li>
+                  <li>
+                    <strong>Safe cleanup:</strong> Stage files in the Collector Tray and move them to Recycle Bin, or show any item in File Explorer.
+                  </li>
+                </>
+              ) : (
+                <>
+                  <li>
+                    <strong>Btrfs CoW and compression:</strong> Copy-on-write clones and transparent zstd/zlib compression reduce physical blocks relative to logical bytes.
+                  </li>
+                  <li>
+                    <strong>Snapshot isolation:</strong> Read-only <code>#snapshot</code> and <code>@sharesnap</code> trees are skipped by default to avoid double-counting.
+                  </li>
+                </>
+              )}
             </ul>
           )}
         </div>

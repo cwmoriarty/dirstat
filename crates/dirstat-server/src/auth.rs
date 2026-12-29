@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, HeaderValue, Request, header};
-use dirstat_core::db::Database;
-use dirstat_core::models::now_unix_secs;
+use dirstat_scan::db::Database;
+use dirstat_scan::models::now_unix_secs;
 use hmac::{Hmac, Mac};
 use pbkdf2::pbkdf2_hmac;
 use serde::{Deserialize, Serialize};
@@ -214,7 +214,11 @@ impl AuthManager {
         if !self.enabled() {
             return true;
         }
-        if !path.starts_with("/api/") || path.starts_with("/api/auth/") || path == "/api/health" {
+        if !path.starts_with("/api/")
+            || path.starts_with("/api/auth/")
+            || path == "/api/health"
+            || path == "/api/product"
+        {
             return true;
         }
         self.is_authenticated(headers)

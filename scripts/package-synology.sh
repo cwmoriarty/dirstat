@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# SynDirStat SPK Assembler for Synology DSM 7 (v3.3.0-0001, no TUI)
+# SynDirStat SPK Assembler for Synology DSM 7 (v4.0.0-0001)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 BUILD_DIR="${ROOT_DIR}/build"
 BUILD_BIN_DIR="${BUILD_DIR}/bin"
 PACKAGING_DIR="${ROOT_DIR}/packaging/synology"
-VERSION="3.3.0"
+VERSION="4.0.0"
 PACKAGES_OUTPUT="${ROOT_DIR}/packages/syndirstat"
 
 mkdir -p "${PACKAGES_OUTPUT}"
@@ -62,12 +62,11 @@ build_spk() {
     echo ">>> Assembling SPK: ${OUTPUT_SPK} (Target: ${ARCH_NAME})..."
     rm -rf "${WORK_DIR}"
     mkdir -p "${WORK_DIR}/package/bin"
-    mkdir -p "${WORK_DIR}/package/models"
     mkdir -p "${WORK_DIR}/package/ui/images"
     mkdir -p "${WORK_DIR}/scripts"
     mkdir -p "${WORK_DIR}/conf"
 
-    # 1. Copy binaries (syndirstat + bundled LGPLv2.1 ffmpeg; no TUI)
+    # 1. Copy binaries (syndirstat + bundled LGPLv2.1 ffmpeg)
     if [ "${ARCH_NAME}" = "all" ]; then
         for BIN_BASE in syndirstat ffmpeg; do
             cp "${BUILD_BIN_DIR}/${BIN_BASE}-amd64" "${WORK_DIR}/package/bin/${BIN_BASE}-amd64"
@@ -82,30 +81,10 @@ build_spk() {
         done
     fi
 
-    # 1b. Bundled MobileNetV3-Small ONNX model
-    if [ ! -f "${BUILD_DIR}/models/mobilenetv3.onnx" ]; then
-        "${SCRIPT_DIR}/fetch-onnx-model.sh"
-    fi
-    cp "${BUILD_DIR}/models/mobilenetv3.onnx" "${WORK_DIR}/package/models/mobilenetv3.onnx"
-    chmod 644 "${WORK_DIR}/package/models/mobilenetv3.onnx"
-
-    # 1c. Third-party notices
-    cat << 'EOF' > "${WORK_DIR}/package/THIRD_PARTY_LICENSES.txt"
-SynDirStat Third-Party Software Notices
-=======================================
-
-1. FFmpeg 7.1.1 (LGPL v2.1)
-   Bundled binary: bin/ffmpeg (decoder-only static build, --disable-gpl --disable-nonfree --disable-version3)
-   License: GNU Lesser General Public License v2.1 (LGPLv2.1)
-   License text: https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html
-   Corresponding source: https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz
-
-2. MobileNetV3-Small ONNX Feature Extractor (Apache-2.0)
-   Bundled model: models/mobilenetv3.onnx (mnv3s_feat_fp16.onnx, 1024-D penultimate features)
-   Upstream weights: timm/mobilenetv3_small_100.lamb_in1k (Apache License 2.0)
-   ONNX export: https://huggingface.co/t9749/mobilenetv3-small-features-onnx (Apache License 2.0)
-   License text: https://www.apache.org/licenses/LICENSE-2.0
-EOF
+    # 1b. Include LICENSE and third-party notices (MIT + Apache-2.0 + LGPLv2.1)
+    cp "${ROOT_DIR}/LICENSE" "${WORK_DIR}/package/LICENSE"
+    cp "${ROOT_DIR}/THIRD_PARTY_NOTICES.md" "${WORK_DIR}/package/THIRD_PARTY_LICENSES.txt"
+    chmod 644 "${WORK_DIR}/package/LICENSE" "${WORK_DIR}/package/THIRD_PARTY_LICENSES.txt"
 
     # 2. UI config and icons
     cp "${PACKAGING_DIR}/ui/config" "${WORK_DIR}/package/ui/config"
@@ -152,13 +131,13 @@ build_spk "all" "amd64" "noarch"
 
 ALL_SPK="${PACKAGES_OUTPUT}/syn-dirstat-all-${VERSION}.spk"
 ALL_BYTES=$(stat -f%z "${ALL_SPK}" 2>/dev/null || stat -c%s "${ALL_SPK}")
-MAX_BYTES=$((35 * 1024 * 1024))
+MAX_BYTES=$((28 * 1024 * 1024))
 if [ "${ALL_BYTES}" -ge "${MAX_BYTES}" ]; then
-    echo "ERROR: ${ALL_SPK} is ${ALL_BYTES} bytes (exceeds 35 MB budget ${MAX_BYTES})" >&2
+    echo "ERROR: ${ALL_SPK} is ${ALL_BYTES} bytes (exceeds 28 MB budget ${MAX_BYTES})" >&2
     exit 1
 fi
 
 echo "======================================================"
-echo " All Synology SPK packages generated (< 35 MB verified):"
+echo " All Synology SPK packages generated (< 28 MB verified):"
 ls -lh "${PACKAGES_OUTPUT}"/*.spk
 echo "======================================================"

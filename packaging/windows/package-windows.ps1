@@ -1,0 +1,49 @@
+$ErrorActionPreference = "Stop"
+
+# Assemble portable DirStat Windows 10/11 release zip (zero installer, zero Registry writes).
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$RootDir = (Resolve-Path (Join-Path $ScriptDir "..\..")).Path
+$Version = "4.0.0"
+$OutDir = Join-Path $RootDir "build\windows"
+$StageDir = Join-Path $OutDir "DirStat-$Version-windows-x86_64"
+$ZipPath = Join-Path $OutDir "DirStat-$Version-windows-x86_64.zip"
+
+New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+
+Write-Host ">>> Building shared Web UI..."
+Push-Location (Join-Path $RootDir "web")
+npm run build
+Pop-Location
+
+Write-Host ">>> Building DirStat release binary (Windows x86_64)..."
+Push-Location $RootDir
+cargo build --release -p dirstat-win
+Pop-Location
+
+if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
+if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
+New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
+
+Copy-Item (Join-Path $RootDir "target\release\dirstat.exe") (Join-Path $StageDir "dirstat.exe")
+Copy-Item (Join-Path $RootDir "LICENSE") (Join-Path $StageDir "LICENSE.txt")
+Copy-Item (Join-Path $RootDir "THIRD_PARTY_NOTICES.md") (Join-Path $StageDir "THIRD_PARTY_NOTICES.md")
+
+@"
+DirStat $Version (Windows 10 / 11 Portable)
+
+- Run dirstat.exe to launch the native desktop window (uses built-in Edge WebView2).
+- Run `dirstat.exe --browser` to open in your default browser instead of WebView2.
+- Run `dirstat.exe --serve` to run in headless web-server mode.
+- Create an empty file named `portable.txt` next to dirstat.exe (or pass `--portable`)
+  to keep SQLite history and settings inside a local `dirstat-data` folder.
+- Writes zero Windows Registry keys.
+
+Need Windows XP SP3 through Windows 8.1 support? Download `dirstat-classic.exe`
+from https://github.com/cwmoriarty/dirstat/releases
+"@ | Set-Content -Encoding UTF8 (Join-Path $StageDir "README.txt")
+
+Compress-Archive -Path "$StageDir\*" -DestinationPath $ZipPath -CompressionLevel Optimal
+Remove-Item -Recurse -Force $StageDir
+
+Write-Host ">>> Created $ZipPath"
+Get-Item $ZipPath | Select-Object Name, Length

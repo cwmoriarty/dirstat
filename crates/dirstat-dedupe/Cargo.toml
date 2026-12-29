@@ -1,0 +1,27 @@
+[package]
+name = "dirstat-dedupe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+video-dedupe = []
+
+[dependencies]
+blake3.workspace = true
+dirstat-scan = { path = "../dirstat-scan" }
+image.workspace = true
+kamadak-exif.workspace = true
+libc.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+xxhash-rust.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+xattr.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

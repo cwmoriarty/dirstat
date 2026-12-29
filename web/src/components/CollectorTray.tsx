@@ -1,14 +1,15 @@
-import React, { useEffect, useId, useRef, useState } from 'react';
-import { Trash2, X } from 'lucide-react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, Trash2, X } from 'lucide-react';
 import type { CollectedItem, CollectorAction, CollectorOutcome, ProductProfile } from '../types';
 import { formatBytes, remediateCollector } from '../api/client';
+import { isCloudSyncPath } from '../utils/treeOps';
 
 interface CollectorTrayProps {
   items: CollectedItem[];
   product: ProductProfile;
   onRemoveItem: (path: string) => void;
   onClearAll: () => void;
-  onCompleted: (removedPaths: string[]) => void;
+  onCompleted: (removedPaths: string[], freedBytes: number, action: CollectorAction) => void;
 }
 
 export const CollectorTray: React.FC<CollectorTrayProps> = ({
@@ -19,6 +20,7 @@ export const CollectorTray: React.FC<CollectorTrayProps> = ({
   onCompleted,
 }) => {
   const [action, setAction] = useState<CollectorAction>('trash');
+  const [confirmPermanent, setConfirmPermanent] = useState(false);
   const [busy, setBusy] = useState(false);
   const [preview, setPreview] = useState<CollectorOutcome | null>(null);
   const [result, setResult] = useState<CollectorOutcome | null>(null);
@@ -38,6 +40,11 @@ export const CollectorTray: React.FC<CollectorTrayProps> = ({
     return () => dialog.removeEventListener('close', onClose);
   }, []);
 
+  const cloudSyncItems = useMemo(
+    () => items.filter((it) => isCloudSyncPath(it.path)),
+    [items],
+  );
+
   if (items.length === 0) {
     return null;
   }
@@ -45,6 +52,7 @@ export const CollectorTray: React.FC<CollectorTrayProps> = ({
   const totalBytes = items.reduce((acc, it) => acc + it.size, 0);
 
   const openModal = () => {
+    setConfirmPermanent(false);
     setPreview(null);
     setResult(null);
     setError(null);
@@ -82,9 +90,11 @@ export const CollectorTray: React.FC<CollectorTrayProps> = ({
         false,
       );
       setResult(out);
-      const removed = out.results.filter((r) => r.succeeded).map((r) => r.path);
+      const removed = out.results
+        .filter((r) => r.succeeded)
+        .map((r) => r.path);
       if (removed.length > 0) {
-        onCompleted(removed);
+        onCompleted(removed, out.freed_bytes, action);
       }
       if (out.failed === 0) {
         dialogRef.current?.close('done');
@@ -154,6 +164,7 @@ export const CollectorTray: React.FC<CollectorTrayProps> = ({
                 checked={action === 'trash'}
                 onChange={() => {
                   setAction('trash');
+                  setConfirmPermanent(false);
                   setPreview(null);
                 }}
               />
@@ -166,12 +177,40 @@ export const CollectorTray: React.FC<CollectorTrayProps> = ({
                 checked={action === 'delete'}
                 onChange={() => {
                   setAction('delete');
+                  setConfirmPermanent(false);
                   setPreview(null);
                 }}
               />
               <span>Delete permanently</span>
             </label>
           </div>
+
+          {cloudSyncItems.length > 0 && (
+            <div className="access-callout" style={{ marginTop: 0 }} role="alert">
+              <div className="access-callout-title">
+                <AlertTriangle size={14} strokeWidth={1.75} aria-hidden="true" />
+                <span>
+                  {cloudSyncItems.length}{' '}
+                  {cloudSyncItems.length === 1 ? 'item is' : 'items are'} in a cloud-synced folder
+                </span>
+              </div>
+              <p className="text-secondary" style={{ fontSize: '12px', marginTop: '4px' }}>
+                Removing synced files deletes them from cloud storage and other synced devices. To free local space safely, use your cloud provider&apos;s &ldquo;Remove Download&rdquo; or &ldquo;Free up space&rdquo; option instead.
+              </p>
+            </div>
+          )}
+
+          {action === 'delete' && (
+            <label className="dsm-check-label text-danger">
+              <input
+                type="checkbox"
+                checked={confirmPermanent}
+                onChange={(e) => setConfirmPermanent(e.target.checked)}
+                disabled={busy}
+              />
+              <span>I understand permanent deletion cannot be undone</span>
+            </label>
+          )}
 
           <div className="collector-modal-list">
             {items.map((it) => (
@@ -234,7 +273,7 @@ export const CollectorTray: React.FC<CollectorTrayProps> = ({
             <button
               type="button"
               className={`dsm-btn ${action === 'delete' ? 'dsm-btn-danger' : 'dsm-btn-primary'}`}
-              disabled={busy}
+              disabled={busy || (action === 'delete' && !confirmPermanent)}
               onClick={runExecute}
             >
               {busy

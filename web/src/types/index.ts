@@ -11,6 +11,7 @@ export interface VolumeInfo {
   total_bytes: number;
   used_bytes: number;
   free_bytes: number;
+  purgeable_bytes?: number;
   percent_used: number;
   filesystem_type: string;
   is_synology: boolean;
@@ -31,6 +32,7 @@ export interface FileNode {
   is_recycle?: boolean;
   is_syno_meta?: boolean;
   is_aggregate?: boolean;
+  truncated?: boolean;
   error?: string;
 }
 
@@ -73,15 +75,18 @@ export interface BloatCategorySpec {
 }
 
 export interface ProductProfile {
-  id: 'syndirstat' | 'lindirstat' | 'finderstat';
+  id: 'syndirstat' | 'lindirstat' | 'finderstat' | 'dirstat';
   name: string;
-  platform: 'synology' | 'linux' | 'macos';
+  platform: 'synology' | 'linux' | 'macos' | 'windows';
   version: string;
   radar_title: string;
   trash_label: string;
   reveal_label: string;
   can_reveal_in_os: boolean;
   supports_desktop_window: boolean;
+  supports_video_dedupe: boolean;
+  supports_reflink: boolean;
+  daemon_features: boolean;
   default_port: number;
   bloat_categories: BloatCategorySpec[];
 }
@@ -156,6 +161,8 @@ export interface ScanSnapshot {
   recycle_bytes?: number;
   syno_meta_bytes?: number;
   hardlink_saved_bytes?: number;
+  cloud_only_files?: number;
+  cloud_only_bytes?: number;
   inaccessible_dirs?: number;
   access_errors?: AccessError[];
   root?: FileNode;
@@ -262,12 +269,11 @@ export interface ComparisonResult {
 
 export type HashAlgo = 'blake3' | 'xxh3' | 'sha256';
 export type TimePref = 'oldest' | 'newest';
-export type DedupeMode = 'exact' | 'image' | 'video' | 'archive';
-export type DedupeGroupKind = 'file' | 'folder' | 'archive_entry' | 'image' | 'video';
+export type DedupeMode = 'exact' | 'image' | 'video';
+export type DedupeGroupKind = 'file' | 'folder' | 'image' | 'video';
 export type RemediationAction = 'recycle' | 'reflink' | 'hardlink' | 'delete';
 export type ImageHashType = 'p_hash' | 'd_hash' | 'w_hash' | 'haar' | 'cnn';
 export type HwAccelMode = 'auto' | 'vaapi' | 'qsv' | 'none';
-export type ArchiveMode = 'whole_only' | 'header_crc_xray' | 'deep_stream';
 
 export interface KeepPolicy {
   preferred_roots: string[];
@@ -313,21 +319,10 @@ export interface VideoDedupeParams {
   include_recycle?: boolean;
 }
 
-export interface ArchiveDedupeParams {
-  scope_path?: string;
-  min_size?: number;
-  archive_mode?: ArchiveMode;
-  nested_depth?: number;
-  max_archive_ram_mb?: number;
-  ignore_eadir?: boolean;
-  include_recycle?: boolean;
-}
-
 export interface DuplicatesRequest extends ExactDedupeParams {
   mode?: DedupeMode;
   image_params?: ImageDedupeParams;
   video_params?: VideoDedupeParams;
-  archive_params?: ArchiveDedupeParams;
 }
 
 export interface MediaCapabilities {
@@ -336,8 +331,6 @@ export interface MediaCapabilities {
   hwaccels: string[];
   vaapi: boolean;
   qsv: boolean;
-  onnx_model_available: boolean;
-  onnx_backend?: string;
 }
 
 export interface DuplicateItem {
@@ -352,8 +345,6 @@ export interface DuplicateItem {
   in_recycle: boolean;
   is_keeper: boolean;
   locked_keeper: boolean;
-  virtual_archive_entry?: boolean;
-  archive_container?: string;
   similarity_pct?: number;
   width?: number;
   height?: number;

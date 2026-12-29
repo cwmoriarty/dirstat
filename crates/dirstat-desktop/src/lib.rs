@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use dirstat_core::product::ProductKind;
+use dirstat_scan::product::ProductKind;
 use dirstat_server::{ServerConfig, reset_password, shutdown_signal, start_server};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +108,7 @@ fn run_server_mode(product: ProductKind, cli: DesktopCli) -> Result<(), String> 
             web_dir: cli.web_dir,
             launch_token: None,
             allow_unauth_localhost: true,
+            daemon_features: true,
         })
         .await?;
 
@@ -145,7 +146,7 @@ fn run_server_mode(product: ProductKind, cli: DesktopCli) -> Result<(), String> 
 
 #[cfg(feature = "desktop")]
 fn run_desktop_window(product: ProductKind, cli: DesktopCli) -> Result<(), String> {
-    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex, mpsc};
 
     use dirstat_server::generate_launch_token;
 
@@ -153,7 +154,7 @@ fn run_desktop_window(product: ProductKind, cli: DesktopCli) -> Result<(), Strin
     use tao::event::{Event, WindowEvent};
     use tao::event_loop::{ControlFlow, EventLoop};
     use tao::window::WindowBuilder;
-    use wry::WebViewBuilder;
+    use wry::{NewWindowResponse, WebViewBuilder};
 
     let profile = product.profile();
     let launch_token = generate_launch_token()?;
@@ -168,6 +169,7 @@ fn run_desktop_window(product: ProductKind, cli: DesktopCli) -> Result<(), Strin
         web_dir: cli.web_dir,
         launch_token: Some(launch_token.clone()),
         allow_unauth_localhost: false,
+        daemon_features: false,
     };
 
     let server_thread = std::thread::Builder::new()
@@ -205,9 +207,14 @@ fn run_desktop_window(product: ProductKind, cli: DesktopCli) -> Result<(), Strin
         .map_err(|_| "embedded server thread terminated before binding".to_string())??;
 
     let origin_prefix = format!("http://127.0.0.1:{port}");
+    let blob_prefix = format!("blob:{origin_prefix}/");
     let start_url = format!("{origin_prefix}/?launch_token={launch_token}");
 
     let event_loop = EventLoop::new();
+
+    #[cfg(target_os = "macos")]
+    let _macos_menu = install_macos_menu_bar(&profile.name);
+
     let window = WindowBuilder::new()
         .with_title(&profile.name)
         .with_inner_size(LogicalSize::new(1280.0, 840.0))
@@ -216,10 +223,19 @@ fn run_desktop_window(product: ProductKind, cli: DesktopCli) -> Result<(), Strin
         .map_err(|e| format!("failed to create native window: {e}"))?;
 
     let allowed_origin = origin_prefix.clone();
+    let allowed_blob = blob_prefix.clone();
+    let last_download_dest: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+    let dest_for_start = Arc::clone(&last_download_dest);
+    let dest_for_done = Arc::clone(&last_download_dest);
+
     let builder = WebViewBuilder::new()
         .with_url(&start_url)
+        .with_clipboard(true)
         .with_navigation_handler(move |uri: String| {
-            if uri == "about:blank" || uri.starts_with(&allowed_origin) {
+            if uri == "about:blank"
+                || uri.starts_with(&allowed_origin)
+                || uri.starts_with(&allowed_blob)
+            {
                 true
             } else {
                 if uri.starts_with("https://") || uri.starts_with("http://") {
@@ -227,7 +243,41 @@ fn run_desktop_window(product: ProductKind, cli: DesktopCli) -> Result<(), Strin
                 }
                 false
             }
-        });
+        })
+        .with_new_window_req_handler(move |uri: String, _| {
+            if uri.starts_with("https://") || uri.starts_with("http://") {
+                let _ = open_in_browser(&uri);
+            }
+            NewWindowResponse::Deny
+        })
+        .with_download_started_handler(move |_uri: String, dest: &mut PathBuf| {
+            if let Ok(mut guard) = dest_for_start.lock() {
+                *guard = Some(dest.clone());
+            }
+            true
+        })
+        .with_download_completed_handler(
+            move |_uri: String, saved_path: Option<PathBuf>, ok: bool| {
+                if !ok {
+                    return;
+                }
+                let path =
+                    saved_path.or_else(|| dest_for_done.lock().ok().and_then(|mut g| g.take()));
+                if let Some(path) = path
+                    && path.exists()
+                {
+                    let ext = path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.to_ascii_lowercase());
+                    if ext.as_deref() == Some("html") {
+                        let _ = open_in_browser(&path.to_string_lossy());
+                    } else {
+                        let _ = dirstat_scan::platform::reveal_in_file_manager(product, &path);
+                    }
+                }
+            },
+        );
 
     #[cfg(any(
         target_os = "windows",
@@ -285,4 +335,47 @@ fn run_desktop_window(product: ProductKind, cli: DesktopCli) -> Result<(), Strin
             _ => {}
         }
     });
+}
+
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+fn install_macos_menu_bar(app_name: &str) -> Option<muda::Menu> {
+    use muda::{Menu, PredefinedMenuItem, Submenu};
+
+    let menu = Menu::new();
+
+    let app_menu = Submenu::new(app_name, true);
+    let _ = app_menu.append_items(&[
+        &PredefinedMenuItem::about(None, None),
+        &PredefinedMenuItem::separator(),
+        &PredefinedMenuItem::services(None),
+        &PredefinedMenuItem::separator(),
+        &PredefinedMenuItem::hide(None),
+        &PredefinedMenuItem::hide_others(None),
+        &PredefinedMenuItem::show_all(None),
+        &PredefinedMenuItem::separator(),
+        &PredefinedMenuItem::quit(None),
+    ]);
+
+    let edit_menu = Submenu::new("Edit", true);
+    let _ = edit_menu.append_items(&[
+        &PredefinedMenuItem::undo(None),
+        &PredefinedMenuItem::redo(None),
+        &PredefinedMenuItem::separator(),
+        &PredefinedMenuItem::cut(None),
+        &PredefinedMenuItem::copy(None),
+        &PredefinedMenuItem::paste(None),
+        &PredefinedMenuItem::select_all(None),
+    ]);
+
+    let window_menu = Submenu::new("Window", true);
+    let _ = window_menu.append_items(&[
+        &PredefinedMenuItem::minimize(None),
+        &PredefinedMenuItem::maximize(None),
+        &PredefinedMenuItem::separator(),
+        &PredefinedMenuItem::close_window(None),
+    ]);
+
+    let _ = menu.append_items(&[&app_menu, &edit_menu, &window_menu]);
+    menu.init_for_nsapp();
+    Some(menu)
 }

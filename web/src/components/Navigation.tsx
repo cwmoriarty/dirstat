@@ -3,6 +3,7 @@ import {
   LayoutGrid,
   Disc,
   Grid2x2,
+  FolderOpen,
   FolderTree,
   FileText,
   Copy,
@@ -16,7 +17,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { ProductProfile, ViewTab, VolumeInfo, ScanProgress } from '../types';
-import { findMatchingVolume, formatBytes, formatDuration } from '../api/client';
+import { browseFolderNative, findMatchingVolume, formatBytes, formatDuration } from '../api/client';
 
 interface NavigationProps {
   product: ProductProfile;
@@ -87,6 +88,17 @@ export const Navigation: React.FC<NavigationProps> = ({
       if (!progress.active && selectedPath.trim()) {
         onStartScan();
       }
+    }
+  };
+
+  const handleBrowse = async () => {
+    try {
+      const picked = await browseFolderNative();
+      if (picked) {
+        onPathChange(picked);
+      }
+    } catch {
+      // Ignore if picker is dismissed or unavailable in headless browser mode
     }
   };
 
@@ -164,6 +176,8 @@ export const Navigation: React.FC<NavigationProps> = ({
           </select>
 
           <input
+            id="scan-path-input"
+            name="scan_path"
             type="text"
             className="dsm-input path-input"
             value={selectedPath}
@@ -174,10 +188,25 @@ export const Navigation: React.FC<NavigationProps> = ({
                 ? '/Users'
                 : product.platform === 'linux'
                   ? '/home'
-                  : '/volume1'
+                  : product.platform === 'windows'
+                    ? 'C:\\'
+                    : '/volume1'
             }
             aria-label="Target directory path"
           />
+
+          {product.can_reveal_in_os && (
+            <button
+              type="button"
+              className="dsm-btn"
+              onClick={handleBrowse}
+              disabled={progress.active}
+              title="Choose a folder using the native file picker"
+            >
+              <FolderOpen size={14} strokeWidth={1.6} />
+              <span>Browse</span>
+            </button>
+          )}
 
           <button
             type="button"

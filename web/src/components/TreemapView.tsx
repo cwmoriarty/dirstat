@@ -1,8 +1,9 @@
 import React, { useRef, useEffect, useState, useMemo, useCallback, useDeferredValue } from 'react';
-import * as d3 from 'd3';
 import { ArrowUp, Check, ChevronRight, Copy, ExternalLink, Folder, Grid2x2, Plus, Search } from 'lucide-react';
 import { CollectedItem, FileNode, ProductProfile, TreemapColorBy } from '../types';
 import { formatBytes, getExtensionColor, getFileClass, getFileClassColor, revealPath } from '../api/client';
+import { computeSquarifiedTreemap, type TreemapBranchBox } from './treemapLayout';
+import { findNodeByPath } from '../utils/treeOps';
 
 interface TreemapViewProps {
   rootNode: FileNode | null;
@@ -14,6 +15,8 @@ interface TreemapViewProps {
   onShadingChange: (mode: 'cushion' | 'flat') => void;
   onColorByChange: (mode: TreemapColorBy) => void;
   onFindDuplicates?: (scopePath: string) => void;
+  onActiveFolderChange?: (path: string) => void;
+  onExpandTruncated?: (path: string) => Promise<void> | void;
   collectedPaths?: Set<string>;
   onToggleCollect?: (item: CollectedItem) => void;
 }
@@ -34,29 +37,9 @@ interface RenderRect {
   lowerPath: string;
 }
 
-interface BranchBox {
-  node: FileNode;
-  x0: number;
-  y0: number;
-  w: number;
-  h: number;
-}
+type BranchBox = TreemapBranchBox;
 
 const GRID_DIM = 32;
-
-function findNodeByPath(root: FileNode | null, targetPath: string | null | undefined): FileNode | null {
-  if (!root || !targetPath) return null;
-  if (root.path === targetPath) return root;
-  if (root.children) {
-    for (const c of root.children) {
-      if (c.is_dir && (targetPath === c.path || targetPath.startsWith(c.path + '/'))) {
-        const found = findNodeByPath(c, targetPath);
-        if (found) return found;
-      }
-    }
-  }
-  return null;
-}
 
 export const TreemapView: React.FC<TreemapViewProps> = ({
   rootNode,
@@ -68,6 +51,8 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
   onShadingChange,
   onColorByChange,
   onFindDuplicates,
+  onActiveFolderChange,
+  onExpandTruncated,
   collectedPaths,
   onToggleCollect,
 }) => {
@@ -90,10 +75,19 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
   const hoveredRef = useRef<RenderRect | null>(null);
 
   const [canvasSize, setCanvasSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
-  const [currentZoomNode, setCurrentZoomNode] = useState<FileNode | null>(rootNode);
+  const [zoomPath, setZoomPath] = useState<string | null>(focusPath || rootNode?.path || null);
   const [selectedRect, setSelectedRect] = useState<RenderRect | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [copiedPath, setCopiedPath] = useState(false);
+
+  const currentZoomNode = useMemo(() => {
+    if (!rootNode) return null;
+    if (zoomPath) {
+      const found = findNodeByPath(rootNode, zoomPath);
+      if (found) return found;
+    }
+    return rootNode;
+  }, [rootNode, zoomPath]);
 
   // Release canvas GPU/backing stores on unmount
   useEffect(() => {
@@ -112,14 +106,24 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
   }, []);
 
   useEffect(() => {
-    const focused = findNodeByPath(rootNode, focusPath);
-    setCurrentZoomNode(focused || rootNode);
+    const targetPath = focusPath || rootNode?.path || null;
+    setZoomPath((prev) => {
+      if (focusPath) return focusPath;
+      if (prev && rootNode && findNodeByPath(rootNode, prev)) return prev;
+      return targetPath;
+    });
     hoveredRef.current = null;
     if (tooltipRef.current) {
       tooltipRef.current.style.opacity = '0';
     }
     setSelectedRect(null);
   }, [rootNode, focusPath]);
+
+  useEffect(() => {
+    if (currentZoomNode?.path) {
+      onActiveFolderChange?.(currentZoomNode.path);
+    }
+  }, [currentZoomNode?.path, onActiveFolderChange]);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -146,7 +150,7 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
     return Math.abs(h) % 360;
   }, []);
 
-  // Compute D3 Squarified layout + O(1) 32x32 spatial hit-test grid
+  // Compute zero-dependency Squarified layout + O(1) 32x32 spatial hit-test grid
   const { rects, branchBoxes, spatialGrid } = useMemo<{
     rects: RenderRect[];
     branchBoxes: BranchBox[];
@@ -157,103 +161,31 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
       return { rects: [], branchBoxes: [], spatialGrid: emptyGrid };
     }
 
-    // Visibility-pruned hierarchy. Laying out every file of a volume (millions of leaves)
-    // froze the tab for seconds; anything below the minimum tile area is invisible anyway.
-    // Each directory keeps children large enough to draw, and folds the rest into one
-    // "small items" tile so proportions stay exact.
-    const viewArea = canvasSize.width * canvasSize.height;
-    const minArea = Math.max(1, minRectSize);
-    const bytesThreshold = (minArea * Math.max(1, currentZoomNode.size)) / viewArea;
-    const visibleKids = new Map<FileNode, FileNode[] | null>();
-    const childrenOf = (d: FileNode): FileNode[] | null => {
-      const cached = visibleKids.get(d);
-      if (cached !== undefined) return cached;
-      let result: FileNode[] | null = null;
-      if (d.is_dir && d.children && d.children.length > 0 && (d === currentZoomNode || d.size >= bytesThreshold * 2)) {
-        const kept: FileNode[] = [];
-        let restSize = 0;
-        let restAlloc = 0;
-        let restItems = 0;
-        for (const c of d.children) {
-          if (c.size >= bytesThreshold) {
-            kept.push(c);
-          } else {
-            restSize += c.size;
-            restAlloc += c.allocated ?? c.size;
-            restItems += c.is_dir ? Math.max(1, c.files || 0) : c.is_aggregate ? c.files || 1 : 1;
-          }
-        }
-        if (restSize > 0) {
-          kept.push({
-            name: `${restItems.toLocaleString()} small items`,
-            path: `${d.path}/\u2026`,
-            is_dir: false,
-            size: restSize,
-            allocated: restAlloc,
-            mtime: 0,
-            ext: '[aggregate]',
-            files: restItems,
-            is_aggregate: true,
-          });
-        }
-        result = kept.length > 0 ? kept : null;
-      }
-      visibleKids.set(d, result);
-      return result;
-    };
-
-    const hierarchy = d3
-      .hierarchy<FileNode>(currentZoomNode, childrenOf)
-      .sum((d) => (visibleKids.get(d) ? 0 : d.size))
-      .sort((a, b) => (b.value || 0) - (a.value || 0));
-
-    const treemapLayout = d3
-      .treemap<FileNode>()
-      .size([canvasSize.width, canvasSize.height])
-      .tile(d3.treemapSquarify.ratio(1.2))
-      .paddingInner(1)
-      .paddingOuter(1)
-      .round(true);
-
-    treemapLayout(hierarchy);
+    const { leaves: rawLeaves, branches } = computeSquarifiedTreemap(
+      currentZoomNode,
+      canvasSize.width,
+      canvasSize.height,
+      Math.max(1, minRectSize),
+    );
 
     const leaves: RenderRect[] = [];
-    const branches: BranchBox[] = [];
-
-    for (const child of hierarchy.children || []) {
-      const box = child as d3.HierarchyRectangularNode<FileNode>;
-      const w = box.x1 - box.x0;
-      const h = box.y1 - box.y0;
-      if (box.data.is_dir && w > 6 && h > 6) {
-        branches.push({ node: box.data, x0: box.x0, y0: box.y0, w, h });
-      }
-    }
-
     const grid: RenderRect[][] = Array.from({ length: GRID_DIM * GRID_DIM }, () => []);
     const cellW = canvasSize.width / GRID_DIM;
     const cellH = canvasSize.height / GRID_DIM;
 
-    for (const rawLeaf of hierarchy.leaves()) {
-      const leaf = rawLeaf as d3.HierarchyRectangularNode<FileNode>;
-      const w = leaf.x1 - leaf.x0;
-      const h = leaf.y1 - leaf.y0;
-      if (w <= 0 || h <= 0 || w * h < minArea) continue;
-
-      const ancestors = leaf.ancestors();
-      const topBranch = ancestors.find((a) => a.depth === 1 && a.data.is_dir)?.data || null;
-      const parentDir = leaf.parent && leaf.parent.data !== currentZoomNode ? leaf.parent.data : null;
-
+    for (let i = 0; i < rawLeaves.length; i++) {
+      const leaf = rawLeaves[i];
       let color = '#6b7280';
-      if (leaf.data.is_aggregate) {
+      if (leaf.node.is_aggregate) {
         color = getExtensionColor('[aggregate]');
-      } else if (leaf.data.is_dir) {
+      } else if (leaf.node.is_dir) {
         color = getExtensionColor('[folder]');
       } else if (colorBy === 'extension') {
-        color = getExtensionColor(leaf.data.ext || '[no extension]');
+        color = getExtensionColor(leaf.node.ext || '[no extension]');
       } else if (colorBy === 'class') {
-        color = getFileClassColor(leaf.data);
+        color = getFileClassColor(leaf.node);
       } else if (colorBy === 'folder') {
-        const key = topBranch?.name || leaf.parent?.data.name || leaf.data.name;
+        const key = leaf.drillTarget?.name || leaf.parentDir?.name || leaf.node.name;
         color = `hsl(${branchHue(key)}, 54%, 44%)`;
       } else if (colorBy === 'depth') {
         const lightness = Math.max(24, 60 - leaf.depth * 6);
@@ -261,19 +193,19 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
       }
 
       const rr: RenderRect = {
-        node: leaf.data,
-        drillTarget: topBranch || (leaf.data.is_dir ? leaf.data : null),
-        parentDir,
+        node: leaf.node,
+        drillTarget: leaf.drillTarget,
+        parentDir: leaf.parentDir,
         x0: leaf.x0,
         y0: leaf.y0,
         x1: leaf.x1,
         y1: leaf.y1,
-        w,
-        h,
+        w: leaf.w,
+        h: leaf.h,
         depth: leaf.depth,
         color,
-        lowerName: leaf.data.name.toLowerCase(),
-        lowerPath: leaf.data.path.toLowerCase(),
+        lowerName: leaf.node.name.toLowerCase(),
+        lowerPath: leaf.node.path.toLowerCase(),
       };
       leaves.push(rr);
 
@@ -574,15 +506,21 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
     }
   };
 
-  const zoomToNode = useCallback((target: FileNode | null) => {
-    if (!target) return;
-    setCurrentZoomNode(target);
-    hoveredRef.current = null;
-    if (tooltipRef.current) {
-      tooltipRef.current.style.opacity = '0';
-    }
-    setSelectedRect(null);
-  }, []);
+  const zoomToNode = useCallback(
+    (target: FileNode | null) => {
+      if (!target) return;
+      if (target.is_dir && target.truncated && onExpandTruncated) {
+        onExpandTruncated(target.path);
+      }
+      setZoomPath(target.path);
+      hoveredRef.current = null;
+      if (tooltipRef.current) {
+        tooltipRef.current.style.opacity = '0';
+      }
+      setSelectedRect(null);
+    },
+    [onExpandTruncated],
+  );
 
   const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const hit = hoveredRef.current;
@@ -601,7 +539,12 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
     let cur = rootNode;
     while (cur !== currentZoomNode && cur.children) {
       const next = cur.children.find(
-        (c) => c.is_dir && (c === currentZoomNode || target === c.path || target.startsWith(c.path + '/')),
+        (c) =>
+          c.is_dir &&
+          (c === currentZoomNode ||
+            target === c.path ||
+            target.startsWith(`${c.path}/`) ||
+            target.startsWith(`${c.path}\\`)),
       );
       if (!next) break;
       chain.push(next);

@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use clap::Parser;
-use dirstat_core::product::ProductKind;
 use dirstat_desktop::{DesktopCli, run_app};
+use dirstat_scan::product::ProductKind;
 
 #[derive(Debug, Parser)]
 #[command(

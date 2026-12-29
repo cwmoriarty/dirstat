@@ -1,0 +1,21 @@
+[package]
+name = "dirstat-win"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "dirstat"
+path = "src/main.rs"
+
+[features]
+default = ["desktop"]
+desktop = ["dirstat-desktop/desktop"]
+
+[dependencies]
+clap.workspace = true
+dirstat-scan = { path = "../../crates/dirstat-scan" }
+dirstat-desktop = { path = "../../crates/dirstat-desktop" }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"

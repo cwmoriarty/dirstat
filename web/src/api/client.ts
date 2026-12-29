@@ -52,26 +52,31 @@ function postJSON(url: string, body: unknown, signal?: AbortSignal): Promise<Res
   });
 }
 
-/**
- * The server omits per-node paths to keep payloads small (they are fully derivable).
- * Rebuild them once, iteratively, so deep trees cannot overflow the call stack.
- */
-export function hydrateSnapshot(snap: ScanSnapshot): ScanSnapshot {
-  const root = snap.root;
-  if (!root) return snap;
-  root.path = snap.root_path;
+function hydrateNodePaths(root: FileNode, rootPath: string): FileNode {
+  root.path = rootPath;
+  const sep = rootPath.includes('\\') && !rootPath.startsWith('/') ? '\\' : '/';
   const stack: FileNode[] = [root];
   while (stack.length) {
     const node = stack.pop()!;
     const kids = node.children;
     if (!kids) continue;
-    const prefix = node.path.endsWith('/') ? node.path : `${node.path}/`;
+    const prefix = node.path.endsWith('/') || node.path.endsWith('\\') ? node.path : `${node.path}${sep}`;
     for (let i = 0; i < kids.length; i++) {
       const child = kids[i];
       child.path = prefix + child.name;
       if (child.children) stack.push(child);
     }
   }
+  return root;
+}
+
+/**
+ * The server omits per-node paths to keep payloads small (they are fully derivable).
+ * Rebuild them once, iteratively, so deep trees cannot overflow the call stack.
+ */
+export function hydrateSnapshot(snap: ScanSnapshot): ScanSnapshot {
+  if (!snap.root) return snap;
+  hydrateNodePaths(snap.root, snap.root_path);
   return snap;
 }
 
@@ -79,6 +84,27 @@ export async function fetchProductProfile(): Promise<ProductProfile> {
   const res = await api('/api/product');
   if (!res.ok) throw await errorFrom(res, 'Failed to load product profile');
   return res.json();
+}
+
+export async function browseFolderNative(): Promise<string | null> {
+  const res = await api('/api/browse', { method: 'POST' });
+  if (!res.ok) throw await errorFrom(res, 'Failed to open folder picker');
+  const data = await res.json();
+  return data.path ? String(data.path) : null;
+}
+
+export async function openFullDiskAccess(): Promise<void> {
+  const res = await api('/api/open-fda', { method: 'POST' });
+  if (!res.ok) throw await errorFrom(res, 'Failed to open Full Disk Access settings');
+}
+
+export async function fetchSubtree(path: string, snapshotId?: string): Promise<FileNode> {
+  const params = new URLSearchParams({ path });
+  if (snapshotId) params.set('snapshot_id', snapshotId);
+  const res = await api(`/api/tree?${params.toString()}`);
+  if (!res.ok) throw await errorFrom(res, 'Failed to load folder subtree');
+  const node: FileNode = await res.json();
+  return hydrateNodePaths(node, path);
 }
 
 export async function revealPath(path: string): Promise<void> {
@@ -198,7 +224,7 @@ export async function runScheduleNow(id: string): Promise<void> {
 export async function fetchBloat(snapshotId?: string): Promise<BloatResponse> {
   const qs = snapshotId ? `?snapshot_id=${encodeURIComponent(snapshotId)}` : '';
   const res = await api(`/api/bloat${qs}`);
-  if (!res.ok) throw await errorFrom(res, 'Failed to load DSM bloat report');
+  if (!res.ok) throw await errorFrom(res, 'Failed to load Space Radar report');
   return res.json();
 }
 
@@ -354,11 +380,14 @@ export function formatDuration(seconds: number): string {
 export function findMatchingVolume(volumes: VolumeInfo[], path: string): VolumeInfo | undefined {
   if (!volumes.length) return undefined;
   const normalized = path.trim() || '/';
+  const normLower = normalized.replace(/\\/g, '/').toLowerCase();
   let best: VolumeInfo | undefined;
   let bestLen = -1;
   for (const v of volumes) {
     const mp = v.mount_path;
-    const isMatch = normalized === mp || mp === '/' || normalized.startsWith(mp.endsWith('/') ? mp : `${mp}/`);
+    const mpLower = mp.replace(/\\/g, '/').toLowerCase();
+    const prefix = mpLower.endsWith('/') ? mpLower : `${mpLower}/`;
+    const isMatch = normLower === mpLower || mpLower === '/' || normLower.startsWith(prefix);
     if (isMatch && mp.length > bestLen) {
       bestLen = mp.length;
       best = v;
@@ -401,14 +430,14 @@ export function getExtensionColor(ext?: string): string {
   return cached;
 }
 
-export type FileClass = 'Video' | 'Image' | 'Archive' | 'Audio' | 'DSM System' | 'Other';
+export type FileClass = 'Video' | 'Image' | 'Archive' | 'Audio' | 'System' | 'Other';
 
 const FILE_CLASS_COLORS: Record<FileClass, string> = {
   Video: '#d94885',
   Image: '#2b9eb3',
   Archive: '#2aa885',
   Audio: '#8f7ae6',
-  'DSM System': '#d46b48',
+  System: '#d46b48',
   Other: '#6b7280',
 };
 
@@ -428,11 +457,12 @@ const FILE_CLASS_BY_EXT: Record<string, FileClass> = {
   '.ogg': 'Audio', '.opus': 'Audio', '.wma': 'Audio', '.aiff': 'Audio', '.alac': 'Audio',
 };
 
-function hasDsmSegment(path: string): boolean {
-  const parts = path.split('/');
+function hasSystemSegment(path: string): boolean {
+  const parts = path.split(/[\\/]/);
   for (let i = 0; i < parts.length; i++) {
     const seg = parts[i];
     if (!seg) continue;
+    const lower = seg.toLowerCase();
     if (
       seg === '#recycle' ||
       seg === '#snapshot' ||
@@ -440,6 +470,9 @@ function hasDsmSegment(path: string): boolean {
       seg === '@synologydrive' ||
       seg === '@docker' ||
       seg === '@sharesnap' ||
+      seg === '.Trash' ||
+      lower === '$recycle.bin' ||
+      lower === 'system volume information' ||
       seg.startsWith('@')
     ) {
       return true;
@@ -449,8 +482,8 @@ function hasDsmSegment(path: string): boolean {
 }
 
 export function getFileClass(node: Pick<FileNode, 'path' | 'ext' | 'is_recycle' | 'is_syno_meta'>): FileClass {
-  if (node.is_recycle || node.is_syno_meta || hasDsmSegment(node.path)) {
-    return 'DSM System';
+  if (node.is_recycle || node.is_syno_meta || hasSystemSegment(node.path)) {
+    return 'System';
   }
   const ext = (node.ext || '').toLowerCase();
   return FILE_CLASS_BY_EXT[ext] || 'Other';

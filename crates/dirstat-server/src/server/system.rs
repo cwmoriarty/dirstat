@@ -1,0 +1,602 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use dirstat_scan::models::{ScanSnapshot, now_unix_secs, unix_to_rfc3339};
+use dirstat_scan::platform::{
+    RealPlatform, open_full_disk_access_settings, pick_folder_native, reveal_in_file_manager,
+};
+use dirstat_scan::remediate::{CollectorAction, remediate_collector_paths};
+use dirstat_scan::tree_json::{MAX_CHILDREN_PER_DIR, write_subtree_json};
+use dirstat_scan::volumes::{discover_volumes, lexical_clean};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::auth::{AuthManager, MIN_PASSWORD_LEN, client_ip_from_request};
+
+use super::dedupe::collect_pools;
+use super::middleware::api_error;
+use super::scan::{load_latest_snapshot, load_snapshot_by_id, stream_blocking_writer};
+use super::{AppState, MAX_BODY_LIMIT};
+
+pub(super) async fn handle_api_not_found() -> Response {
+    api_error(StatusCode::NOT_FOUND, "API endpoint not found")
+}
+
+pub(super) async fn handle_health(State(state): State<Arc<AppState>>) -> Response {
+    axum::Json(json!({
+        "status": "healthy",
+        "app": state.product.profile().name,
+        "product": state.product.as_id(),
+        "version": state.version,
+        "timestamp": now_unix_secs(),
+    }))
+    .into_response()
+}
+
+pub(super) async fn handle_product(State(state): State<Arc<AppState>>) -> Response {
+    let mut profile = state.product.profile();
+    profile.supports_video_dedupe = cfg!(feature = "video-dedupe") && profile.supports_video_dedupe;
+    profile.daemon_features = state.daemon_features;
+    axum::Json(profile).into_response()
+}
+
+pub(super) async fn handle_browse(State(state): State<Arc<AppState>>) -> Response {
+    let product = state.product;
+    match tokio::task::spawn_blocking(move || pick_folder_native(product)).await {
+        Ok(Ok(Some(path))) => {
+            axum::Json(json!({ "success": true, "path": path.to_string_lossy() })).into_response()
+        }
+        Ok(Ok(None)) => axum::Json(json!({ "success": true, "cancelled": true })).into_response(),
+        Ok(Err(e)) => api_error(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub(super) async fn handle_open_fda(State(state): State<Arc<AppState>>) -> Response {
+    let product = state.product;
+    match tokio::task::spawn_blocking(move || open_full_disk_access_settings(product)).await {
+        Ok(Ok(())) => axum::Json(json!({ "success": true })).into_response(),
+        Ok(Err(e)) => api_error(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(super) struct SubtreeQuery {
+    pub path: Option<String>,
+    pub snapshot_id: Option<String>,
+    pub depth: Option<usize>,
+    pub max_children: Option<usize>,
+}
+
+pub(super) async fn handle_tree_subtree(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<SubtreeQuery>,
+) -> Response {
+    let snap = if let Some(ref id) = q.snapshot_id
+        && !id.is_empty()
+    {
+        load_snapshot_by_id(&state, id).await
+    } else {
+        load_latest_snapshot(&state).await
+    };
+    let Some(snap) = snap else {
+        return api_error(StatusCode::NOT_FOUND, "No scan result available");
+    };
+    let target_path = q.path.unwrap_or_else(|| snap.root_path.clone());
+    let depth = q.depth.unwrap_or(5).clamp(1, 32);
+    let max_children = q.max_children.unwrap_or(MAX_CHILDREN_PER_DIR);
+
+    let res = tokio::task::spawn_blocking(move || {
+        let mut buf = Vec::with_capacity(16 * 1024);
+        match write_subtree_json(&mut buf, &snap, &target_path, max_children, Some(depth)) {
+            Ok(true) => Ok(Some(buf)),
+            Ok(false) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    })
+    .await;
+
+    match res {
+        Ok(Ok(Some(bytes))) => {
+            let mut resp = (StatusCode::OK, bytes).into_response();
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json; charset=utf-8"),
+            );
+            resp
+        }
+        Ok(Ok(None)) => api_error(StatusCode::NOT_FOUND, "Path not found in scan snapshot"),
+        Ok(Err(e)) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct RevealRequest {
+    path: String,
+}
+
+pub(super) async fn handle_reveal(
+    State(state): State<Arc<AppState>>,
+    req: Request<Body>,
+) -> Response {
+    let body = match axum::body::to_bytes(req.into_body(), 16 * 1024).await {
+        Ok(b) => b,
+        Err(_) => return api_error(StatusCode::BAD_REQUEST, "Invalid reveal request"),
+    };
+    let parsed: RevealRequest = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, format!("Invalid JSON: {e}")),
+    };
+    let raw = parsed.path.trim();
+    if raw.is_empty() || raw.contains('\0') || !Path::new(raw).is_absolute() {
+        return api_error(StatusCode::BAD_REQUEST, "Invalid absolute path");
+    }
+    if !state.product.profile().can_reveal_in_os {
+        return api_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "Reveal in file manager is not supported on this product",
+        );
+    }
+
+    let state_bg = Arc::clone(&state);
+    let raw_owned = raw.to_string();
+    let res = tokio::task::spawn_blocking(move || {
+        let clean = lexical_clean(Path::new(&raw_owned));
+        let meta = std::fs::symlink_metadata(&clean)
+            .map_err(|_| (StatusCode::NOT_FOUND, "Path not found".to_string()))?;
+        if meta.file_type().is_symlink() {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Refusing to reveal symlink".to_string(),
+            ));
+        }
+        let canon = std::fs::canonicalize(&clean)
+            .map_err(|_| (StatusCode::NOT_FOUND, "Path not found".to_string()))?;
+
+        let allowed_roots = collect_allowed_action_roots(&state_bg);
+        if allowed_roots.is_empty() || !allowed_roots.iter().any(|root| canon.starts_with(root)) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Path is outside scanned roots".to_string(),
+            ));
+        }
+        reveal_in_file_manager(state_bg.product, &canon)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    })
+    .await;
+
+    match res {
+        Ok(Ok(())) => axum::Json(json!({ "success": true })).into_response(),
+        Ok(Err((status, msg))) => api_error(status, msg),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct CollectorRemediateRequest {
+    paths: Vec<String>,
+    #[serde(default)]
+    action: CollectorAction,
+    #[serde(default = "default_true")]
+    dry_run: bool,
+}
+
+pub(super) fn default_true() -> bool {
+    true
+}
+
+pub(super) fn collect_allowed_action_roots(state: &AppState) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for r in &state.base_scan_roots {
+        roots.push(std::fs::canonicalize(r).unwrap_or_else(|_| lexical_clean(r)));
+    }
+    if let Ok(guard) = state.active_scan_root.lock()
+        && let Some(ref r) = *guard
+    {
+        roots.push(std::fs::canonicalize(r).unwrap_or_else(|_| lexical_clean(r)));
+    }
+    if let Ok(snaps) = state.db.list_snapshots(100) {
+        for s in snaps {
+            let p = PathBuf::from(&s.root_path);
+            roots.push(std::fs::canonicalize(&p).unwrap_or_else(|_| lexical_clean(&p)));
+        }
+    }
+    roots
+}
+
+pub(super) async fn handle_collector_remediate(
+    State(state): State<Arc<AppState>>,
+    req: Request<Body>,
+) -> Response {
+    let body = match axum::body::to_bytes(req.into_body(), MAX_BODY_LIMIT).await {
+        Ok(b) => b,
+        Err(_) => return api_error(StatusCode::BAD_REQUEST, "Invalid collector request"),
+    };
+    let parsed: CollectorRemediateRequest = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, format!("Invalid JSON: {e}")),
+    };
+    if parsed.paths.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "No paths provided");
+    }
+    if parsed.paths.iter().any(|p| p.contains('\0')) {
+        return api_error(StatusCode::BAD_REQUEST, "Invalid NUL byte in path");
+    }
+
+    let state_bg = Arc::clone(&state);
+    let paths: Vec<PathBuf> = parsed.paths.into_iter().map(PathBuf::from).collect();
+    let action = parsed.action;
+    let dry_run = parsed.dry_run;
+    let res = tokio::task::spawn_blocking(move || {
+        let allowed_roots = collect_allowed_action_roots(&state_bg);
+        remediate_collector_paths(
+            &paths,
+            action,
+            dry_run,
+            state_bg.product,
+            &state_bg.db,
+            &allowed_roots,
+        )
+    })
+    .await;
+
+    match res {
+        Ok(Ok(outcome)) => axum::Json(outcome).into_response(),
+        Ok(Err(msg)) => api_error(StatusCode::BAD_REQUEST, msg),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub(super) async fn handle_auth_status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    let enabled = state.auth.enabled();
+    let authenticated = !enabled || state.auth.is_authenticated(&headers);
+    axum::Json(json!({
+        "enabled": enabled,
+        "authenticated": authenticated,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub(super) struct LoginRequest {
+    #[serde(default)]
+    password: String,
+}
+
+pub(super) async fn handle_auth_login(
+    State(state): State<Arc<AppState>>,
+    req: Request<Body>,
+) -> Response {
+    if !state.auth.enabled() {
+        return axum::Json(json!({ "success": true })).into_response();
+    }
+    let ip = client_ip_from_request(&req);
+    if state.auth.is_locked_out(&ip) {
+        return api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many attempts. Try again in a minute.",
+        );
+    }
+
+    let body = match axum::body::to_bytes(req.into_body(), 4096).await {
+        Ok(b) => b,
+        Err(_) => return api_error(StatusCode::BAD_REQUEST, "Invalid request"),
+    };
+    let parsed: LoginRequest = serde_json::from_slice(&body).unwrap_or(LoginRequest {
+        password: String::new(),
+    });
+
+    let valid = state
+        .auth
+        .verify_async(parsed.password)
+        .await
+        .unwrap_or(false);
+    if !valid {
+        state.auth.record_failure(&ip);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        return api_error(StatusCode::UNAUTHORIZED, "Incorrect password");
+    }
+
+    state.auth.clear_failures(&ip);
+    let mut resp = axum::Json(json!({ "success": true })).into_response();
+    resp.headers_mut()
+        .insert(header::SET_COOKIE, state.auth.issue_cookie_header());
+    resp
+}
+
+pub(super) async fn handle_auth_logout(State(state): State<Arc<AppState>>) -> Response {
+    let auth = Arc::clone(&state.auth);
+    if let Err(e) = tokio::task::spawn_blocking(move || auth.revoke_sessions()).await {
+        return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    let mut resp = axum::Json(json!({ "success": true })).into_response();
+    resp.headers_mut()
+        .insert(header::SET_COOKIE, AuthManager::clear_cookie_header());
+    resp
+}
+
+#[derive(Deserialize)]
+pub(super) struct PasswordRequest {
+    #[serde(default)]
+    current_password: String,
+    #[serde(default)]
+    new_password: String,
+}
+
+pub(super) async fn handle_auth_password(
+    State(state): State<Arc<AppState>>,
+    req: Request<Body>,
+) -> Response {
+    let ip = client_ip_from_request(&req);
+    let headers = req.headers().clone();
+    let body = match axum::body::to_bytes(req.into_body(), 4096).await {
+        Ok(b) => b,
+        Err(_) => return api_error(StatusCode::BAD_REQUEST, "Invalid request"),
+    };
+    let Ok(parsed) = serde_json::from_slice::<PasswordRequest>(&body) else {
+        return api_error(StatusCode::BAD_REQUEST, "Invalid request");
+    };
+
+    if state.auth.enabled() {
+        if state.auth.is_locked_out(&ip) {
+            return api_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many attempts. Try again in a minute.",
+            );
+        }
+        let authenticated = state.auth.is_authenticated(&headers);
+        let current_ok = if authenticated {
+            state
+                .auth
+                .verify_async(parsed.current_password.clone())
+                .await
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if !current_ok {
+            state.auth.record_failure(&ip);
+            return api_error(StatusCode::UNAUTHORIZED, "Current password is incorrect");
+        }
+        state.auth.clear_failures(&ip);
+    }
+
+    if !parsed.new_password.is_empty() && parsed.new_password.chars().count() < MIN_PASSWORD_LEN {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "Password must be at least 6 characters",
+        );
+    }
+
+    if let Err(err) = state
+        .auth
+        .set_password_async(parsed.new_password.clone())
+        .await
+    {
+        return api_error(StatusCode::INTERNAL_SERVER_ERROR, err);
+    }
+
+    let enabled = !parsed.new_password.is_empty();
+    let mut resp = axum::Json(json!({
+        "success": true,
+        "enabled": enabled,
+    }))
+    .into_response();
+    let cookie_hdr = if enabled {
+        state.auth.issue_cookie_header()
+    } else {
+        AuthManager::clear_cookie_header()
+    };
+    resp.headers_mut().insert(header::SET_COOKIE, cookie_hdr);
+    resp
+}
+
+pub(super) async fn handle_volumes() -> Response {
+    let volumes = tokio::task::spawn_blocking(|| discover_volumes(&RealPlatform))
+        .await
+        .unwrap_or_default();
+    axum::Json(json!({
+        "success": true,
+        "volumes": volumes,
+    }))
+    .into_response()
+}
+
+#[allow(clippy::too_many_arguments)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(super) struct ExportQuery {
+    id: String,
+    format: String,
+}
+
+pub(super) async fn handle_export(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ExportQuery>,
+) -> Response {
+    let format = if q.format.is_empty() {
+        "json".to_string()
+    } else {
+        q.format.to_ascii_lowercase()
+    };
+
+    let snapshot = if !q.id.is_empty() {
+        load_snapshot_by_id(&state, &q.id).await
+    } else {
+        load_latest_snapshot(&state).await
+    };
+
+    let Some(snapshot) = snapshot else {
+        return api_error(StatusCode::NOT_FOUND, "Snapshot not found for export");
+    };
+
+    let raw_base = Path::new(&snapshot.root_path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "root".to_string());
+    let mut base_name = sanitize_filename_component(&raw_base);
+    if base_name.is_empty() || base_name == "_" {
+        base_name = "root".to_string();
+    }
+    let filename = format!("syndirstat_{base_name}_{}", now_unix_secs());
+
+    if format == "csv" {
+        let mut extra_headers = Vec::new();
+        if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}.csv\"")) {
+            extra_headers.push((header::CONTENT_DISPOSITION, cd));
+        }
+        return stream_blocking_writer("text/csv; charset=utf-8", extra_headers, move |writer| {
+            write_csv_export(writer, &snapshot)
+        });
+    }
+
+    let mut extra_headers = Vec::new();
+    if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}.json\"")) {
+        extra_headers.push((header::CONTENT_DISPOSITION, cd));
+    }
+    stream_blocking_writer(
+        "application/json; charset=utf-8",
+        extra_headers,
+        move |writer| dirstat_scan::tree_json::write_snapshot_json(writer, &snapshot, 0, true),
+    )
+}
+
+pub(super) fn sanitize_filename_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_underscore = false;
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+            out.push(c);
+            prev_underscore = false;
+        } else if !prev_underscore {
+            out.push('_');
+            prev_underscore = true;
+        }
+    }
+    out
+}
+
+pub(super) fn write_csv_export<W: std::io::Write>(
+    out: &mut W,
+    snap: &ScanSnapshot,
+) -> std::io::Result<()> {
+    out.write_all(b"Path,Name,Type,Size_Bytes,Allocated_Bytes,Files,Folders,Modified\n")?;
+    if snap.tree.is_empty() {
+        return Ok(());
+    }
+
+    let mut stack = vec![(snap.tree.root_id(), snap.root_path.clone())];
+    while let Some((id, path)) = stack.pop() {
+        let node = snap.tree.node(id);
+        let name = snap.tree.name_lossy(id);
+        let node_type = if node.is_dir() {
+            "Directory".to_string()
+        } else {
+            snap.tree.ext(id)
+        };
+        let counts = snap.tree.dir_counts(id);
+        let modified = unix_to_rfc3339(node.mtime);
+
+        write_csv_field(out, &path)?;
+        out.write_all(b",")?;
+        write_csv_field(out, &name)?;
+        out.write_all(b",")?;
+        write_csv_field(out, &node_type)?;
+        write!(
+            out,
+            ",{},{},{},{},",
+            node.size, node.allocated, counts.files, counts.dirs
+        )?;
+        write_csv_field(out, &modified)?;
+        out.write_all(b"\n")?;
+
+        let children = snap.tree.children(id);
+        for &cid in children.iter().rev() {
+            let child_name = snap.tree.name_lossy(cid);
+            let child_path = if path == "/" {
+                format!("/{child_name}")
+            } else if path.ends_with('/') {
+                format!("{path}{child_name}")
+            } else {
+                format!("{path}/{child_name}")
+            };
+            stack.push((cid, child_path));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn write_csv_field<W: std::io::Write>(out: &mut W, field: &str) -> std::io::Result<()> {
+    let needs_formula_prefix = field
+        .as_bytes()
+        .first()
+        .is_some_and(|b| matches!(b, b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r'));
+    if needs_formula_prefix || field.contains([',', '"', '\n', '\r']) {
+        out.write_all(b"\"")?;
+        if needs_formula_prefix {
+            out.write_all(b"'")?;
+        }
+        for b in field.bytes() {
+            if b == b'"' {
+                out.write_all(b"\"\"")?;
+            } else {
+                out.write_all(&[b])?;
+            }
+        }
+        out.write_all(b"\"")?;
+    } else {
+        out.write_all(field.as_bytes())?;
+    }
+    Ok(())
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(super) struct BloatQuery {
+    snapshot_id: Option<String>,
+}
+
+pub(super) async fn handle_bloat(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<BloatQuery>,
+) -> Response {
+    let snapshot = if let Some(ref id) = q.snapshot_id
+        && !id.is_empty()
+    {
+        load_snapshot_by_id(&state, id).await
+    } else {
+        load_latest_snapshot(&state).await
+    };
+
+    let Some(snap) = snapshot else {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "No scan snapshot available for bloat report",
+        );
+    };
+
+    let root_path_for_pools = snap.root_path.clone();
+    let pools = tokio::task::spawn_blocking(move || collect_pools(&root_path_for_pools))
+        .await
+        .unwrap_or_default();
+
+    axum::Json(json!({
+        "snapshot_id": snap.id,
+        "root_path": snap.root_path,
+        "created_at": snap.created_at,
+        "bloat_report": snap.bloat_report,
+        "pools": pools,
+    }))
+    .into_response()
+}

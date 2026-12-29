@@ -1,10 +1,11 @@
 import React, { useState, useEffect } from 'react';
 import { Bell, Check, Copy, Moon, Plus, Send, Sun, Trash2, X } from 'lucide-react';
-import { AppSettings, TreemapColorBy } from '../types';
+import { AppSettings, ProductProfile, TreemapColorBy } from '../types';
 import { pruneHistory, sendTestAlert } from '../api/client';
 import { AccessPanel } from './AccessPanel';
 
 interface SettingsViewProps {
+  product: ProductProfile;
   settings: AppSettings;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
   authEnabled: boolean;
@@ -12,15 +13,29 @@ interface SettingsViewProps {
   onSignedOut: () => void;
 }
 
-const EXCLUDE_PRESETS = ['node_modules', '.git', '*.sparsebundle', 'Transcode', '@Recycle'];
+function presetsForPlatform(platform: ProductProfile['platform']): string[] {
+  if (platform === 'macos') {
+    return ['node_modules', '.git', 'DerivedData', '*.sparsebundle', '.Trash'];
+  }
+  if (platform === 'linux') {
+    return ['node_modules', '.git', '.cache', 'Trash', 'target'];
+  }
+  if (platform === 'windows') {
+    return ['node_modules', '.git', 'Temp', '$Recycle.Bin', 'target'];
+  }
+  return ['node_modules', '.git', '*.sparsebundle', 'Transcode', '@Recycle'];
+}
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
+  product,
   settings,
   onUpdateSettings,
   authEnabled,
   onAuthChanged,
   onSignedOut,
 }) => {
+  const isSynology = product.platform === 'synology';
+  const excludePresets = presetsForPlatform(product.platform);
   const [pruneResult, setPruneResult] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
@@ -172,18 +187,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
 
           <div className="panel-box">
-            <h3>Scanner accuracy & retention</h3>
+            <h3>Scanner</h3>
 
             <div className="setting-row">
               <div>
-                <div className="setting-title">Skip Synology snapshots</div>
-                <div className="setting-desc">Exclude #snapshot and @sharesnap trees</div>
+                <div className="setting-title">Skip snapshots</div>
+                <div className="setting-desc">
+                  {isSynology
+                    ? 'Exclude #snapshot and @sharesnap trees'
+                    : product.platform === 'macos'
+                      ? 'Exclude .MobileBackups and snapshot mounts'
+                      : product.platform === 'windows'
+                        ? 'Exclude System Volume Information'
+                        : 'Exclude .snapshots and timeshift trees'}
+                </div>
               </div>
               <button
                 type="button"
                 role="switch"
                 aria-checked={settings.skip_snapshots}
-                aria-label="Skip Synology snapshots"
+                aria-label="Skip snapshots"
                 className="toggle-switch"
                 onClick={() => onUpdateSettings({ skip_snapshots: !settings.skip_snapshots })}
               >
@@ -208,31 +231,33 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </button>
             </div>
 
-            <div className="setting-row">
-              <div>
-                <label htmlFor="scan-dsm-internals-checkbox" className="setting-title">
-                  Include DSM system folders
-                </label>
-                <div className="setting-desc">
-                  Measure @eaDir, @docker, and #recycle for Bloat Radar
+            {isSynology && (
+              <div className="setting-row">
+                <div>
+                  <label htmlFor="scan-dsm-internals-checkbox" className="setting-title">
+                    Include DSM system folders
+                  </label>
+                  <div className="setting-desc">
+                    Measure @eaDir, @docker, and #recycle for {product.radar_title}
+                  </div>
                 </div>
+                <input
+                  id="scan-dsm-internals-checkbox"
+                  type="checkbox"
+                  className="dsm-checkbox"
+                  aria-label="Include DSM system folders"
+                  checked={settings.scan_dsm_internals ?? true}
+                  onChange={(e) => onUpdateSettings({ scan_dsm_internals: e.target.checked })}
+                />
               </div>
-              <input
-                id="scan-dsm-internals-checkbox"
-                type="checkbox"
-                className="dsm-checkbox"
-                aria-label="Include DSM system folders"
-                checked={settings.scan_dsm_internals ?? true}
-                onChange={(e) => onUpdateSettings({ scan_dsm_internals: e.target.checked })}
-              />
-            </div>
+            )}
 
             <div className="setting-row">
               <div>
                 <label htmlFor="stale-access-days-select" className="setting-title">
                   Stale file age
                 </label>
-                <div className="setting-desc">Mark untouched files as stale in Bloat Radar</div>
+                <div className="setting-desc">Mark untouched files as stale in {product.radar_title}</div>
               </div>
               <select
                 id="stale-access-days-select"
@@ -303,9 +328,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
         <div className="settings-grid">
           <div className="panel-box">
-            <h3>Excluded paths & patterns</h3>
+            <h3>Exclusions</h3>
             <p className="text-secondary" style={{ fontSize: '12px', marginBottom: '12px' }}>
-              Skip folders during scans. Enter a name, glob (<code>*.sparsebundle</code>), or path (<code>/volume1/Plex/Cache</code>).
+              Skip folders during scans. Enter a name, glob (<code>*.sparsebundle</code>), or path (
+              <code>
+                {product.platform === 'macos'
+                  ? '/Users/you/Library/Caches'
+                  : product.platform === 'linux'
+                    ? '/var/cache'
+                    : product.platform === 'windows'
+                      ? 'C:\\Users\\you\\AppData\\Local\\Temp'
+                      : '/volume1/Plex/Cache'}
+              </code>
+              ).
             </p>
 
             <form
@@ -319,7 +354,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 type="text"
                 className="dsm-input mono"
                 style={{ flex: 1 }}
-                placeholder="node_modules or /volume1/cache"
+                placeholder={
+                  product.platform === 'macos'
+                    ? 'node_modules or /Users/you/Caches'
+                    : product.platform === 'linux'
+                      ? 'node_modules or /var/cache'
+                      : product.platform === 'windows'
+                        ? 'node_modules or C:\\Temp'
+                        : 'node_modules or /volume1/cache'
+                }
                 aria-label="Add exclude pattern or path"
                 value={newPattern}
                 onChange={(e) => setNewPattern(e.target.value)}
@@ -331,7 +374,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </form>
 
             <div className="chip-row" aria-label="Quick add common exclusions">
-              {EXCLUDE_PRESETS.filter((p) => !excludes.includes(p)).map((preset) => (
+              {excludePresets.filter((p) => !excludes.includes(p)).map((preset) => (
                 <button
                   key={preset}
                   type="button"
@@ -343,7 +386,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               ))}
             </div>
 
-            {excludes.length > 0 ? (
+            {excludes.length > 0 && (
               <div className="chip-row" style={{ marginTop: '12px' }} aria-label="Active exclusions">
                 {excludes.map((pat) => (
                   <span key={pat} className="chip chip-active mono">
@@ -359,119 +402,121 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </span>
                 ))}
               </div>
-            ) : (
-              <p className="text-muted" style={{ fontSize: '12px', marginTop: '12px' }}>
-                No custom exclusions configured.
-              </p>
             )}
           </div>
 
-          <div className="panel-box">
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '12px' }}>
-              <Bell size={16} strokeWidth={1.5} className="text-secondary" aria-hidden="true" />
-              <h3 style={{ margin: 0 }}>Threshold alerts</h3>
+          {product.daemon_features && (
+            <div className="panel-box">
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '12px' }}>
+                <Bell size={16} strokeWidth={1.5} className="text-secondary" aria-hidden="true" />
+                <h3 style={{ margin: 0 }}>Alerts</h3>
+              </div>
+              <p className="text-secondary" style={{ fontSize: '12px', marginBottom: '12px' }}>
+                Post to a webhook when a scheduled scan crosses a threshold.
+              </p>
+
+              <form onSubmit={handleSaveAlerts}>
+                <div className="setting-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: '6px' }}>
+                  <label htmlFor="webhook-url-input" className="setting-title">Webhook URL</label>
+                  <input
+                    id="webhook-url-input"
+                    type="url"
+                    className="dsm-input mono"
+                    placeholder="https://hooks.slack.com/services/..."
+                    value={webhookUrl}
+                    onChange={(e) => setWebhookUrl(e.target.value)}
+                  />
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <div className="setting-title">Volume capacity alert</div>
+                    <div className="setting-desc">Notify when volume usage reaches this level</div>
+                  </div>
+                  <select
+                    className="dsm-select"
+                    aria-label="Volume capacity alert threshold"
+                    value={volThreshold}
+                    onChange={(e) => setVolThreshold(Number(e.target.value))}
+                  >
+                    <option value={0}>Off</option>
+                    <option value={75}>75%</option>
+                    <option value={80}>80%</option>
+                    <option value={85}>85%</option>
+                    <option value={90}>90%</option>
+                    <option value={95}>95%</option>
+                  </select>
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <div className="setting-title">Single-scan growth alert</div>
+                    <div className="setting-desc">Notify when scanned size jumps since previous run</div>
+                  </div>
+                  <select
+                    className="dsm-select"
+                    aria-label="Single-scan growth alert threshold"
+                    value={growthThreshold}
+                    onChange={(e) => setGrowthThreshold(Number(e.target.value))}
+                  >
+                    <option value={0}>Off</option>
+                    <option value={10}>10 GB</option>
+                    <option value={25}>25 GB</option>
+                    <option value={50}>50 GB</option>
+                    <option value={100}>100 GB</option>
+                    <option value={250}>250 GB</option>
+                  </select>
+                </div>
+
+                <div className="summary-actions" style={{ marginTop: '12px' }}>
+                  <button type="submit" className="dsm-btn dsm-btn-primary">
+                    Save alerts
+                  </button>
+                  <button
+                    type="button"
+                    className="dsm-btn"
+                    disabled={!webhookUrl.trim() || testingAlert}
+                    onClick={handleTestAlert}
+                  >
+                    <Send size={13} strokeWidth={1.5} aria-hidden="true" />
+                    <span>{testingAlert ? 'Sending' : 'Send test'}</span>
+                  </button>
+                </div>
+
+                {alertStatus && (
+                  <div
+                    className={alertStatus.kind === 'ok' ? 'text-positive' : 'text-danger'}
+                    style={{ fontSize: '12px', marginTop: '8px' }}
+                    role="status"
+                  >
+                    {alertStatus.text}
+                  </div>
+                )}
+              </form>
             </div>
-            <p className="text-secondary" style={{ fontSize: '12px', marginBottom: '12px' }}>
-              Post to a webhook (Slack, Discord, ntfy, or JSON) when a scheduled scan crosses a limit.
+          )}
+        </div>
+
+        {product.daemon_features && (
+          <AccessPanel enabled={authEnabled} onChanged={onAuthChanged} onSignedOut={onSignedOut} />
+        )}
+
+        {isSynology && (
+          <div className="panel-box">
+            <h3>Package Center source</h3>
+            <p className="text-secondary" style={{ fontSize: '13px' }}>
+              Add the community source in DSM Package Center under Settings ➔ Package Sources:
             </p>
 
-            <form onSubmit={handleSaveAlerts}>
-              <div className="setting-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: '6px' }}>
-                <label htmlFor="webhook-url-input" className="setting-title">Webhook URL</label>
-                <input
-                  id="webhook-url-input"
-                  type="url"
-                  className="dsm-input mono"
-                  placeholder="https://hooks.slack.com/services/..."
-                  value={webhookUrl}
-                  onChange={(e) => setWebhookUrl(e.target.value)}
-                />
-              </div>
-
-              <div className="setting-row">
-                <div>
-                  <div className="setting-title">Volume capacity alert</div>
-                  <div className="setting-desc">Notify when volume usage reaches this level</div>
-                </div>
-                <select
-                  className="dsm-select"
-                  aria-label="Volume capacity alert threshold"
-                  value={volThreshold}
-                  onChange={(e) => setVolThreshold(Number(e.target.value))}
-                >
-                  <option value={0}>Off</option>
-                  <option value={75}>75%</option>
-                  <option value={80}>80%</option>
-                  <option value={85}>85%</option>
-                  <option value={90}>90%</option>
-                  <option value={95}>95%</option>
-                </select>
-              </div>
-
-              <div className="setting-row">
-                <div>
-                  <div className="setting-title">Single-scan growth alert</div>
-                  <div className="setting-desc">Notify when scanned size jumps since previous run</div>
-                </div>
-                <select
-                  className="dsm-select"
-                  aria-label="Single-scan growth alert threshold"
-                  value={growthThreshold}
-                  onChange={(e) => setGrowthThreshold(Number(e.target.value))}
-                >
-                  <option value={0}>Off</option>
-                  <option value={10}>10 GB</option>
-                  <option value={25}>25 GB</option>
-                  <option value={50}>50 GB</option>
-                  <option value={100}>100 GB</option>
-                  <option value={250}>250 GB</option>
-                </select>
-              </div>
-
-              <div className="summary-actions" style={{ marginTop: '12px' }}>
-                <button type="submit" className="dsm-btn dsm-btn-primary">
-                  Save alerts
-                </button>
-                <button
-                  type="button"
-                  className="dsm-btn"
-                  disabled={!webhookUrl.trim() || testingAlert}
-                  onClick={handleTestAlert}
-                >
-                  <Send size={13} strokeWidth={1.5} aria-hidden="true" />
-                  <span>{testingAlert ? 'Sending' : 'Send test'}</span>
-                </button>
-              </div>
-
-              {alertStatus && (
-                <div
-                  className={alertStatus.kind === 'ok' ? 'text-positive' : 'text-danger'}
-                  style={{ fontSize: '12px', marginTop: '8px' }}
-                  role="status"
-                >
-                  {alertStatus.text}
-                </div>
-              )}
-            </form>
+            <div className="repo-url-display">
+              <code>https://cpan.zip</code>
+              <button type="button" className="dsm-btn dsm-btn-sm" onClick={handleCopyRepo}>
+                {copied ? <Check size={14} strokeWidth={1.5} /> : <Copy size={14} strokeWidth={1.5} />}
+                <span>{copied ? 'Copied' : 'Copy'}</span>
+              </button>
+            </div>
           </div>
-        </div>
-
-        <AccessPanel enabled={authEnabled} onChanged={onAuthChanged} onSignedOut={onSignedOut} />
-
-        <div className="panel-box">
-          <h3>Package Center source</h3>
-          <p className="text-secondary" style={{ fontSize: '13px' }}>
-            Add the community source in DSM Package Center under Settings ➔ Package Sources:
-          </p>
-
-          <div className="repo-url-display">
-            <code>https://cpan.zip</code>
-            <button type="button" className="dsm-btn dsm-btn-sm" onClick={handleCopyRepo}>
-              {copied ? <Check size={14} strokeWidth={1.5} /> : <Copy size={14} strokeWidth={1.5} />}
-              <span>{copied ? 'Copied' : 'Copy'}</span>
-            </button>
-          </div>
-        </div>
+        )}
       </div>
     </div>
   );

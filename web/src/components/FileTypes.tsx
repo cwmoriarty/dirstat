@@ -1,23 +1,46 @@
 import React, { useState, useMemo } from 'react';
 import { ArrowDown, ArrowUp, Tag } from 'lucide-react';
-import { ExtensionStat } from '../types';
+import { ExtensionStat, FileNode } from '../types';
 import { formatBytes, getExtensionColor } from '../api/client';
+import { computeExtensionsFromNode } from '../utils/treeOps';
 
 interface FileTypesProps {
   extensions: ExtensionStat[];
+  activeFolderNode?: FileNode | null;
+  rootPath?: string;
   onSelectExtension?: (ext: string) => void;
 }
 
 type SortKey = 'ext' | 'size' | 'allocated' | 'count';
 
-export const FileTypes: React.FC<FileTypesProps> = ({ extensions, onSelectExtension }) => {
+export const FileTypes: React.FC<FileTypesProps> = ({
+  extensions,
+  activeFolderNode,
+  rootPath,
+  onSelectExtension,
+}) => {
   const [filterText, setFilterText] = useState('');
   const [sortBy, setSortBy] = useState<SortKey>('size');
   const [sortAsc, setSortAsc] = useState(false);
+  const [scope, setScope] = useState<'all' | 'folder'>('all');
+
+  const canScopeFolder = Boolean(
+    activeFolderNode && activeFolderNode.is_dir && activeFolderNode.path !== rootPath,
+  );
+  const effectiveScope = canScopeFolder ? scope : 'all';
+
+  const scopedExtensions = useMemo(() => {
+    if (effectiveScope === 'folder' && activeFolderNode) {
+      return computeExtensionsFromNode(activeFolderNode);
+    }
+    return extensions;
+  }, [effectiveScope, activeFolderNode, extensions]);
 
   const sortedExtensions = useMemo(() => {
     const q = filterText.trim().toLowerCase();
-    const list = q ? extensions.filter((e) => e.ext.toLowerCase().includes(q)) : [...extensions];
+    const list = q
+      ? scopedExtensions.filter((e) => e.ext.toLowerCase().includes(q))
+      : [...scopedExtensions];
     list.sort((a, b) => {
       let cmp = 0;
       switch (sortBy) {
@@ -37,7 +60,7 @@ export const FileTypes: React.FC<FileTypesProps> = ({ extensions, onSelectExtens
       return sortAsc ? cmp : -cmp;
     });
     return list;
-  }, [extensions, filterText, sortBy, sortAsc]);
+  }, [scopedExtensions, filterText, sortBy, sortAsc]);
 
   const handleSort = (col: SortKey) => {
     if (sortBy === col) {
@@ -80,6 +103,25 @@ export const FileTypes: React.FC<FileTypesProps> = ({ extensions, onSelectExtens
           value={filterText}
           onChange={(e) => setFilterText(e.target.value)}
         />
+        {canScopeFolder && activeFolderNode && (
+          <div className="seg-control" role="group" aria-label="Extension breakdown scope">
+            <button
+              type="button"
+              className={`seg-btn ${effectiveScope === 'all' ? 'active' : ''}`}
+              onClick={() => setScope('all')}
+            >
+              Entire scan
+            </button>
+            <button
+              type="button"
+              className={`seg-btn ${effectiveScope === 'folder' ? 'active' : ''}`}
+              onClick={() => setScope('folder')}
+              title={activeFolderNode.path}
+            >
+              Folder: {activeFolderNode.name}
+            </button>
+          </div>
+        )}
         <span className="text-muted tabular" style={{ fontSize: '12px' }}>
           {sortedExtensions.length.toLocaleString()} extensions
         </span>
