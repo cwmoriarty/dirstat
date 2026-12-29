@@ -392,11 +392,14 @@ jobs:
           generate_release_notes: true
 
       - name: Mirror FinderStat / LinDirStat / SynDirStat releases (Option C)
-        if: ${{ secrets.RELEASE_DISPATCH_TOKEN != '' }}
         env:
           GH_TOKEN: ${{ secrets.RELEASE_DISPATCH_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "RELEASE_DISPATCH_TOKEN secret not set; skipping cross-repo Option C mirror."
+            exit 0
+          fi
           publish_repo() {
             local REPO="$1"
             local DIR="$2"
