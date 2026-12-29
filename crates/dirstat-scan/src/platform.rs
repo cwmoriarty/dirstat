@@ -1247,6 +1247,66 @@ pub fn is_cloud_sync_path(path: &Path) -> Option<&'static str> {
     None
 }
 
+/// Returns `(dev, ino)` uniquely identifying the underlying file on Unix (via `stat`)
+/// and Windows NTFS/ReFS (via `GetFileInformationByHandle`). Returns `None` if the
+/// filesystem does not expose a stable non-zero file index (e.g. FAT32).
+pub fn file_dev_ino(path: &Path, meta: &fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = path;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING,
+        };
+        let _ = meta;
+        let ext = to_extended_win_path(path);
+        let mut wide: Vec<u16> = ext.as_os_str().encode_wide().collect();
+        wide.push(0);
+        // SAFETY: `wide` is valid NUL-terminated UTF-16; desired access 0 reads metadata only.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
+        // SAFETY: `handle` is valid and `info` is valid writable storage.
+        let ok = unsafe { GetFileInformationByHandle(handle, info.as_mut_ptr()) };
+        // SAFETY: closing owned handle returned by `CreateFileW`.
+        unsafe {
+            CloseHandle(handle);
+        }
+        if ok == 0 {
+            return None;
+        }
+        // SAFETY: `GetFileInformationByHandle` succeeded.
+        let info = unsafe { info.assume_init() };
+        let dev = u64::from(info.dwVolumeSerialNumber);
+        let ino = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        if ino == 0 { None } else { Some((dev, ino)) }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, meta);
+        None
+    }
+}
+
 /// Prepends the Win32 extended-length path prefix (`\\?\` or `\\?\UNC\`) for long paths
 /// (>= 240 chars) on Windows so >260 character paths never fail. No-op on non-Windows.
 pub fn to_extended_win_path(path: &Path) -> PathBuf {

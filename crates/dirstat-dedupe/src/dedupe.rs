@@ -1810,8 +1810,13 @@ pub(crate) fn verify_file_lstat(entry: &mut FileEntry) -> bool {
     if sec != entry.scan_mtime_sec || nsec != entry.scan_mtime_nsec {
         return false;
     }
-    entry.lstat_dev = meta_dev(&meta);
-    entry.lstat_ino = meta_ino(&meta);
+    if let Some((dev, ino)) = dirstat_scan::platform::file_dev_ino(&entry.path, &meta) {
+        entry.lstat_dev = dev;
+        entry.lstat_ino = ino;
+    } else if entry.lstat_ino == 0 {
+        entry.lstat_dev = u64::MAX;
+        entry.lstat_ino = u64::from(entry.node_id.0);
+    }
     true
 }
 
@@ -2252,28 +2257,6 @@ fn os_str_bytes(s: &std::ffi::OsStr) -> Vec<u8> {
 }
 
 #[cfg(unix)]
-fn meta_dev(meta: &fs::Metadata) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    meta.dev()
-}
-
-#[cfg(not(unix))]
-fn meta_dev(_meta: &fs::Metadata) -> u64 {
-    0
-}
-
-#[cfg(unix)]
-fn meta_ino(meta: &fs::Metadata) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    meta.ino()
-}
-
-#[cfg(not(unix))]
-fn meta_ino(_meta: &fs::Metadata) -> u64 {
-    0
-}
-
-#[cfg(unix)]
 pub(crate) fn meta_mtime(meta: &fs::Metadata) -> (i64, u32) {
     use std::os::unix::fs::MetadataExt;
     (meta.mtime(), meta.mtime_nsec().clamp(0, 999_999_999) as u32)
@@ -2302,15 +2285,11 @@ mod tests {
     use std::path::Path;
     use std::sync::{Arc, Mutex};
 
-    #[cfg(unix)]
     fn file_dev(path: &Path) -> u64 {
-        use std::os::unix::fs::MetadataExt;
-        fs::metadata(path).unwrap().dev()
-    }
-
-    #[cfg(not(unix))]
-    fn file_dev(_path: &Path) -> u64 {
-        0
+        let meta = fs::metadata(path).unwrap();
+        dirstat_scan::platform::file_dev_ino(path, &meta)
+            .map(|(dev, _)| dev)
+            .unwrap_or(0)
     }
 
     fn write_bytes(path: &Path, data: &[u8]) {
