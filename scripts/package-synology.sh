@@ -35,17 +35,13 @@ case "$ARCH" in
     aarch64|arm64)
         exec "$DIR/__BASE__-arm64" "$@"
         ;;
-    armv7*|armv8*)
-        if [ -x "$DIR/__BASE__-arm64" ]; then
-            exec "$DIR/__BASE__-arm64" "$@"
-        fi
+    i386|i486|i586|i686|x86|arm|armv5*|armv6*|armv7*|armv8l)
+        echo "ERROR: SynDirStat requires a 64-bit CPU (x86_64 or aarch64); 32-bit architecture '$ARCH' is not supported." >&2
+        exit 1
         ;;
     *)
-        if [ -x "$DIR/__BASE__-amd64" ]; then
-            exec "$DIR/__BASE__-amd64" "$@"
-        else
-            exec "$DIR/__BASE__-arm64" "$@"
-        fi
+        echo "ERROR: Unsupported CPU architecture '$ARCH' (SynDirStat supports 64-bit x86_64 and aarch64 only)." >&2
+        exit 1
         ;;
 esac
 EOF
@@ -121,10 +117,10 @@ make_package_tgz('${WORK_DIR}/package', '${WORK_DIR}/package.tgz')
     file "${OUTPUT_SPK}"
 }
 
-X86_ARCHS="x86_64 apollolake avoton braswell broadwell broadwellnk bromolow cedarview denverton dockerx64 geminilake grantley purley kvmx64 v1000 r1000 epydc epydc_7002 x86"
+X86_ARCHS="x86_64 apollolake avoton braswell broadwell broadwellnk bromolow cedarview denverton dockerx64 geminilake grantley purley kvmx64 v1000 r1000 epydc epydc_7002"
 build_spk "x86_64" "amd64" "${X86_ARCHS}"
 
-ARM64_ARCHS="arm64 aarch64 rtd1296 rtd1619 rtd1619b armada37xx alpine alpine4k"
+ARM64_ARCHS="arm64 aarch64 rtd1296 rtd1619 rtd1619b armada37xx"
 build_spk "arm64" "arm64" "${ARM64_ARCHS}"
 
 build_spk "all" "amd64" "noarch"

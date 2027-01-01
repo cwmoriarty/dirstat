@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -25,8 +25,6 @@ use futures_util::stream;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::broadcast;
-use tokio_stream::StreamExt as _;
-use tokio_stream::wrappers::BroadcastStream;
 
 use crate::alerts;
 use crate::media;
@@ -133,6 +131,7 @@ pub(super) async fn handle_duplicates(State(state): State<Arc<AppState>>, body: 
         Arc::clone(&state.dedupe_progress),
         state.dedupe_tx.clone(),
         Arc::clone(&state.latest_dedupe),
+        Arc::clone(&state.latest_dedupe_by_mode),
         Arc::clone(&state.allowed_media_roots),
         snap,
         tier_params,
@@ -231,6 +230,7 @@ pub(super) async fn run_dedupe_task(
     dedupe_progress: Arc<Mutex<DedupeProgress>>,
     dedupe_tx: broadcast::Sender<DedupeProgress>,
     latest_dedupe: Arc<Mutex<Option<DuplicateReport>>>,
+    latest_dedupe_by_mode: Arc<Mutex<HashMap<DedupeMode, DuplicateReport>>>,
     allowed_media_roots: Arc<RwLock<media::AllowedMediaRootsCache>>,
     snap: ScanSnapshot,
     tier_params: DedupeTierParams,
@@ -240,9 +240,7 @@ pub(super) async fn run_dedupe_task(
     let tx_for_task = dedupe_tx.clone();
     let res = tokio::task::spawn_blocking(move || {
         let on_progress = |prog: DedupeProgress| {
-            *progress_for_task
-                .lock()
-                .expect("dedupe progress lock poisoned") = prog.clone();
+            *progress_for_task.lock().unwrap_or_else(|e| e.into_inner()) = prog.clone();
             let _ = tx_for_task.send(prog);
         };
         let mut report = match tier_params {
@@ -290,16 +288,18 @@ pub(super) async fn run_dedupe_task(
                 error: err.clone(),
                 ..Default::default()
             };
-            *dedupe_progress
-                .lock()
-                .expect("dedupe progress lock poisoned") = err_prog.clone();
+            *dedupe_progress.lock().unwrap_or_else(|e| e.into_inner()) = err_prog.clone();
             let _ = dedupe_tx.send(err_prog);
             return Err((StatusCode::INTERNAL_SERVER_ERROR, err));
         }
         Err(err) => return Err((StatusCode::INTERNAL_SERVER_ERROR, err.to_string())),
     };
 
-    *latest_dedupe.lock().expect("latest dedupe lock poisoned") = Some(report.clone());
+    latest_dedupe_by_mode
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(report.mode, report.clone());
+    *latest_dedupe.lock().unwrap_or_else(|e| e.into_inner()) = Some(report.clone());
     media::invalidate_allowed_media_roots_cache(&allowed_media_roots);
     Ok(report)
 }
@@ -313,6 +313,7 @@ pub(super) async fn run_scheduled_dedupe(
     dedupe_progress: Arc<Mutex<DedupeProgress>>,
     dedupe_tx: broadcast::Sender<DedupeProgress>,
     latest_dedupe: Arc<Mutex<Option<DuplicateReport>>>,
+    latest_dedupe_by_mode: Arc<Mutex<HashMap<DedupeMode, DuplicateReport>>>,
     snapshot: ScanSnapshot,
     mode: DedupeMode,
     dedupe_alert_gb: f64,
@@ -358,6 +359,7 @@ pub(super) async fn run_scheduled_dedupe(
         dedupe_progress,
         dedupe_tx,
         latest_dedupe,
+        latest_dedupe_by_mode,
         allowed_media_roots,
         snapshot,
         tier_params,
@@ -423,17 +425,43 @@ pub(super) async fn handle_duplicates_events(
     let current = state
         .dedupe_progress
         .lock()
-        .expect("dedupe progress lock poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .clone();
     let rx = state.dedupe_tx.subscribe();
+    let shutdown_rx = state.shutdown_rx.clone();
 
-    let initial = stream::once(async move { Ok(sse_json_event(&current)) });
-    let updates = BroadcastStream::new(rx).filter_map(|item| match item {
-        Ok(progress) => Some(Ok(sse_json_event(&progress))),
-        Err(_) => None,
-    });
+    let events = stream::unfold(
+        (Some(current), rx, shutdown_rx),
+        |(mut initial, mut rx, mut shutdown)| async move {
+            if *shutdown.borrow() {
+                return None;
+            }
+            if let Some(first) = initial.take() {
+                return Some((Ok(sse_json_event(&first)), (None, rx, shutdown)));
+            }
+            loop {
+                tokio::select! {
+                    biased;
+                    res = shutdown.changed() => {
+                        if res.is_err() || *shutdown.borrow() {
+                            return None;
+                        }
+                    }
+                    item = rx.recv() => {
+                        match item {
+                            Ok(progress) => {
+                                return Some((Ok(sse_json_event(&progress)), (None, rx, shutdown)));
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                        }
+                    }
+                }
+            }
+        },
+    );
 
-    Sse::new(initial.chain(updates)).keep_alive(
+    Sse::new(events).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(25))
             .text("keepalive"),
@@ -452,8 +480,17 @@ pub(super) async fn handle_duplicates_cancel(State(state): State<Arc<AppState>>)
 #[derive(Deserialize)]
 #[serde(untagged)]
 pub(super) enum RankRequest {
-    Wrapped { policy: KeepPolicy },
-    Direct(KeepPolicy),
+    Wrapped {
+        #[serde(default)]
+        mode: Option<DedupeMode>,
+        policy: KeepPolicy,
+    },
+    Flat {
+        #[serde(default)]
+        mode: Option<DedupeMode>,
+        #[serde(flatten)]
+        policy: KeepPolicy,
+    },
 }
 
 pub(super) async fn handle_duplicates_rank(
@@ -463,23 +500,34 @@ pub(super) async fn handle_duplicates_rank(
     if body.len() > MAX_BODY_LIMIT {
         return api_error(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large");
     }
-    let policy = if body.is_empty() {
-        KeepPolicy::default()
+    let (requested_mode, policy) = if body.is_empty() {
+        (None, KeepPolicy::default())
     } else {
         match serde_json::from_slice::<RankRequest>(&body) {
-            Ok(RankRequest::Wrapped { policy }) | Ok(RankRequest::Direct(policy)) => policy,
+            Ok(RankRequest::Wrapped { mode, policy }) | Ok(RankRequest::Flat { mode, policy }) => {
+                (mode, policy)
+            }
             Err(e) => {
                 return api_error(StatusCode::BAD_REQUEST, format!("Invalid keep policy: {e}"));
             }
         }
     };
 
-    let Some(mut report) = state
-        .latest_dedupe
-        .lock()
-        .expect("latest dedupe lock poisoned")
-        .clone()
-    else {
+    let report_opt = match requested_mode {
+        Some(mode) => state
+            .latest_dedupe_by_mode
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&mode)
+            .cloned(),
+        None => state
+            .latest_dedupe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone(),
+    };
+
+    let Some(mut report) = report_opt else {
         return api_error(StatusCode::NOT_FOUND, "No duplicate report available yet");
     };
 
@@ -493,9 +541,19 @@ pub(super) async fn handle_duplicates_rank(
         Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
 
-    *state
-        .latest_dedupe
+    state
+        .latest_dedupe_by_mode
         .lock()
-        .expect("latest dedupe lock poisoned") = Some(ranked.clone());
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(ranked.mode, ranked.clone());
+    {
+        let mut latest = state
+            .latest_dedupe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if requested_mode.is_none() || latest.as_ref().is_none_or(|r| r.mode == ranked.mode) {
+            *latest = Some(ranked.clone());
+        }
+    }
     axum::Json(ranked).into_response()
 }

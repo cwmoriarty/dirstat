@@ -1,4 +1,4 @@
-import type { FileNode } from '../types';
+import type { FileNode, SizeMetric } from '../types';
 
 export interface TreemapLeafRect {
   node: FileNode;
@@ -54,14 +54,19 @@ export function computeSquarifiedTreemap(
   width: number,
   height: number,
   minAreaPx = 4,
+  sizeMetric: SizeMetric = 'logical',
 ): TreemapLayoutResult {
-  if (!root || !Number.isFinite(root.size) || root.size <= 0 || width <= 0 || height <= 0) {
+  const metricSize = (n: FileNode): number =>
+    sizeMetric === 'allocated' ? (n.allocated ?? n.size) : n.size;
+
+  const rootMetric = root ? metricSize(root) : 0;
+  if (!root || !Number.isFinite(rootMetric) || rootMetric <= 0 || width <= 0 || height <= 0) {
     return { leaves: [], branches: [] };
   }
 
   const viewArea = width * height;
   const minArea = Math.max(1, minAreaPx);
-  const bytesThreshold = (minArea * Math.max(1, root.size)) / viewArea;
+  const bytesThreshold = (minArea * Math.max(1, rootMetric)) / viewArea;
 
   const buildTree = (
     node: FileNode,
@@ -69,19 +74,20 @@ export function computeSquarifiedTreemap(
     parentDir: FileNode | null,
     topBranch: FileNode | null,
   ): LayoutNode | null => {
-    if (!Number.isFinite(node.size) || node.size <= 0) return null;
+    const nodeVal = metricSize(node);
+    if (!Number.isFinite(nodeVal) || nodeVal <= 0) return null;
 
     const nextTopBranch = depth === 1 && node.is_dir ? node : topBranch;
     const shouldExpand =
       node.is_dir &&
       node.children &&
       node.children.length > 0 &&
-      (depth === 0 || node.size >= bytesThreshold * 2);
+      (depth === 0 || nodeVal >= bytesThreshold * 2);
 
     if (!shouldExpand) {
       return {
         data: node,
-        value: node.size,
+        value: nodeVal,
         depth,
         parentDir,
         topBranch: nextTopBranch,
@@ -96,8 +102,9 @@ export function computeSquarifiedTreemap(
 
     for (let i = 0; i < node.children!.length; i++) {
       const c = node.children![i];
-      if (!Number.isFinite(c.size) || c.size <= 0) continue;
-      if (c.size >= bytesThreshold) {
+      const cVal = metricSize(c);
+      if (!Number.isFinite(cVal) || cVal <= 0) continue;
+      if (cVal >= bytesThreshold) {
         const built = buildTree(c, depth + 1, depth === 0 ? null : node, nextTopBranch);
         if (built && built.value > 0) kept.push(built);
       } else {
@@ -107,7 +114,8 @@ export function computeSquarifiedTreemap(
       }
     }
 
-    if (restSize > 0) {
+    const restVal = sizeMetric === 'allocated' ? restAlloc : restSize;
+    if (restVal > 0) {
       const sep = node.path.includes('\\') ? '\\' : '/';
       const prefix = node.path.endsWith(sep) ? node.path : `${node.path}${sep}`;
       const aggNode: FileNode = {
@@ -123,7 +131,7 @@ export function computeSquarifiedTreemap(
       };
       kept.push({
         data: aggNode,
-        value: restSize,
+        value: restVal,
         depth: depth + 1,
         parentDir: depth === 0 ? null : node,
         topBranch: nextTopBranch,
@@ -134,7 +142,7 @@ export function computeSquarifiedTreemap(
     if (kept.length === 0) {
       return {
         data: node,
-        value: node.size,
+        value: nodeVal,
         depth,
         parentDir,
         topBranch: nextTopBranch,

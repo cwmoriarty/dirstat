@@ -84,6 +84,7 @@ async fn main() {
         port: cli.port,
         data_dir,
         web_dir: cli.web_dir,
+        initial_path: None,
         launch_token: None,
         allow_unauth_localhost: true,
         daemon_features: true,

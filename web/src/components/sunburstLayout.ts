@@ -1,4 +1,8 @@
-import type { FileNode } from '../types';
+import type { FileNode, SizeMetric } from '../types';
+
+export function nodeSizeForMetric(node: FileNode, metric: SizeMetric = 'logical'): number {
+  return metric === 'allocated' ? (node.allocated ?? node.size) : node.size;
+}
 
 export interface SunburstArc {
   id: string;
@@ -26,13 +30,14 @@ export function computeSunburstArcs(
   root: FileNode | null,
   maxRings = 4,
   minAngleRad = 0.012,
+  sizeMetric: SizeMetric = 'logical',
 ): SunburstArc[] {
-  if (!root || !Number.isFinite(root.size) || root.size <= 0 || maxRings < 1) {
+  const rootSize = root ? nodeSizeForMetric(root, sizeMetric) : 0;
+  if (!root || !Number.isFinite(rootSize) || rootSize <= 0 || maxRings < 1) {
     return [];
   }
 
   const arcs: SunburstArc[] = [];
-  const rootSize = root.size;
 
   // Single file or empty directory with direct size -> render one clean ring-1 full arc
   if (!root.is_dir || !root.children || root.children.length === 0) {
@@ -43,7 +48,7 @@ export function computeSunburstArcs(
       depth: 1,
       startAngle: 0,
       endAngle: TWO_PI,
-      size: root.size,
+      size: rootSize,
       fraction: 1,
       topBranchIndex: 0,
     });
@@ -76,22 +81,27 @@ export function computeSunburstArcs(
     const span = frame.endAngle - frame.startAngle;
     if (!Number.isFinite(span) || span <= 0) continue;
 
-    const positiveKids = kids.filter((c) => Number.isFinite(c.size) && c.size > 0);
+    const positiveKids = kids.filter((c) => {
+      const sz = nodeSizeForMetric(c, sizeMetric);
+      return Number.isFinite(sz) && sz > 0;
+    });
     if (positiveKids.length === 0) continue;
 
     let alreadySorted = true;
     for (let i = 1; i < positiveKids.length; i++) {
-      if (positiveKids[i].size > positiveKids[i - 1].size) {
+      if (nodeSizeForMetric(positiveKids[i], sizeMetric) > nodeSizeForMetric(positiveKids[i - 1], sizeMetric)) {
         alreadySorted = false;
         break;
       }
     }
-    const sorted = alreadySorted ? positiveKids : [...positiveKids].sort((a, b) => b.size - a.size);
-    const totalChildBytes = sorted.reduce((acc, c) => acc + c.size, 0);
+    const sorted = alreadySorted
+      ? positiveKids
+      : [...positiveKids].sort((a, b) => nodeSizeForMetric(b, sizeMetric) - nodeSizeForMetric(a, sizeMetric));
+    const totalChildBytes = sorted.reduce((acc, c) => acc + nodeSizeForMetric(c, sizeMetric), 0);
     if (!Number.isFinite(totalChildBytes) || totalChildBytes <= 0) continue;
 
-    // Denominator is max(parent.size, totalChildBytes) so angles never exceed parent span
-    const denom = Math.max(frame.parent.size, totalChildBytes);
+    // Denominator is max(parentSize, totalChildBytes) so angles never exceed parent span
+    const denom = Math.max(nodeSizeForMetric(frame.parent, sizeMetric), totalChildBytes);
     if (!Number.isFinite(denom) || denom <= 0) continue;
 
     let cursor = frame.startAngle;
@@ -100,11 +110,12 @@ export function computeSunburstArcs(
 
     for (let i = 0; i < sorted.length; i++) {
       const child = sorted[i];
-      const angle = (child.size / denom) * span;
+      const childSize = nodeSizeForMetric(child, sizeMetric);
+      const angle = (childSize / denom) * span;
       if (!Number.isFinite(angle) || angle <= 0) continue;
 
       if (angle < minAngleRad) {
-        otherSize += child.size;
+        otherSize += childSize;
         otherCount += 1;
         continue;
       }
@@ -120,8 +131,8 @@ export function computeSunburstArcs(
         depth: frame.depth,
         startAngle: cursor,
         endAngle: end,
-        size: child.size,
-        fraction: child.size / rootSize,
+        size: childSize,
+        fraction: childSize / rootSize,
         topBranchIndex: branchIdx,
       });
 

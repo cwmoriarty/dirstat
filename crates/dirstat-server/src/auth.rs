@@ -12,6 +12,7 @@ use pbkdf2::pbkdf2_hmac;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
+use tokio::sync::Semaphore;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -25,6 +26,7 @@ const MAX_FAILURES: u32 = 8;
 const LOCKOUT_DURATION: Duration = Duration::from_secs(60);
 const FAIL_PRUNE_THRESHOLD: usize = 256;
 const MAX_FAIL_ENTRIES: usize = 4096;
+const MAX_CONCURRENT_PBKDF2: usize = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredAuth {
@@ -36,6 +38,7 @@ struct StoredAuth {
 #[derive(Debug)]
 struct FailState {
     count: u32,
+    in_flight: u32,
     until: Option<Instant>,
     last_seen: Instant,
 }
@@ -44,8 +47,35 @@ impl Default for FailState {
     fn default() -> Self {
         Self {
             count: 0,
+            in_flight: 0,
             until: None,
             last_seen: Instant::now(),
+        }
+    }
+}
+
+pub struct AttemptGuard {
+    auth: Arc<AuthManager>,
+    ip: String,
+    settled: bool,
+}
+
+impl AttemptGuard {
+    pub fn record_failure(mut self) {
+        self.settled = true;
+        self.auth.finish_attempt_failure(&self.ip);
+    }
+
+    pub fn clear_failures(mut self) {
+        self.settled = true;
+        self.auth.clear_failures(&self.ip);
+    }
+}
+
+impl Drop for AttemptGuard {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.auth.release_in_flight(&self.ip);
         }
     }
 }
@@ -55,6 +85,7 @@ pub struct AuthManager {
     cred: RwLock<Option<StoredAuth>>,
     secret: RwLock<Vec<u8>>,
     fails: Mutex<HashMap<String, FailState>>,
+    verify_semaphore: Arc<Semaphore>,
 }
 
 impl AuthManager {
@@ -94,15 +125,19 @@ impl AuthManager {
             cred: RwLock::new(cred),
             secret: RwLock::new(secret),
             fails: Mutex::new(HashMap::new()),
+            verify_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_PBKDF2)),
         }
     }
 
     pub fn enabled(&self) -> bool {
-        self.cred.read().expect("auth cred lock poisoned").is_some()
+        self.cred
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
     }
 
     pub fn verify(&self, password: &str) -> bool {
-        let guard = self.cred.read().expect("auth cred lock poisoned");
+        let guard = self.cred.read().unwrap_or_else(|e| e.into_inner());
         let Some(ref cred) = *guard else {
             return false;
         };
@@ -119,6 +154,12 @@ impl AuthManager {
     }
 
     pub async fn verify_async(self: &Arc<Self>, password: String) -> Result<bool, String> {
+        let _permit = self
+            .verify_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| e.to_string())?;
         let auth = Arc::clone(self);
         tokio::task::spawn_blocking(move || auth.verify(&password))
             .await
@@ -130,7 +171,7 @@ impl AuthManager {
             if let Some(ref db) = self.db {
                 db.delete_kv(AUTH_KV_KEY).map_err(|e| e.to_string())?;
             }
-            *self.cred.write().expect("auth cred lock poisoned") = None;
+            *self.cred.write().unwrap_or_else(|e| e.into_inner()) = None;
             self.rotate_secret();
             return Ok(());
         }
@@ -146,12 +187,18 @@ impl AuthManager {
             let raw = serde_json::to_string(&stored).map_err(|e| e.to_string())?;
             db.set_kv(AUTH_KV_KEY, &raw).map_err(|e| e.to_string())?;
         }
-        *self.cred.write().expect("auth cred lock poisoned") = Some(stored);
+        *self.cred.write().unwrap_or_else(|e| e.into_inner()) = Some(stored);
         self.rotate_secret();
         Ok(())
     }
 
     pub async fn set_password_async(self: &Arc<Self>, password: String) -> Result<(), String> {
+        let _permit = self
+            .verify_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| e.to_string())?;
         let auth = Arc::clone(self);
         tokio::task::spawn_blocking(move || auth.set_password(&password))
             .await
@@ -163,7 +210,7 @@ impl AuthManager {
         if let Some(ref db) = self.db {
             let _ = db.set_kv(SESSION_SECRET_KEY, &hex_encode(&next));
         }
-        *self.secret.write().expect("auth secret lock poisoned") = next;
+        *self.secret.write().unwrap_or_else(|e| e.into_inner()) = next;
     }
 
     pub fn revoke_sessions(&self) {
@@ -171,18 +218,27 @@ impl AuthManager {
     }
 
     fn sign(&self, payload: &str) -> String {
-        let sec = self.secret.read().expect("auth secret lock poisoned");
+        let sec = self.secret.read().unwrap_or_else(|e| e.into_inner());
         let mut mac = HmacSha256::new_from_slice(&sec).expect("HMAC accepts any key length");
         mac.update(payload.as_bytes());
         base64url_encode(&mac.finalize().into_bytes())
     }
 
     pub fn issue_cookie_header(&self) -> HeaderValue {
+        self.issue_cookie_header_with_secure(false)
+    }
+
+    pub fn issue_cookie_header_for_headers(&self, req_headers: &HeaderMap) -> HeaderValue {
+        self.issue_cookie_header_with_secure(is_forwarded_https(req_headers))
+    }
+
+    fn issue_cookie_header_with_secure(&self, secure: bool) -> HeaderValue {
         let exp = now_unix_secs().saturating_add(SESSION_TTL_SECS);
         let payload = exp.to_string();
         let sig = self.sign(&payload);
+        let secure_attr = if secure { "; Secure" } else { "" };
         let val = format!(
-            "{SESSION_COOKIE}={payload}.{sig}; Path=/; Max-Age={SESSION_TTL_SECS}; HttpOnly; SameSite=Strict"
+            "{SESSION_COOKIE}={payload}.{sig}; Path=/; Max-Age={SESSION_TTL_SECS}; HttpOnly; SameSite=Strict{secure_attr}"
         );
         HeaderValue::from_str(&val).expect("valid Set-Cookie header")
     }
@@ -191,6 +247,16 @@ impl AuthManager {
         HeaderValue::from_static(
             "sds_session=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=Strict",
         )
+    }
+
+    pub fn clear_cookie_header_for_headers(req_headers: &HeaderMap) -> HeaderValue {
+        if is_forwarded_https(req_headers) {
+            HeaderValue::from_static(
+                "sds_session=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=Strict; Secure",
+            )
+        } else {
+            Self::clear_cookie_header()
+        }
     }
 
     pub fn is_authenticated(&self, headers: &HeaderMap) -> bool {
@@ -225,36 +291,99 @@ impl AuthManager {
     }
 
     pub fn is_locked_out(&self, ip: &str) -> bool {
-        let fails = self.fails.lock().expect("fails lock poisoned");
+        let fails = self.fails.lock().unwrap_or_else(|e| e.into_inner());
         fails
             .get(ip)
             .and_then(|f| f.until)
             .is_some_and(|until| Instant::now() < until)
     }
 
-    pub fn record_failure(&self, ip: &str) {
-        let now = Instant::now();
-        let mut fails = self.fails.lock().expect("fails lock poisoned");
+    fn prune_fails(fails: &mut HashMap<String, FailState>, ip: &str, now: Instant) {
         if fails.len() > FAIL_PRUNE_THRESHOLD {
-            fails.retain(|_, f| match f.until {
-                Some(u) => now < u,
-                None => now.duration_since(f.last_seen) < LOCKOUT_DURATION,
+            fails.retain(|_, f| {
+                f.in_flight > 0
+                    || match f.until {
+                        Some(u) => now < u,
+                        None => now.duration_since(f.last_seen) < LOCKOUT_DURATION,
+                    }
             });
         }
         if !fails.contains_key(ip) && fails.len() >= MAX_FAIL_ENTRIES {
-            fails.retain(|_, f| match f.until {
-                Some(u) => now < u,
-                None => now.duration_since(f.last_seen) < LOCKOUT_DURATION,
+            fails.retain(|_, f| {
+                f.in_flight > 0
+                    || match f.until {
+                        Some(u) => now < u,
+                        None => now.duration_since(f.last_seen) < LOCKOUT_DURATION,
+                    }
             });
             if fails.len() >= MAX_FAIL_ENTRIES
                 && let Some(oldest_key) = fails
                     .iter()
+                    .filter(|(_, f)| f.in_flight == 0)
                     .min_by_key(|(_, f)| f.last_seen)
                     .map(|(k, _)| k.clone())
             {
                 fails.remove(&oldest_key);
             }
         }
+    }
+
+    /// Atomically checks lockout and reserves an in-flight verification slot for `ip` BEFORE
+    /// running PBKDF2, preventing concurrent requests from bypassing `MAX_FAILURES`.
+    /// Returns `None` if `ip` is locked out or already has `MAX_FAILURES` pending/failed attempts.
+    pub fn begin_attempt(self: &Arc<Self>, ip: &str) -> Option<AttemptGuard> {
+        let now = Instant::now();
+        let mut fails = self.fails.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_fails(&mut fails, ip, now);
+
+        let entry = fails.entry(ip.to_string()).or_default();
+        if entry.until.is_some_and(|u| now < u) {
+            return None;
+        }
+        if entry.until.is_some_and(|u| now >= u) {
+            entry.until = None;
+            entry.count = 0;
+        }
+        if entry.count.saturating_add(entry.in_flight) >= MAX_FAILURES {
+            return None;
+        }
+        entry.in_flight = entry.in_flight.saturating_add(1);
+        entry.last_seen = now;
+        Some(AttemptGuard {
+            auth: Arc::clone(self),
+            ip: ip.to_string(),
+            settled: false,
+        })
+    }
+
+    fn finish_attempt_failure(&self, ip: &str) {
+        let now = Instant::now();
+        let mut fails = self.fails.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = fails.entry(ip.to_string()).or_default();
+        entry.in_flight = entry.in_flight.saturating_sub(1);
+        if entry.until.is_some_and(|u| now >= u) {
+            entry.until = None;
+            entry.count = 0;
+        }
+        entry.last_seen = now;
+        entry.count = entry.count.saturating_add(1);
+        if entry.count >= MAX_FAILURES {
+            entry.until = Some(now + LOCKOUT_DURATION);
+            entry.count = 0;
+        }
+    }
+
+    fn release_in_flight(&self, ip: &str) {
+        let mut fails = self.fails.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = fails.get_mut(ip) {
+            entry.in_flight = entry.in_flight.saturating_sub(1);
+        }
+    }
+
+    pub fn record_failure(&self, ip: &str) {
+        let now = Instant::now();
+        let mut fails = self.fails.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_fails(&mut fails, ip, now);
         let entry = fails.entry(ip.to_string()).or_default();
         if entry.until.is_some_and(|u| now >= u) {
             entry.until = None;
@@ -269,9 +398,18 @@ impl AuthManager {
     }
 
     pub fn clear_failures(&self, ip: &str) {
-        let mut fails = self.fails.lock().expect("fails lock poisoned");
+        let mut fails = self.fails.lock().unwrap_or_else(|e| e.into_inner());
         fails.remove(ip);
     }
+}
+
+pub fn is_forwarded_https(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.split(',').next())
+        .map(str::trim)
+        .is_some_and(|proto| proto.eq_ignore_ascii_case("https"))
 }
 
 pub fn client_ip_from_request<B>(req: &Request<B>) -> String {
@@ -489,6 +627,7 @@ mod tests {
                     format!("10.0.0.{i}"),
                     FailState {
                         count: 1,
+                        in_flight: 0,
                         until: Some(expired),
                         last_seen: expired,
                     },
@@ -508,5 +647,59 @@ mod tests {
             auth.fails.lock().unwrap().len() <= MAX_FAIL_ENTRIES,
             "failure map must never exceed MAX_FAIL_ENTRIES"
         );
+    }
+
+    #[test]
+    fn forwarded_https_adds_secure_cookie_attribute() {
+        let auth = AuthManager::new(None);
+        let mut https_headers = HeaderMap::new();
+        https_headers.insert("x-forwarded-proto", HeaderValue::from_static("https, http"));
+        assert!(is_forwarded_https(&https_headers));
+        assert!(
+            auth.issue_cookie_header_for_headers(&https_headers)
+                .to_str()
+                .unwrap()
+                .contains("; Secure")
+        );
+        assert!(
+            AuthManager::clear_cookie_header_for_headers(&https_headers)
+                .to_str()
+                .unwrap()
+                .contains("; Secure")
+        );
+
+        let mut http_headers = HeaderMap::new();
+        http_headers.insert("x-forwarded-proto", HeaderValue::from_static("http"));
+        assert!(!is_forwarded_https(&http_headers));
+        assert!(
+            !auth
+                .issue_cookie_header_for_headers(&http_headers)
+                .to_str()
+                .unwrap()
+                .contains("; Secure")
+        );
+    }
+
+    #[test]
+    fn begin_attempt_caps_in_flight_attempts_at_max_failures() {
+        let auth = Arc::new(AuthManager::new(None));
+        let mut guards = Vec::new();
+        for _ in 0..MAX_FAILURES {
+            guards.push(auth.begin_attempt("10.0.0.9").expect("within budget"));
+        }
+        assert!(
+            auth.begin_attempt("10.0.0.9").is_none(),
+            "9th concurrent attempt must be rejected before PBKDF2"
+        );
+        // Dropping without settling releases the in-flight slot cleanly.
+        guards.pop();
+        let g = auth
+            .begin_attempt("10.0.0.9")
+            .expect("slot released on drop");
+        g.record_failure();
+        for guard in guards {
+            guard.record_failure();
+        }
+        assert!(auth.is_locked_out("10.0.0.9"));
     }
 }

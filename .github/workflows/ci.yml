@@ -125,8 +125,8 @@ jobs:
 
       - name: Clippy and unit tests (Windows)
         run: |
-          cargo clippy -p dirstat-scan -p dirstat-dedupe -p dirstat-server -p dirstat-win --all-targets -- -D warnings
-          cargo test -p dirstat-scan -p dirstat-dedupe -p dirstat-server -p dirstat-win
+          cargo clippy -p dirstat-scan -p dirstat-dedupe -p dirstat-server -p dirstat-desktop -p dirstat-win --all-targets -- -D warnings
+          cargo test -p dirstat-scan -p dirstat-dedupe -p dirstat-server -p dirstat-desktop -p dirstat-win
 
   build-windows-classic:
     name: Build DirStat Classic (Windows XP–11)

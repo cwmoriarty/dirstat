@@ -397,6 +397,11 @@
   background: #a1a1aa;
 }
 
+.vol-bar-purgeable {
+  background: var(--semantic-warn);
+  border-left: 1px solid var(--bg-surface);
+}
+
 .vol-bar-legend {
   display: flex;
   align-items: flex-start;
@@ -460,4 +465,211 @@
 
 .vol-dot-purgeable {
   background: var(--semantic-warn);
+}
+
+/* macOS Full Disk Access prompt */
+.fda-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: var(--radius-lg);
+  background: rgba(229, 153, 62, 0.1);
+  border: 1px solid rgba(229, 153, 62, 0.28);
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+
+.fda-banner-msg {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* DaisyDisk-Style Zero-State Drive Cards */
+.volume-cards-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 14px;
+}
+
+.volume-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--bevel-raised);
+  border-radius: var(--radius-lg);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.volume-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.volume-card-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 20px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.volume-card-path {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.volume-card-bar {
+  height: 10px;
+  border-radius: 4px;
+}
+
+.volume-card-stats {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  flex-wrap: wrap;
+}
+
+.volume-card-shares {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.volume-share-pill {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-deep);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-family: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: border-color 140ms var(--ease), color 140ms var(--ease), background-color 140ms var(--ease);
+}
+
+.volume-share-pill:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--text-primary);
+  background: var(--bg-raised);
+}
+
+.volume-card-foot {
+  margin-top: auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.drop-folder-card {
+  border-style: dashed;
+  border-color: var(--border-strong);
+  background: var(--bg-deep);
+  justify-content: center;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.drop-folder-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-md);
+  background: var(--accent-subtle);
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* Zero-state Live Scan Card */
+.live-scan-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.live-scan-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.live-scan-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.live-scan-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 720px) {
+  .live-scan-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.live-scan-stat {
+  background: var(--bg-deep);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.live-scan-stat-label {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.live-scan-stat-val {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.live-scan-path {
+  font-size: 12px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

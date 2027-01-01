@@ -21,6 +21,20 @@ pub struct ScheduledRunOutcome {
 pub type RunScanFuture = Pin<Box<dyn Future<Output = Result<ScheduledRunOutcome, String>> + Send>>;
 pub type RunScanFn = Arc<dyn Fn(ScanSchedule) -> RunScanFuture + Send + Sync>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TriggerError {
+    AlreadyRunning,
+    NotFound(String),
+    Internal(String),
+}
+
+struct ResetRunning(Arc<AtomicBool>);
+impl Drop for ResetRunning {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 pub struct Scheduler {
     db: Arc<Database>,
     scanner: Arc<Scanner>,
@@ -31,6 +45,7 @@ pub struct Scheduler {
 
 impl Scheduler {
     pub fn new(db: Arc<Database>, scanner: Arc<Scanner>, run_scan: RunScanFn) -> Arc<Self> {
+        Self::recover_interrupted_schedules(&db);
         Arc::new(Self {
             db,
             scanner,
@@ -38,6 +53,26 @@ impl Scheduler {
             running: Arc::new(AtomicBool::new(false)),
             check_interval: Duration::from_secs(30),
         })
+    }
+
+    /// Resets any schedule rows left in `last_status = "running"` from a prior crash/restart.
+    pub fn recover_interrupted_schedules(db: &Database) {
+        let Ok(schedules) = db.list_schedules() else {
+            return;
+        };
+        for mut sched in schedules {
+            if sched.last_status == "running" {
+                sched.last_status = "interrupted".to_string();
+                if sched.last_error.is_empty() {
+                    sched.last_error = "Interrupted by server restart".to_string();
+                }
+                let _ = db.save_schedule(&mut sched);
+            }
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
     }
 
     pub fn start(self: &Arc<Self>, mut shutdown: watch::Receiver<bool>) {
@@ -104,22 +139,31 @@ impl Scheduler {
         }
     }
 
-    pub async fn trigger_now(self: &Arc<Self>, id: &str) -> Result<(), String> {
+    pub async fn trigger_now(self: &Arc<Self>, id: &str) -> Result<(), TriggerError> {
         let db = Arc::clone(&self.db);
         let id_owned = id.to_string();
         let sched = tokio::task::spawn_blocking(move || db.get_schedule(&id_owned))
             .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| TriggerError::Internal(e.to_string()))?
+            .map_err(|e| TriggerError::NotFound(e.to_string()))?;
+
+        if self
+            .running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(TriggerError::AlreadyRunning);
+        }
+        let guard = ResetRunning(Arc::clone(&self.running));
 
         let this = Arc::clone(self);
         tokio::spawn(async move {
-            this.execute_schedule(sched).await;
+            this.execute_schedule_with_guard(sched, guard).await;
         });
         Ok(())
     }
 
-    async fn execute_schedule(&self, mut sched: ScanSchedule) {
+    async fn execute_schedule(&self, sched: ScanSchedule) {
         if self
             .running
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -127,15 +171,11 @@ impl Scheduler {
         {
             return;
         }
+        let guard = ResetRunning(Arc::clone(&self.running));
+        self.execute_schedule_with_guard(sched, guard).await;
+    }
 
-        struct ResetRunning(Arc<AtomicBool>);
-        impl Drop for ResetRunning {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
-            }
-        }
-        let _guard = ResetRunning(Arc::clone(&self.running));
-
+    async fn execute_schedule_with_guard(&self, mut sched: ScanSchedule, _guard: ResetRunning) {
         let started = Local::now();
         sched.last_status = "running".to_string();
         sched.last_error.clear();
@@ -242,19 +282,181 @@ fn resolve_local_datetime(
     minute: u32,
     fallback: DateTime<Local>,
 ) -> DateTime<Local> {
+    resolve_datetime_in_tz(&Local, date, hour, minute, fallback)
+}
+
+fn resolve_datetime_in_tz<Tz: TimeZone>(
+    tz: &Tz,
+    date: NaiveDate,
+    hour: u32,
+    minute: u32,
+    fallback: DateTime<Tz>,
+) -> DateTime<Tz> {
     let Some(time) = NaiveTime::from_hms_opt(hour, minute, 0) else {
         return fallback + chrono::TimeDelta::hours(1);
     };
-    let naive = date.and_time(time);
-    Local
-        .from_local_datetime(&naive)
-        .earliest()
-        .unwrap_or_else(|| fallback + chrono::TimeDelta::hours(1))
+    let base = date.and_time(time);
+    if let Some(dt) = tz.from_local_datetime(&base).earliest() {
+        return dt;
+    }
+    // Spring-forward DST gap: advance minute-by-minute (up to 4h) to the next valid local minute.
+    for mins in 1..=240i64 {
+        if let Some(cand) = base.checked_add_signed(chrono::TimeDelta::minutes(mins))
+            && let Some(dt) = tz.from_local_datetime(&cand).earliest()
+        {
+            return dt;
+        }
+    }
+    fallback + chrono::TimeDelta::hours(1)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{FixedOffset, MappedLocalTime, NaiveDateTime};
+    use dirstat_scan::platform::RealPlatform;
+    use tempfile::TempDir;
+
+    #[derive(Clone, Copy)]
+    struct MockSpringForwardTz;
+
+    impl TimeZone for MockSpringForwardTz {
+        type Offset = FixedOffset;
+
+        fn from_offset(_offset: &Self::Offset) -> Self {
+            Self
+        }
+
+        fn offset_from_local_date(&self, _local: &NaiveDate) -> MappedLocalTime<Self::Offset> {
+            MappedLocalTime::Single(FixedOffset::west_opt(5 * 3600).unwrap())
+        }
+
+        fn offset_from_local_datetime(
+            &self,
+            local: &NaiveDateTime,
+        ) -> MappedLocalTime<Self::Offset> {
+            // Simulate 2026-03-08 02:00..03:00 spring-forward gap (-05:00 -> -04:00).
+            let gap_start = NaiveDate::from_ymd_opt(2026, 3, 8)
+                .unwrap()
+                .and_hms_opt(2, 0, 0)
+                .unwrap();
+            let gap_end = NaiveDate::from_ymd_opt(2026, 3, 8)
+                .unwrap()
+                .and_hms_opt(3, 0, 0)
+                .unwrap();
+            if *local >= gap_start && *local < gap_end {
+                MappedLocalTime::None
+            } else if *local < gap_start {
+                MappedLocalTime::Single(FixedOffset::west_opt(5 * 3600).unwrap())
+            } else {
+                MappedLocalTime::Single(FixedOffset::west_opt(4 * 3600).unwrap())
+            }
+        }
+
+        fn offset_from_utc_date(&self, _utc: &NaiveDate) -> Self::Offset {
+            FixedOffset::west_opt(5 * 3600).unwrap()
+        }
+
+        fn offset_from_utc_datetime(&self, _utc: &NaiveDateTime) -> Self::Offset {
+            FixedOffset::west_opt(5 * 3600).unwrap()
+        }
+    }
+
+    #[test]
+    fn resolve_datetime_advances_to_next_valid_minute_on_dst_spring_forward() {
+        let spring_date = NaiveDate::from_ymd_opt(2026, 3, 8).unwrap();
+        let fallback = MockSpringForwardTz
+            .from_local_datetime(
+                &NaiveDate::from_ymd_opt(2026, 3, 7)
+                    .unwrap()
+                    .and_hms_opt(12, 0, 0)
+                    .unwrap(),
+            )
+            .single()
+            .unwrap();
+        // 02:30 does not exist on 2026-03-08; must land on 03:00 on 2026-03-08, NOT fallback + 1h.
+        let resolved = resolve_datetime_in_tz(&MockSpringForwardTz, spring_date, 2, 30, fallback);
+        assert_eq!(resolved.date_naive(), spring_date);
+        assert_eq!(resolved.hour(), 3);
+        assert_eq!(resolved.minute(), 0);
+    }
+
+    #[test]
+    fn startup_recovers_stuck_running_schedules_to_interrupted() {
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(Database::new_unchecked_for_test(dir.path()).unwrap());
+        let mut stuck = ScanSchedule {
+            path: dir.path().to_string_lossy().into_owned(),
+            frequency: "daily".into(),
+            hour: 3,
+            minute: 0,
+            enabled: true,
+            last_status: "running".into(),
+            ..Default::default()
+        };
+        let mut healthy = ScanSchedule {
+            path: dir.path().to_string_lossy().into_owned(),
+            frequency: "daily".into(),
+            hour: 4,
+            minute: 0,
+            enabled: true,
+            last_status: "ok".into(),
+            ..Default::default()
+        };
+        db.save_schedule(&mut stuck).unwrap();
+        db.save_schedule(&mut healthy).unwrap();
+
+        let scanner = Arc::new(Scanner::new(Arc::new(RealPlatform)));
+        let _sched = Scheduler::new(
+            Arc::clone(&db),
+            scanner,
+            Arc::new(|_| Box::pin(async { Ok(ScheduledRunOutcome::default()) })),
+        );
+
+        assert_eq!(
+            db.get_schedule(&stuck.id).unwrap().last_status,
+            "interrupted"
+        );
+        assert_eq!(db.get_schedule(&healthy.id).unwrap().last_status, "ok");
+    }
+
+    #[tokio::test]
+    async fn trigger_now_returns_already_running_when_busy() {
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(Database::new_unchecked_for_test(dir.path()).unwrap());
+        let mut sched_row = ScanSchedule {
+            path: dir.path().to_string_lossy().into_owned(),
+            frequency: "daily".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        db.save_schedule(&mut sched_row).unwrap();
+
+        let scanner = Arc::new(Scanner::new(Arc::new(RealPlatform)));
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let rx_slot = Arc::new(std::sync::Mutex::new(Some(rx)));
+        let scheduler = Scheduler::new(
+            Arc::clone(&db),
+            scanner,
+            Arc::new(move |_| {
+                let rx_opt = rx_slot.lock().unwrap().take();
+                Box::pin(async move {
+                    if let Some(rx) = rx_opt {
+                        let _ = rx.await;
+                    }
+                    Ok(ScheduledRunOutcome::default())
+                })
+            }),
+        );
+
+        scheduler.trigger_now(&sched_row.id).await.unwrap();
+        assert!(scheduler.is_running());
+        assert_eq!(
+            scheduler.trigger_now(&sched_row.id).await,
+            Err(TriggerError::AlreadyRunning)
+        );
+        let _ = tx.send(());
+    }
 
     #[test]
     fn compute_next_run_handles_hourly_daily_and_weekly() {

@@ -1,6 +1,7 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Eye, Play, X } from 'lucide-react';
 import {
+  DedupeMode,
   ProductProfile,
   RemediationAction,
   RemediationOp,
@@ -12,6 +13,7 @@ import { isCloudSyncPath } from '../utils/treeOps';
 
 interface RemediationDrawerProps {
   product: ProductProfile;
+  mode?: DedupeMode;
   operations: RemediationOp[];
   scanRoot: string;
   onClearSelection: () => void;
@@ -23,7 +25,10 @@ function availableActions(product: ProductProfile): { key: RemediationAction; la
     { key: 'recycle', label: `Move to ${product.trash_label}` },
   ];
   if (product.supports_reflink) {
-    list.push({ key: 'reflink', label: 'Reflink Btrfs extents' });
+    list.push({
+      key: 'reflink',
+      label: product.platform === 'synology' ? 'Reflink Btrfs extents' : 'Reflink (CoW)',
+    });
   }
   list.push({ key: 'hardlink', label: 'Replace with hardlink' });
   list.push({ key: 'delete', label: 'Permanent delete' });
@@ -32,6 +37,7 @@ function availableActions(product: ProductProfile): { key: RemediationAction; la
 
 export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
   product,
+  mode,
   operations,
   scanRoot,
   onClearSelection,
@@ -49,11 +55,38 @@ export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
 
   const [executing, setExecuting] = useState(false);
   const [execError, setExecError] = useState<string | null>(null);
+  const [execOutcome, setExecOutcome] = useState<RemediationOutcome | null>(null);
   const [dryRunOutcome, setDryRunOutcome] = useState<RemediationOutcome | null>(null);
 
   const dryRunDialogRef = useRef<HTMLDialogElement | null>(null);
   const dryRunCloseBtnRef = useRef<HTMLButtonElement | null>(null);
   const dryRunBackdropDownRef = useRef(false);
+
+  const confirmDialogRef = useRef<HTMLDialogElement | null>(null);
+  const confirmCancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const confirmBackdropDownRef = useRef(false);
+  const confirmTitleId = useId();
+  const dryRunTitleId = useId();
+
+  useEffect(() => {
+    const dlg = dryRunDialogRef.current;
+    if (!dlg) return;
+    const onClose = () => {
+      dlg.returnValue = '';
+    };
+    dlg.addEventListener('close', onClose);
+    return () => dlg.removeEventListener('close', onClose);
+  }, []);
+
+  useEffect(() => {
+    const dlg = confirmDialogRef.current;
+    if (!dlg) return;
+    const onClose = () => {
+      dlg.returnValue = '';
+    };
+    dlg.addEventListener('close', onClose);
+    return () => dlg.removeEventListener('close', onClose);
+  }, []);
 
   const totalTargets = useMemo(
     () => operations.reduce((sum, op) => sum + op.target_paths.length, 0),
@@ -89,6 +122,7 @@ export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
       planRemediation(
         {
           action,
+          mode,
           dry_run: true,
           confirm_permanent: false,
           create_recycle_if_missing: createRecycleIfMissing,
@@ -119,9 +153,11 @@ export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [operations, totalTargets, action, createRecycleIfMissing, scanRoot]);
+  }, [operations, totalTargets, action, mode, createRecycleIfMissing, scanRoot]);
 
   if (totalTargets === 0) return null;
+
+  const activeActionLabel = actionOptions.find((o) => o.key === action)?.label || action;
 
   const handleDryRun = async () => {
     setExecuting(true);
@@ -129,6 +165,7 @@ export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
     try {
       const outcome = await executeRemediation({
         action,
+        mode,
         dry_run: true,
         confirm_permanent: action === 'delete' ? confirmPermanent : false,
         create_recycle_if_missing: createRecycleIfMissing,
@@ -145,13 +182,22 @@ export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
     }
   };
 
-  const handleExecute = async () => {
+  const handleOpenConfirm = () => {
+    if (action === 'delete' && !confirmPermanent) return;
+    setExecError(null);
+    setExecOutcome(null);
+    confirmDialogRef.current?.showModal();
+    confirmCancelBtnRef.current?.focus();
+  };
+
+  const handleConfirmExecute = async () => {
     if (action === 'delete' && !confirmPermanent) return;
     setExecuting(true);
     setExecError(null);
     try {
       const outcome = await executeRemediation({
         action,
+        mode,
         dry_run: false,
         confirm_permanent: action === 'delete' ? confirmPermanent : false,
         create_recycle_if_missing: createRecycleIfMissing,
@@ -159,6 +205,12 @@ export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
         operations,
       });
       onExecuted(action, outcome);
+      if (outcome.failed > 0) {
+        setExecOutcome(outcome);
+      } else {
+        setExecOutcome(null);
+        confirmDialogRef.current?.close('done');
+      }
     } catch (err: unknown) {
       setExecError(err instanceof Error ? err.message : 'Remediation failed');
     } finally {
@@ -175,6 +227,10 @@ export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
   const notReadyCount = dryRunOutcome
     ? dryRunOutcome.results.filter((r) => !r.succeeded).length
     : 0;
+
+  const failedItems = execOutcome
+    ? execOutcome.results.filter((r) => !r.succeeded || r.error)
+    : [];
 
   return (
     <>
@@ -273,7 +329,7 @@ export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
             <button
               type="button"
               className={`dsm-btn ${action === 'delete' ? 'dsm-btn-danger' : 'dsm-btn-primary'}`}
-              onClick={handleExecute}
+              onClick={handleOpenConfirm}
               disabled={!canExecute}
             >
               <Play size={14} strokeWidth={1.75} aria-hidden="true" />
@@ -317,9 +373,145 @@ export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
         )}
       </aside>
 
+      {/* Bulk remediation confirmation modal */}
+      <dialog
+        ref={confirmDialogRef}
+        aria-labelledby={confirmTitleId}
+        className="dsm-dialog dsm-dialog-compact"
+        {...({ closedby: executing ? 'none' : 'any' } as Record<string, string>)}
+        onCancel={(e) => {
+          if (executing) e.preventDefault();
+        }}
+        onPointerDown={(e) => {
+          const dlg = confirmDialogRef.current;
+          if (!dlg || executing) {
+            confirmBackdropDownRef.current = false;
+            return;
+          }
+          const r = dlg.getBoundingClientRect();
+          confirmBackdropDownRef.current =
+            e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+        }}
+        onPointerUp={(e) => {
+          const dlg = confirmDialogRef.current;
+          if (!dlg || executing) {
+            confirmBackdropDownRef.current = false;
+            return;
+          }
+          const r = dlg.getBoundingClientRect();
+          const outside =
+            e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+          if (confirmBackdropDownRef.current && outside && !('closedBy' in HTMLDialogElement.prototype)) {
+            dlg.close('cancel');
+          }
+          confirmBackdropDownRef.current = false;
+        }}
+      >
+        <div className="dsm-dialog-head">
+          <h1 id={confirmTitleId} className="dsm-dialog-title">
+            Confirm {activeActionLabel}
+          </h1>
+        </div>
+
+        <div className="dsm-dialog-body" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+          <div className="summary-list">
+            <div className="summary-row">
+              <span>Action</span>
+              <strong>{activeActionLabel}</strong>
+            </div>
+            <div className="summary-row">
+              <span>Items</span>
+              <strong className="tabular">
+                {plan ? `${plan.eligible_count} of ${totalTargets}` : totalTargets}
+              </strong>
+            </div>
+            {plan && (
+              <>
+                <div className="summary-row">
+                  <span>Apparent saved</span>
+                  <strong className="tabular">{formatBytes(plan.apparent_bytes)}</strong>
+                </div>
+                <div className="summary-row">
+                  <span>Physical freed</span>
+                  <strong className="tabular text-positive">
+                    {formatBytes(plan.physical_freed_bytes)}
+                  </strong>
+                </div>
+              </>
+            )}
+          </div>
+
+          {cloudSyncCount > 0 && (action === 'recycle' || action === 'delete') && (
+            <div className="access-callout" style={{ marginTop: 0 }} role="alert">
+              <div className="access-callout-title">
+                <AlertTriangle size={14} strokeWidth={1.75} aria-hidden="true" />
+                <span>
+                  {cloudSyncCount} {cloudSyncCount === 1 ? 'item is' : 'items are'} in a cloud-synced folder
+                </span>
+              </div>
+              <p className="text-secondary" style={{ fontSize: '12px', marginTop: '4px' }}>
+                Removing synced files also deletes them from cloud storage and other synced devices.
+              </p>
+            </div>
+          )}
+
+          {action === 'delete' && (
+            <p className="text-danger" style={{ fontSize: '12.5px' }}>
+              Permanent deletion cannot be undone.
+            </p>
+          )}
+
+          {execOutcome && (
+            <div className="collector-preview-box">
+              <strong>Completed with errors:</strong> {execOutcome.succeeded} succeeded, {execOutcome.failed} failed ·{' '}
+              <span className="tabular">{formatBytes(execOutcome.physical_freed_bytes)}</span> freed
+              {failedItems.length > 0 && (
+                <ul className="collector-err-list">
+                  {failedItems.map((it) => (
+                    <li key={`${it.group_id}:${it.target_path}`} className="mono">
+                      {it.target_path}: {it.error || (it.skipped ? 'Skipped' : 'Failed')}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+
+          {execError && (
+            <div className="error-banner" style={{ marginTop: 0 }} role="alert">
+              {execError}
+            </div>
+          )}
+        </div>
+
+        <div className="dsm-dialog-foot">
+          <button
+            ref={confirmCancelBtnRef}
+            type="button"
+            className="dsm-btn"
+            autoFocus
+            disabled={executing}
+            onClick={() => confirmDialogRef.current?.close('cancel')}
+          >
+            {execOutcome ? 'Close' : 'Cancel'}
+          </button>
+          {!execOutcome && (
+            <button
+              type="button"
+              className={`dsm-btn ${action === 'delete' ? 'dsm-btn-danger' : 'dsm-btn-primary'}`}
+              disabled={executing || (action === 'delete' && !confirmPermanent)}
+              onClick={handleConfirmExecute}
+            >
+              {executing ? 'Running…' : activeActionLabel}
+            </button>
+          )}
+        </div>
+      </dialog>
+
+      {/* Dry-run preview modal */}
       <dialog
         ref={dryRunDialogRef}
-        aria-labelledby="dry-run-dialog-title"
+        aria-labelledby={dryRunTitleId}
         className="dsm-dialog"
         {...({ closedby: 'any' } as Record<string, string>)}
         onPointerDown={(e) => {
@@ -342,7 +534,7 @@ export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
         }}
       >
         <div className="dsm-dialog-head">
-          <h1 id="dry-run-dialog-title" className="dsm-dialog-title">
+          <h1 id={dryRunTitleId} className="dsm-dialog-title">
             Dry run preview
           </h1>
           <form method="dialog">
@@ -357,7 +549,7 @@ export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
             <div className="diff-stats-strip" style={{ marginBottom: '12px' }}>
               <div className="diff-stat-item">
                 <span>Action</span>
-                <strong>{actionOptions.find((o) => o.key === action)?.label || action}</strong>
+                <strong>{activeActionLabel}</strong>
               </div>
               <div className="diff-stat-item">
                 <span>Planned</span>

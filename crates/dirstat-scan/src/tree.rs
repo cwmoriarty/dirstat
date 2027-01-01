@@ -375,6 +375,24 @@ pub fn join_unix_path(parent: &str, name: &str) -> String {
     }
 }
 
+/// Joins `child` onto `parent` preserving Windows `\` separators when `parent`
+/// uses Windows separators and does not start with `/`, otherwise using `/`.
+pub fn join_display_path(parent: &str, child: &str) -> String {
+    if parent.is_empty() {
+        return child.to_string();
+    }
+    let sep = if parent.contains('\\') && !parent.starts_with('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    if parent.ends_with('/') || parent.ends_with('\\') {
+        format!("{parent}{child}")
+    } else {
+        format!("{parent}{sep}{child}")
+    }
+}
+
 pub fn extract_extension(name: &str) -> String {
     if let Some(idx) = name.rfind('.')
         && idx > 0
@@ -411,6 +429,22 @@ mod tests {
             extract_extension("file.extensiontoolonghere123"),
             "[no extension]"
         );
+    }
+
+    #[test]
+    fn join_display_path_preserves_windows_and_unix_separators() {
+        assert_eq!(join_display_path(r"C:\", "Users"), r"C:\Users");
+        assert_eq!(join_display_path(r"C:\Users", "alice"), r"C:\Users\alice");
+        assert_eq!(
+            join_display_path(r"\\server\share", "docs"),
+            r"\\server\share\docs"
+        );
+        assert_eq!(join_display_path("/", "etc"), "/etc");
+        assert_eq!(
+            join_display_path("/volume1/media", "movies"),
+            "/volume1/media/movies"
+        );
+        assert_eq!(join_display_path("", "leaf"), "leaf");
     }
 
     #[cfg(unix)]

@@ -250,32 +250,32 @@
   border-top: 2px dashed var(--text-muted);
 }
 
-/* === Radial Sunburst & Collector Tray (v3.3.0) === */
+/* === Radial Sunburst & Collector Tray === */
 
 .dsm-app.has-collector-tray .app-main-content {
-  padding-bottom: 64px;
+  padding-bottom: 68px;
 }
 
 .sunburst-view {
   display: flex;
   flex-direction: column;
   height: 100%;
-  min-height: 480px;
+  min-height: 0;
 }
 
 .sunburst-split {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(360px, 1.15fr) minmax(320px, 0.85fr);
+  grid-template-columns: minmax(280px, 1.15fr) minmax(280px, 0.85fr);
   gap: 12px;
   padding: 12px 16px;
 }
 
-@media (max-width: 920px) {
+@media (max-width: 820px) {
   .sunburst-split {
     grid-template-columns: 1fr;
-    grid-template-rows: 380px 1fr;
+    grid-template-rows: minmax(240px, 1fr) minmax(180px, 1fr);
   }
 }
 
@@ -286,7 +286,15 @@
   background: var(--bg-deep);
   box-shadow: var(--bevel-inset);
   overflow: hidden;
-  min-height: 360px;
+  min-height: 0;
+}
+
+.sunburst-loading-overlay {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 4;
+  pointer-events: none;
 }
 
 .sunburst-stage .treemap-canvas-layer {
@@ -376,10 +384,17 @@
 }
 
 .sunburst-row-actions {
-  display: flex;
+  margin-left: auto;
+  display: inline-flex;
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
+}
+
+.sunburst-row:hover .row-action-btn,
+.sunburst-row:focus-within .row-action-btn,
+.row-action-btn.is-active {
+  opacity: 1;
 }
 
 .row-action-btn.is-active {

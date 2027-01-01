@@ -5,9 +5,17 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::db::{Database, JournalEntry};
+use crate::platform::{
+    is_cloud_placeholder, is_windows_link_reparse_point, strip_extended_win_path,
+    to_extended_win_path,
+};
 use crate::volumes::lexical_clean;
 
 use super::recycle::move_to_recycle;
+use super::{
+    LIVE_MUTATION_LOCK, check_protected_root_target, clear_readonly_if_windows,
+    clear_readonly_recursive_if_windows, is_dsm_forbidden_path,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -48,15 +56,21 @@ pub struct CollectorOutcome {
     pub results: Vec<CollectorItemResult>,
 }
 
-fn dir_or_file_logical_size(path: &Path) -> u64 {
-    let Ok(meta) = fs::symlink_metadata(path) else {
+/// Computes local bytes that will be freed without opening or hydrating offline cloud placeholders.
+/// Cloud placeholders report `0 B` local freed bytes.
+fn dir_or_file_local_size(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(to_extended_win_path(path)) else {
         return 0;
     };
-    if meta.file_type().is_symlink() {
+    if meta.file_type().is_symlink() || is_windows_link_reparse_point(path, &meta) {
         return 0;
     }
     if meta.is_file() {
-        return meta.len();
+        return if is_cloud_placeholder(path) {
+            0
+        } else {
+            meta.len()
+        };
     }
     if !meta.is_dir() {
         return 0;
@@ -64,30 +78,34 @@ fn dir_or_file_logical_size(path: &Path) -> u64 {
     let mut total = 0u64;
     let mut stack = vec![path.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&dir) else {
+        let Ok(rd) = fs::read_dir(to_extended_win_path(&dir)) else {
             continue;
         };
+        let mut subdirs = Vec::new();
         for entry in rd.flatten() {
-            let p = entry.path();
-            let Ok(m) = fs::symlink_metadata(&p) else {
+            let p = dir.join(entry.file_name());
+            let Ok(m) = fs::symlink_metadata(to_extended_win_path(&p)) else {
                 continue;
             };
-            if m.file_type().is_symlink() {
+            if m.file_type().is_symlink() || is_windows_link_reparse_point(&p, &m) {
                 continue;
             }
             if m.is_file() {
-                total = total.saturating_add(m.len());
+                if !is_cloud_placeholder(&p) {
+                    total = total.saturating_add(m.len());
+                }
             } else if m.is_dir() {
-                stack.push(p);
+                subdirs.push(p);
             }
         }
+        stack.extend(subdirs);
     }
     total
 }
 
-/// Validates and executes a Collector Tray batch (`Trash` -> OS Trash on macOS/Linux or
-/// Synology `#recycle` on SynDirStat; `Delete` -> direct removal), rejecting symlinks,
-/// root directories, out-of-scope paths, duplicates, and parent/child overlaps.
+/// Validates and executes a Collector Tray batch (`Trash` -> OS Trash on macOS/Linux/Windows or
+/// Synology `#recycle` on SynDirStat; `Delete` -> direct removal), rejecting symlinks/junctions,
+/// protected/system roots, DSM internals, out-of-scope paths, duplicates, and parent/child overlaps.
 pub fn remediate_collector_paths(
     paths: &[PathBuf],
     action: CollectorAction,
@@ -103,9 +121,20 @@ pub fn remediate_collector_paths(
         return Err("no scanned roots available for collector validation".to_string());
     }
 
+    let _live_guard = if !dry_run {
+        Some(LIVE_MUTATION_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+    } else {
+        None
+    };
+
     let canon_roots: Vec<PathBuf> = allowed_roots
         .iter()
-        .filter_map(|r| fs::canonicalize(r).ok().or_else(|| Some(lexical_clean(r))))
+        .filter_map(|r| {
+            fs::canonicalize(to_extended_win_path(r))
+                .ok()
+                .map(|p| strip_extended_win_path(&p))
+                .or_else(|| Some(strip_extended_win_path(&lexical_clean(r))))
+        })
         .collect();
 
     let mut validated: Vec<(PathBuf, bool, u64)> = Vec::with_capacity(paths.len());
@@ -115,59 +144,24 @@ pub fn remediate_collector_paths(
         if raw.as_os_str().is_empty() || !raw.is_absolute() {
             return Err(format!("invalid collector path: {}", raw.display()));
         }
-        let clean = lexical_clean(raw);
-        let is_win_root = {
-            let low = clean
-                .to_string_lossy()
-                .replace('/', "\\")
-                .to_ascii_lowercase();
-            let trimmed = low.trim_end_matches('\\');
-            (trimmed.len() == 2 && trimmed.as_bytes()[1] == b':')
-                || matches!(
-                    trimmed,
-                    "c:\\windows"
-                        | "c:\\users"
-                        | "c:\\program files"
-                        | "c:\\program files (x86)"
-                        | "c:\\programdata"
-                )
-        };
-        let is_system_root = is_win_root
-            || matches!(
-                clean.to_str(),
-                Some(
-                    "/" | "/Users"
-                        | "/home"
-                        | "/System"
-                        | "/usr"
-                        | "/etc"
-                        | "/var"
-                        | "/Library"
-                        | "/Applications"
-                        | "/bin"
-                        | "/sbin"
-                        | "/lib"
-                        | "/boot"
-                        | "/root"
-                        | "/proc"
-                        | "/sys"
-                        | "/dev"
-                )
-            )
-            || (clean.parent() == Some(Path::new("/"))
-                && clean
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("volume")));
-        if clean == Path::new("/") || clean.parent().is_none() || is_system_root {
+        let clean = strip_extended_win_path(&lexical_clean(raw));
+        let clean_str = clean.to_string_lossy();
+        if is_dsm_forbidden_path(&clean_str) {
+            return Err(format!(
+                "refusing protected DSM system/snapshot path: {}",
+                clean.display()
+            ));
+        }
+        check_protected_root_target(&clean, "", action.as_str())?;
+        if clean == Path::new("/") || clean.parent().is_none() {
             return Err(format!(
                 "refusing to remediate root path: {}",
                 clean.display()
             ));
         }
-        let meta = fs::symlink_metadata(&clean)
+        let meta = fs::symlink_metadata(to_extended_win_path(&clean))
             .map_err(|e| format!("unable to stat {}: {e}", clean.display()))?;
-        if meta.file_type().is_symlink() {
+        if meta.file_type().is_symlink() || is_windows_link_reparse_point(&clean, &meta) {
             return Err(format!(
                 "refusing to remediate symlink: {}",
                 clean.display()
@@ -176,12 +170,21 @@ pub fn remediate_collector_paths(
         let parent = clean
             .parent()
             .ok_or_else(|| format!("refusing to remediate root path: {}", clean.display()))?;
-        let canon_parent = fs::canonicalize(parent)
+        let canon_parent = fs::canonicalize(to_extended_win_path(parent))
+            .map(|p| strip_extended_win_path(&p))
             .map_err(|e| format!("unable to resolve parent of {}: {e}", clean.display()))?;
         let fname = clean
             .file_name()
             .ok_or_else(|| format!("invalid file name: {}", clean.display()))?;
-        let resolved = canon_parent.join(fname);
+        let resolved = strip_extended_win_path(&canon_parent.join(fname));
+
+        check_protected_root_target(&resolved, "", action.as_str())?;
+        if is_dsm_forbidden_path(&resolved.to_string_lossy()) {
+            return Err(format!(
+                "refusing protected DSM system/snapshot path: {}",
+                resolved.display()
+            ));
+        }
 
         // Must be strictly inside one of the scanned allowed roots (never the root itself).
         let strictly_inside = canon_roots
@@ -198,7 +201,7 @@ pub fn remediate_collector_paths(
             return Err(format!("duplicate collector path: {}", resolved.display()));
         }
 
-        let size = dir_or_file_logical_size(&resolved);
+        let size = dir_or_file_local_size(&resolved);
         validated.push((resolved, meta.is_dir(), size));
     }
 
@@ -227,7 +230,8 @@ pub fn remediate_collector_paths(
     };
 
     for (path, is_dir, bytes) in validated {
-        let path_str = path.to_string_lossy().into_owned();
+        let display_path = strip_extended_win_path(&path);
+        let path_str = display_path.to_string_lossy().into_owned();
         if dry_run {
             let _ = db.append_journal(&JournalEntry {
                 id: None,
@@ -263,26 +267,33 @@ pub fn remediate_collector_paths(
                     .find(|root| path.starts_with(root) && path != **root)
                     .map(|r| r.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "/".to_string());
-                move_to_recycle(&path, &path, &matching_root, true, is_dir)
-                    .map(|dest| Some(dest.to_string_lossy().into_owned()))
+                move_to_recycle(&path, &path, &matching_root, false, is_dir).map(|dest| {
+                    Some(
+                        strip_extended_win_path(&dest)
+                            .to_string_lossy()
+                            .into_owned(),
+                    )
+                })
             }
-            (CollectorAction::Trash, _) => trash::delete(&path)
+            (CollectorAction::Trash, _) => trash::delete(&display_path)
                 .map(|()| Some(product.profile().trash_label))
                 .map_err(|e| {
                     format!(
                         "failed to move {} to {}: {e}",
-                        path.display(),
+                        display_path.display(),
                         product.profile().trash_label
                     )
                 }),
             (CollectorAction::Delete, _) => {
                 let res = if is_dir {
-                    fs::remove_dir_all(&path)
+                    clear_readonly_recursive_if_windows(&path);
+                    fs::remove_dir_all(to_extended_win_path(&path))
                 } else {
-                    fs::remove_file(&path)
+                    clear_readonly_if_windows(&path);
+                    fs::remove_file(to_extended_win_path(&path))
                 };
                 res.map(|()| None)
-                    .map_err(|e| format!("failed to delete {}: {e}", path.display()))
+                    .map_err(|e| format!("failed to delete {}: {e}", display_path.display()))
             }
         };
 

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,9 +9,11 @@ use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use dirstat_scan::models::{ScanSnapshot, now_unix_secs, unix_to_rfc3339};
 use dirstat_scan::platform::{
-    RealPlatform, open_full_disk_access_settings, pick_folder_native, reveal_in_file_manager,
+    RealPlatform, has_macos_full_disk_access, open_full_disk_access_settings, pick_folder_native,
+    reveal_in_file_manager, strip_extended_win_path, to_extended_win_path,
 };
 use dirstat_scan::remediate::{CollectorAction, remediate_collector_paths};
+use dirstat_scan::tree::join_display_path;
 use dirstat_scan::tree_json::{MAX_CHILDREN_PER_DIR, write_subtree_json};
 use dirstat_scan::volumes::{discover_volumes, lexical_clean};
 use serde::Deserialize;
@@ -19,8 +22,11 @@ use serde_json::json;
 use crate::auth::{AuthManager, MIN_PASSWORD_LEN, client_ip_from_request};
 
 use super::dedupe::collect_pools;
-use super::middleware::api_error;
-use super::scan::{load_latest_snapshot, load_snapshot_by_id, stream_blocking_writer};
+use super::middleware::{api_error, is_desktop_authenticated};
+use super::scan::{
+    load_latest_snapshot, load_snapshot_by_id, stream_blocking_writer,
+    stream_optional_blocking_writer,
+};
 use super::{AppState, MAX_BODY_LIMIT};
 
 pub(super) async fn handle_api_not_found() -> Response {
@@ -42,6 +48,11 @@ pub(super) async fn handle_product(State(state): State<Arc<AppState>>) -> Respon
     let mut profile = state.product.profile();
     profile.supports_video_dedupe = cfg!(feature = "video-dedupe") && profile.supports_video_dedupe;
     profile.daemon_features = state.daemon_features;
+    profile.initial_path = state
+        .initial_path
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+    profile.full_disk_access = has_macos_full_disk_access();
     axum::Json(profile).into_response()
 }
 
@@ -91,31 +102,17 @@ pub(super) async fn handle_tree_subtree(
     };
     let target_path = q.path.unwrap_or_else(|| snap.root_path.clone());
     let depth = q.depth.unwrap_or(5).clamp(1, 32);
-    let max_children = q.max_children.unwrap_or(MAX_CHILDREN_PER_DIR);
+    let max_children = q
+        .max_children
+        .unwrap_or(MAX_CHILDREN_PER_DIR)
+        .clamp(1, MAX_CHILDREN_PER_DIR);
 
-    let res = tokio::task::spawn_blocking(move || {
-        let mut buf = Vec::with_capacity(16 * 1024);
-        match write_subtree_json(&mut buf, &snap, &target_path, max_children, Some(depth)) {
-            Ok(true) => Ok(Some(buf)),
-            Ok(false) => Ok(None),
-            Err(e) => Err(e.to_string()),
-        }
-    })
-    .await;
-
-    match res {
-        Ok(Ok(Some(bytes))) => {
-            let mut resp = (StatusCode::OK, bytes).into_response();
-            resp.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json; charset=utf-8"),
-            );
-            resp
-        }
-        Ok(Ok(None)) => api_error(StatusCode::NOT_FOUND, "Path not found in scan snapshot"),
-        Ok(Err(e)) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    }
+    stream_optional_blocking_writer(
+        "application/json; charset=utf-8",
+        "Path not found in scan snapshot",
+        move |writer| write_subtree_json(writer, &snap, &target_path, max_children, Some(depth)),
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -149,8 +146,8 @@ pub(super) async fn handle_reveal(
     let state_bg = Arc::clone(&state);
     let raw_owned = raw.to_string();
     let res = tokio::task::spawn_blocking(move || {
-        let clean = lexical_clean(Path::new(&raw_owned));
-        let meta = std::fs::symlink_metadata(&clean)
+        let clean = strip_extended_win_path(&lexical_clean(Path::new(&raw_owned)));
+        let meta = std::fs::symlink_metadata(to_extended_win_path(&clean))
             .map_err(|_| (StatusCode::NOT_FOUND, "Path not found".to_string()))?;
         if meta.file_type().is_symlink() {
             return Err((
@@ -158,8 +155,10 @@ pub(super) async fn handle_reveal(
                 "Refusing to reveal symlink".to_string(),
             ));
         }
-        let canon = std::fs::canonicalize(&clean)
-            .map_err(|_| (StatusCode::NOT_FOUND, "Path not found".to_string()))?;
+        let canon = strip_extended_win_path(
+            &std::fs::canonicalize(to_extended_win_path(&clean))
+                .map_err(|_| (StatusCode::NOT_FOUND, "Path not found".to_string()))?,
+        );
 
         let allowed_roots = collect_allowed_action_roots(&state_bg);
         if allowed_roots.is_empty() || !allowed_roots.iter().any(|root| canon.starts_with(root)) {
@@ -193,20 +192,64 @@ pub(super) fn default_true() -> bool {
     true
 }
 
+fn is_unc_like_path(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    s.starts_with(r"\\") || s.starts_with("//")
+}
+
 pub(super) fn collect_allowed_action_roots(state: &AppState) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+
+    let mut push_active_or_configured = |p: &Path| {
+        if p.as_os_str().is_empty() {
+            return;
+        }
+        let lex = strip_extended_win_path(&lexical_clean(p));
+        let resolved = std::fs::canonicalize(to_extended_win_path(p))
+            .map(|c| strip_extended_win_path(&c))
+            .unwrap_or(lex);
+        if seen.insert(resolved.clone()) {
+            roots.push(resolved);
+        }
+    };
+
     for r in &state.base_scan_roots {
-        roots.push(std::fs::canonicalize(r).unwrap_or_else(|_| lexical_clean(r)));
+        push_active_or_configured(r);
     }
-    if let Ok(guard) = state.active_scan_root.lock()
-        && let Some(ref r) = *guard
+    if let Some(ref r) = *state
+        .active_scan_root
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
     {
-        roots.push(std::fs::canonicalize(r).unwrap_or_else(|_| lexical_clean(r)));
+        push_active_or_configured(r);
     }
+    if let Some(latest) = state.scanner.latest_result() {
+        push_active_or_configured(Path::new(&latest.root_path));
+    }
+
+    // Deduplicate historical snapshot roots and skip unreachable/nonexistent paths so stale
+    // network shares or deleted drives never stall `/api/reveal` or `/api/collector/remediate`.
     if let Ok(snaps) = state.db.list_snapshots(100) {
+        let mut seen_raw: HashSet<String> = HashSet::new();
         for s in snaps {
+            if s.root_path.is_empty() || !seen_raw.insert(s.root_path.clone()) {
+                continue;
+            }
             let p = PathBuf::from(&s.root_path);
-            roots.push(std::fs::canonicalize(&p).unwrap_or_else(|_| lexical_clean(&p)));
+            let lex = strip_extended_win_path(&lexical_clean(&p));
+            if seen.contains(&lex) || is_unc_like_path(&lex) {
+                continue;
+            }
+            if std::fs::symlink_metadata(to_extended_win_path(&lex)).is_err() {
+                continue;
+            }
+            if let Ok(canon) = std::fs::canonicalize(to_extended_win_path(&lex)) {
+                let canon = strip_extended_win_path(&canon);
+                if seen.insert(canon.clone()) {
+                    roots.push(canon);
+                }
+            }
         }
     }
     roots
@@ -260,7 +303,8 @@ pub(super) async fn handle_auth_status(
     headers: HeaderMap,
 ) -> Response {
     let enabled = state.auth.enabled();
-    let authenticated = !enabled || state.auth.is_authenticated(&headers);
+    let desktop_authed = is_desktop_authenticated(&state, &headers);
+    let authenticated = !enabled || desktop_authed || state.auth.is_authenticated(&headers);
     axum::Json(json!({
         "enabled": enabled,
         "authenticated": authenticated,
@@ -282,12 +326,16 @@ pub(super) async fn handle_auth_login(
         return axum::Json(json!({ "success": true })).into_response();
     }
     let ip = client_ip_from_request(&req);
-    if state.auth.is_locked_out(&ip) {
+    let req_headers = req.headers().clone();
+
+    // Reserve an attempt slot BEFORE reading body / running PBKDF2 so concurrent requests
+    // cannot race past MAX_FAILURES or saturate blocking threads.
+    let Some(attempt) = state.auth.begin_attempt(&ip) else {
         return api_error(
             StatusCode::TOO_MANY_REQUESTS,
             "Too many attempts. Try again in a minute.",
         );
-    }
+    };
 
     let body = match axum::body::to_bytes(req.into_body(), 4096).await {
         Ok(b) => b,
@@ -303,26 +351,33 @@ pub(super) async fn handle_auth_login(
         .await
         .unwrap_or(false);
     if !valid {
-        state.auth.record_failure(&ip);
+        attempt.record_failure();
         tokio::time::sleep(Duration::from_millis(300)).await;
         return api_error(StatusCode::UNAUTHORIZED, "Incorrect password");
     }
 
-    state.auth.clear_failures(&ip);
+    attempt.clear_failures();
     let mut resp = axum::Json(json!({ "success": true })).into_response();
-    resp.headers_mut()
-        .insert(header::SET_COOKIE, state.auth.issue_cookie_header());
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        state.auth.issue_cookie_header_for_headers(&req_headers),
+    );
     resp
 }
 
-pub(super) async fn handle_auth_logout(State(state): State<Arc<AppState>>) -> Response {
+pub(super) async fn handle_auth_logout(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
     let auth = Arc::clone(&state.auth);
     if let Err(e) = tokio::task::spawn_blocking(move || auth.revoke_sessions()).await {
         return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     let mut resp = axum::Json(json!({ "success": true })).into_response();
-    resp.headers_mut()
-        .insert(header::SET_COOKIE, AuthManager::clear_cookie_header());
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        AuthManager::clear_cookie_header_for_headers(&headers),
+    );
     resp
 }
 
@@ -349,12 +404,12 @@ pub(super) async fn handle_auth_password(
     };
 
     if state.auth.enabled() {
-        if state.auth.is_locked_out(&ip) {
+        let Some(attempt) = state.auth.begin_attempt(&ip) else {
             return api_error(
                 StatusCode::TOO_MANY_REQUESTS,
                 "Too many attempts. Try again in a minute.",
             );
-        }
+        };
         let authenticated = state.auth.is_authenticated(&headers);
         let current_ok = if authenticated {
             state
@@ -366,10 +421,11 @@ pub(super) async fn handle_auth_password(
             false
         };
         if !current_ok {
-            state.auth.record_failure(&ip);
+            attempt.record_failure();
+            tokio::time::sleep(Duration::from_millis(300)).await;
             return api_error(StatusCode::UNAUTHORIZED, "Current password is incorrect");
         }
-        state.auth.clear_failures(&ip);
+        attempt.clear_failures();
     }
 
     if !parsed.new_password.is_empty() && parsed.new_password.chars().count() < MIN_PASSWORD_LEN {
@@ -394,9 +450,9 @@ pub(super) async fn handle_auth_password(
     }))
     .into_response();
     let cookie_hdr = if enabled {
-        state.auth.issue_cookie_header()
+        state.auth.issue_cookie_header_for_headers(&headers)
     } else {
-        AuthManager::clear_cookie_header()
+        AuthManager::clear_cookie_header_for_headers(&headers)
     };
     resp.headers_mut().insert(header::SET_COOKIE, cookie_hdr);
     resp
@@ -449,7 +505,7 @@ pub(super) async fn handle_export(
     if base_name.is_empty() || base_name == "_" {
         base_name = "root".to_string();
     }
-    let filename = format!("syndirstat_{base_name}_{}", now_unix_secs());
+    let filename = format!("{}_{base_name}_{}", state.product.as_id(), now_unix_secs());
 
     if format == "csv" {
         let mut extra_headers = Vec::new();
@@ -524,13 +580,7 @@ pub(super) fn write_csv_export<W: std::io::Write>(
         let children = snap.tree.children(id);
         for &cid in children.iter().rev() {
             let child_name = snap.tree.name_lossy(cid);
-            let child_path = if path == "/" {
-                format!("/{child_name}")
-            } else if path.ends_with('/') {
-                format!("{path}{child_name}")
-            } else {
-                format!("{path}/{child_name}")
-            };
+            let child_path = join_display_path(&path, &child_name);
             stack.push((cid, child_path));
         }
     }

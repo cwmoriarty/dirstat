@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
@@ -9,7 +10,7 @@ use axum::middleware as axum_mw;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use dirstat_scan::db::Database;
-use dirstat_scan::models::{DedupeProgress, DuplicateReport};
+use dirstat_scan::models::{DedupeMode, DedupeProgress, DuplicateReport};
 use dirstat_scan::product::ProductKind;
 use dirstat_scan::scanner::Scanner;
 use dirstat_scan::volumes::lexical_clean;
@@ -38,6 +39,17 @@ mod embedded_web {
 
 const MAX_BODY_LIMIT: usize = 1 << 20;
 
+pub(crate) struct ServerStateOptions {
+    pub web_dir: Option<PathBuf>,
+    pub product: ProductKind,
+    pub launch_token: Option<String>,
+    pub daemon_features: bool,
+    pub allow_unauth_localhost: bool,
+    pub initial_path: Option<PathBuf>,
+    pub bound_port: u16,
+    pub version: String,
+}
+
 pub struct AppState {
     pub db: Arc<Database>,
     pub scanner: Arc<Scanner>,
@@ -47,19 +59,28 @@ pub struct AppState {
     pub web_dir: Option<PathBuf>,
     pub base_scan_roots: Vec<PathBuf>,
     pub active_scan_root: Arc<Mutex<Option<PathBuf>>>,
+    pub scan_launch_active: Arc<AtomicBool>,
+    pub last_scan_save_error: Arc<Mutex<Option<String>>>,
     pub allowed_media_roots: Arc<RwLock<media::AllowedMediaRootsCache>>,
     pub image_decode_semaphore: Arc<Semaphore>,
     pub allow_local_webhooks: bool,
+    pub allow_unauth_localhost: bool,
     pub product: ProductKind,
     pub daemon_features: bool,
+    pub initial_path: Option<PathBuf>,
     pub launch_token: Option<String>,
+    pub launch_token_redeemed: Arc<AtomicBool>,
     pub desktop_session_cookie: Option<String>,
+    pub desktop_cookie_name: String,
     pub version: String,
+    pub shutdown_tx: watch::Sender<bool>,
+    pub shutdown_rx: watch::Receiver<bool>,
     pub dedupe_active: Arc<AtomicBool>,
     pub dedupe_cancel: Arc<AtomicBool>,
     pub dedupe_progress: Arc<Mutex<DedupeProgress>>,
     pub dedupe_tx: broadcast::Sender<DedupeProgress>,
     pub latest_dedupe: Arc<Mutex<Option<DuplicateReport>>>,
+    pub latest_dedupe_by_mode: Arc<Mutex<HashMap<DedupeMode, DuplicateReport>>>,
 }
 
 fn parse_env_scan_roots() -> Vec<PathBuf> {
@@ -172,6 +193,29 @@ impl AppState {
         )
     }
 
+    pub(crate) fn from_server_options(
+        db: Arc<Database>,
+        scanner: Arc<Scanner>,
+        watcher: Option<Arc<FsWatcher>>,
+        opts: ServerStateOptions,
+    ) -> Arc<Self> {
+        Self::build_state(
+            db,
+            scanner,
+            watcher,
+            opts.web_dir,
+            parse_env_scan_roots(),
+            alerts::allow_local_webhooks_from_env(),
+            opts.allow_unauth_localhost,
+            opts.product,
+            opts.launch_token,
+            opts.daemon_features,
+            opts.initial_path,
+            opts.bound_port,
+            opts.version,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn with_full_config(
         db: Arc<Database>,
@@ -185,6 +229,40 @@ impl AppState {
         daemon_features: bool,
         version: impl Into<String>,
     ) -> Arc<Self> {
+        let allow_unauth_localhost = launch_token.is_none();
+        Self::build_state(
+            db,
+            scanner,
+            watcher,
+            web_dir,
+            base_scan_roots,
+            allow_local_webhooks,
+            allow_unauth_localhost,
+            product,
+            launch_token,
+            daemon_features,
+            None,
+            0,
+            version.into(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_state(
+        db: Arc<Database>,
+        scanner: Arc<Scanner>,
+        watcher: Option<Arc<FsWatcher>>,
+        web_dir: Option<PathBuf>,
+        base_scan_roots: Vec<PathBuf>,
+        allow_local_webhooks: bool,
+        allow_unauth_localhost: bool,
+        product: ProductKind,
+        launch_token: Option<String>,
+        daemon_features: bool,
+        initial_path: Option<PathBuf>,
+        bound_port: u16,
+        version: String,
+    ) -> Arc<Self> {
         let desktop_session_cookie = launch_token.as_ref().map(|tok| {
             use sha2::{Digest, Sha256};
             let digest = Sha256::digest(tok.as_bytes());
@@ -195,12 +273,17 @@ impl AppState {
             }
             hex
         });
+        let desktop_cookie_name = format!("dirstat_desktop_session_{bound_port}");
         let auth = Arc::new(AuthManager::new(Some(Arc::clone(&db))));
         let db_for_sched = Arc::clone(&db);
         let scanner_for_sched = Arc::clone(&scanner);
         let watcher_for_sched = watcher.clone();
         let active_scan_root = Arc::new(Mutex::new(None));
         let active_root_for_sched = Arc::clone(&active_scan_root);
+        let scan_launch_active = Arc::new(AtomicBool::new(false));
+        let scan_launch_for_sched = Arc::clone(&scan_launch_active);
+        let last_scan_save_error = Arc::new(Mutex::new(None));
+        let save_err_for_sched = Arc::clone(&last_scan_save_error);
         let allowed_media_roots = Arc::new(RwLock::new(media::AllowedMediaRootsCache::default()));
         let media_roots_for_sched = Arc::clone(&allowed_media_roots);
         let dedupe_active = Arc::new(AtomicBool::new(false));
@@ -208,12 +291,15 @@ impl AppState {
         let dedupe_progress = Arc::new(Mutex::new(DedupeProgress::default()));
         let (dedupe_tx, _) = broadcast::channel(64);
         let latest_dedupe = Arc::new(Mutex::new(None));
+        let latest_dedupe_by_mode = Arc::new(Mutex::new(HashMap::new()));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let da_for_sched = Arc::clone(&dedupe_active);
         let dc_for_sched = Arc::clone(&dedupe_cancel);
         let dp_for_sched = Arc::clone(&dedupe_progress);
         let dtx_for_sched = dedupe_tx.clone();
         let ld_for_sched = Arc::clone(&latest_dedupe);
+        let ldm_for_sched = Arc::clone(&latest_dedupe_by_mode);
 
         let scheduler = Scheduler::new(
             Arc::clone(&db),
@@ -223,19 +309,27 @@ impl AppState {
                 let sc_c = Arc::clone(&scanner_for_sched);
                 let wt_c = watcher_for_sched.clone();
                 let ar_c = Arc::clone(&active_root_for_sched);
+                let sl_c = Arc::clone(&scan_launch_for_sched);
+                let se_c = Arc::clone(&save_err_for_sched);
                 let mr_c = Arc::clone(&media_roots_for_sched);
                 let da_c = Arc::clone(&da_for_sched);
                 let dc_c = Arc::clone(&dc_for_sched);
                 let dp_c = Arc::clone(&dp_for_sched);
                 let dtx_c = dtx_for_sched.clone();
                 let ld_c = Arc::clone(&ld_for_sched);
+                let ldm_c = Arc::clone(&ldm_for_sched);
                 Box::pin(async move {
+                    let Some(launch_guard) = scan::ScanLaunchGuard::try_acquire(&sl_c) else {
+                        return Err("A scan is already in progress".to_string());
+                    };
                     let snapshot = scan::execute_scan_task(
                         Arc::clone(&db_c),
                         sc_c,
                         wt_c,
                         ar_c,
+                        se_c,
                         Arc::clone(&mr_c),
+                        launch_guard,
                         PathBuf::from(&sched.path),
                         None,
                         true,
@@ -252,6 +346,7 @@ impl AppState {
                             dp_c,
                             dtx_c,
                             ld_c,
+                            ldm_c,
                             snapshot,
                             mode,
                             sched.dedupe_alert_gb,
@@ -274,19 +369,28 @@ impl AppState {
             web_dir,
             base_scan_roots,
             active_scan_root,
+            scan_launch_active,
+            last_scan_save_error,
             allowed_media_roots,
             image_decode_semaphore: Arc::new(Semaphore::new(2)),
             allow_local_webhooks,
+            allow_unauth_localhost,
             product,
             daemon_features,
+            initial_path,
             launch_token,
+            launch_token_redeemed: Arc::new(AtomicBool::new(false)),
             desktop_session_cookie,
-            version: version.into(),
+            desktop_cookie_name,
+            version,
+            shutdown_tx,
+            shutdown_rx,
             dedupe_active,
             dedupe_cancel,
             dedupe_progress,
             dedupe_tx,
             latest_dedupe,
+            latest_dedupe_by_mode,
         })
     }
 

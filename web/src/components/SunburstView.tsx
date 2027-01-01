@@ -7,23 +7,36 @@ import {
   ExternalLink,
   File,
   Folder,
+  Grid2x2,
   Plus,
   Search,
+  X,
 } from 'lucide-react';
-import type { CollectedItem, FileNode, ProductProfile } from '../types';
+import type { CollectedItem, FileNode, ProductProfile, SizeMetric } from '../types';
 import { formatBytes, getExtensionColor, revealPath } from '../api/client';
-import { computeSunburstArcs, hitTestSunburstArc, type SunburstArc } from './sunburstLayout';
+import {
+  computeSunburstArcs,
+  hitTestSunburstArc,
+  nodeSizeForMetric,
+  type SunburstArc,
+} from './sunburstLayout';
 import { findNodeByPath } from '../utils/treeOps';
+import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './ContextMenu';
 
 interface SunburstViewProps {
   rootNode: FileNode | null;
   product: ProductProfile;
   theme: 'dark' | 'light';
+  focusPath?: string | null;
+  sizeMetric?: SizeMetric;
+  onSizeMetricChange?: (metric: SizeMetric) => void;
   collectedPaths: Set<string>;
   onToggleCollect: (item: CollectedItem) => void;
+  onOpenInTreemap?: (path: string) => void;
   onFindDuplicates?: (path: string) => void;
   onActiveFolderChange?: (path: string) => void;
   onExpandTruncated?: (path: string) => Promise<void> | void;
+  hydratingPaths?: Set<string>;
 }
 
 const BRANCH_PALETTE = [
@@ -62,22 +75,37 @@ function depthAlpha(depth: number): number {
   }
 }
 
+function parentDirectoryOf(path: string): string | null {
+  const cleaned = path.replace(/[\\/]+$/, '');
+  const idx = Math.max(cleaned.lastIndexOf('/'), cleaned.lastIndexOf('\\'));
+  if (idx < 0) return null;
+  if (idx === 0) return '/';
+  const parent = cleaned.slice(0, idx);
+  return /^[a-zA-Z]:$/.test(parent) ? `${parent}\\` : parent;
+}
+
 export const SunburstView: React.FC<SunburstViewProps> = ({
   rootNode,
   product,
   theme,
+  focusPath,
+  sizeMetric = 'logical',
+  onSizeMetricChange,
   collectedPaths,
   onToggleCollect,
+  onOpenInTreemap,
   onFindDuplicates,
   onActiveFolderChange,
   onExpandTruncated,
+  hydratingPaths,
 }) => {
-  const [zoomPath, setZoomPath] = useState<string | null>(rootNode?.path || null);
+  const [zoomPath, setZoomPath] = useState<string | null>(focusPath || rootNode?.path || null);
   const [maxRings, setMaxRings] = useState<number>(4);
   const [selectedArc, setSelectedArc] = useState<SunburstArc | null>(null);
   const [activeHoverPath, setActiveHoverPath] = useState<string | null>(null);
   const [copiedPath, setCopiedPath] = useState<string | null>(null);
   const [revealError, setRevealError] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
 
   const zoomNode = useMemo(() => {
     if (!rootNode) return null;
@@ -117,6 +145,7 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
 
   useEffect(() => {
     setZoomPath((prev) => {
+      if (focusPath && rootNode && findNodeByPath(rootNode, focusPath)) return focusPath;
       if (prev && rootNode && findNodeByPath(rootNode, prev)) return prev;
       return rootNode?.path || null;
     });
@@ -124,7 +153,7 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
     setActiveHoverPath(null);
     hoveredRef.current = null;
     hoveredIdRef.current = null;
-  }, [rootNode]);
+  }, [rootNode, focusPath]);
 
   useEffect(() => {
     if (zoomNode?.path) {
@@ -145,7 +174,10 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
     return () => obs.disconnect();
   }, []);
 
-  const arcs = useMemo(() => computeSunburstArcs(zoomNode, maxRings, 0.012), [zoomNode, maxRings]);
+  const arcs = useMemo(
+    () => computeSunburstArcs(zoomNode, maxRings, 0.012, sizeMetric),
+    [zoomNode, maxRings, sizeMetric],
+  );
 
   const arcByPath = useMemo(() => {
     const map = new Map<string, SunburstArc>();
@@ -184,13 +216,21 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
     }
   }, [breadcrumbs, zoomToNode]);
 
-  // Keyboard navigation: Backspace or Escape steps up one ring level
+  // Keyboard navigation: Escape clears selection first then steps up; Backspace steps up
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (document.querySelector('dialog[open]')) return;
+      if (contextMenu || document.querySelector('dialog[open]')) return;
       const tag = document.activeElement?.tagName;
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
-      if (e.key === 'Backspace' || e.key === 'Escape') {
+      if (e.key === 'Escape') {
+        if (selectedArc) {
+          e.preventDefault();
+          setSelectedArc(null);
+        } else if (breadcrumbs.length >= 2) {
+          e.preventDefault();
+          navigateParent();
+        }
+      } else if (e.key === 'Backspace') {
         if (breadcrumbs.length >= 2) {
           e.preventDefault();
           navigateParent();
@@ -199,26 +239,45 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [breadcrumbs.length, navigateParent]);
+  }, [breadcrumbs.length, contextMenu, navigateParent, selectedArc]);
 
   const rankedChildren = useMemo(() => {
     if (!zoomNode) return [];
     if (!zoomNode.is_dir || !zoomNode.children) return [zoomNode];
     return [...zoomNode.children]
-      .filter((c) => c.size > 0 && !c.is_aggregate)
-      .sort((a, b) => b.size - a.size)
+      .filter((c) => nodeSizeForMetric(c, sizeMetric) > 0 && !c.is_aggregate)
+      .sort((a, b) => nodeSizeForMetric(b, sizeMetric) - nodeSizeForMetric(a, sizeMetric))
       .slice(0, 120);
-  }, [zoomNode]);
+  }, [zoomNode, sizeMetric]);
 
   const geometry = useMemo(() => {
-    const minSide = Math.max(200, Math.min(size.width, size.height));
+    const minSide = Math.max(160, Math.min(size.width, size.height));
     const cx = size.width / 2;
     const cy = size.height / 2;
-    const outerR = Math.max(84, minSide * 0.455);
-    const innerR = Math.max(50, outerR * 0.29);
+    const outerR = Math.max(72, minSide * 0.455);
+    const innerR = Math.max(44, outerR * 0.29);
     const ringWidth = (outerR - innerR) / maxRings;
     return { cx, cy, innerR, outerR, ringWidth };
   }, [size, maxRings]);
+
+  const hitTestClientPoint = useCallback(
+    (clientX: number, clientY: number): { onHub: boolean; arc: SunburstArc | null } => {
+      const canvas = overlayCanvasRef.current;
+      if (!canvas) return { onHub: false, arc: null };
+      const rect = canvas.getBoundingClientRect();
+      const dx = clientX - rect.left - geometry.cx;
+      const dy = clientY - rect.top - geometry.cy;
+      const dist = Math.hypot(dx, dy);
+      const onHub = dist < geometry.innerR;
+      const arc = onHub
+        ? null
+        : hitTestSunburstArc(arcs, dx, dy, geometry.innerR, geometry.outerR, maxRings);
+      return { onHub, arc };
+    },
+    [arcs, geometry, maxRings],
+  );
+
+  const zoomMetricSize = zoomNode ? nodeSizeForMetric(zoomNode, sizeMetric) : 0;
 
   const drawBase = useCallback(() => {
     const canvas = baseCanvasRef.current;
@@ -238,7 +297,7 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
     const hubBg = theme === 'light' ? '#ffffff' : '#171b21';
     const hubBorder = theme === 'light' ? '#cfd7df' : '#2e3743';
     const textPrimary = theme === 'light' ? '#14191f' : '#eef2f6';
-    const textMuted = theme === 'light' ? '#57606a' : '#8b949e';
+    const textMuted = theme === 'light' ? '#57606a' : '#9a9aa2';
     const accent = theme === 'light' ? '#2d6a4f' : '#74c69d';
 
     const { cx, cy, innerR, outerR, ringWidth } = geometry;
@@ -268,7 +327,6 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
       ctx.fillStyle = arcColor(arc, theme);
       ctx.fill();
 
-      // Subtle tactile ring highlight gradient (instrument cushion depth)
       const grad = ctx.createRadialGradient(cx, cy, r0, cx, cy, r1);
       grad.addColorStop(0, 'rgba(255,255,255,0.14)');
       grad.addColorStop(0.55, 'rgba(255,255,255,0.0)');
@@ -281,7 +339,6 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
       ctx.lineWidth = 1.25;
       ctx.stroke();
 
-      // Draw crisp inline label on wide ring-1 and ring-2 wedges
       const span = arc.endAngle - arc.startAngle;
       const rMid = (r0 + r1) / 2;
       const arcPx = span * rMid;
@@ -298,7 +355,6 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
         ctx.save();
         ctx.translate(lx, ly);
         let rot = midAngle + Math.PI / 2;
-        // Keep text upright in the lower half of the circle
         if (midAngle > 0 && midAngle < Math.PI) {
           rot += Math.PI;
         }
@@ -327,7 +383,7 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
     ctx.font = '600 14px ui-monospace, SFMono-Regular, Menlo, monospace';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText(formatBytes(zoomNode.size), cx, cy - 7);
+    ctx.fillText(formatBytes(zoomMetricSize), cx, cy - 7);
 
     const shortName =
       zoomNode.name.length > 14 ? `${zoomNode.name.slice(0, 12)}…` : zoomNode.name || '/';
@@ -340,7 +396,7 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
       ctx.font = '600 10px system-ui, -apple-system, sans-serif';
       ctx.fillText('▲ Up', cx, cy + 27);
     }
-  }, [arcs, breadcrumbs.length, geometry, size, theme, zoomNode]);
+  }, [arcs, breadcrumbs.length, geometry, size, theme, zoomNode, zoomMetricSize]);
 
   const drawOverlay = useCallback(
     (hovered: SunburstArc | null, hubHovered: boolean) => {
@@ -358,9 +414,11 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
       ctx.clearRect(0, 0, size.width, size.height);
 
       const accent = theme === 'light' ? '#2d6a4f' : '#74c69d';
+      const hoverStroke = theme === 'light' ? '#14191f' : '#ffffff';
+      const hoverTint = theme === 'light' ? 'rgba(20, 25, 31, 0.1)' : 'rgba(255, 255, 255, 0.16)';
       const { cx, cy, innerR, ringWidth } = geometry;
 
-      const highlightArc = (arc: SunburstArc, stroke: string, lineWidth: number, fillAlpha: number) => {
+      const highlightArc = (arc: SunburstArc, stroke: string, lineWidth: number, fillStyle?: string) => {
         const r0 = innerR + (arc.depth - 1) * ringWidth + 1;
         const r1 = innerR + arc.depth * ringWidth - 1;
         const a0 = arc.startAngle - Math.PI / 2;
@@ -369,8 +427,8 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
         ctx.arc(cx, cy, r1, a0, a1);
         ctx.arc(cx, cy, r0, a1, a0, true);
         ctx.closePath();
-        if (fillAlpha > 0) {
-          ctx.fillStyle = `rgba(255, 255, 255, ${fillAlpha})`;
+        if (fillStyle) {
+          ctx.fillStyle = fillStyle;
           ctx.fill();
         }
         ctx.strokeStyle = stroke;
@@ -379,12 +437,11 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
       };
 
       if (hovered) {
-        highlightArc(hovered, '#ffffff', 2.4, 0.16);
+        highlightArc(hovered, hoverStroke, 2.2, hoverTint);
 
-        // DaisyDisk-style live center-hub readout on hover (0 React rerenders)
         const hubBg = theme === 'light' ? '#ffffff' : '#171b21';
         const textPrimary = theme === 'light' ? '#14191f' : '#eef2f6';
-        const textMuted = theme === 'light' ? '#57606a' : '#8b949e';
+        const textMuted = theme === 'light' ? '#57606a' : '#9a9aa2';
 
         ctx.beginPath();
         ctx.arc(cx, cy, innerR - 2, 0, Math.PI * 2);
@@ -411,7 +468,7 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
         ctx.fillText(`${(hovered.fraction * 100).toFixed(1)}%`, cx, cy + 23);
       }
       if (selectedArc) {
-        highlightArc(selectedArc, accent, 2.6, 0);
+        highlightArc(selectedArc, accent, 2.6);
       }
       if (hubHovered && breadcrumbs.length > 1) {
         ctx.beginPath();
@@ -432,15 +489,7 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
   const handlePointerMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const canvas = overlayCanvasRef.current;
     if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const dx = e.clientX - rect.left - geometry.cx;
-    const dy = e.clientY - rect.top - geometry.cy;
-    const dist = Math.hypot(dx, dy);
-
-    const onHub = dist < geometry.innerR;
-    const hit = onHub
-      ? null
-      : hitTestSunburstArc(arcs, dx, dy, geometry.innerR, geometry.outerR, maxRings);
+    const { onHub, arc: hit } = hitTestClientPoint(e.clientX, e.clientY);
 
     const changed = hit?.id !== hoveredIdRef.current || onHub !== hubHoverRef.current;
     if (changed) {
@@ -460,9 +509,19 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
     }
 
     if (ttRef.current) {
-      if (hit) {
-        const tx = Math.max(8, Math.min(window.innerWidth - 360, e.clientX + 14));
-        const ty = Math.max(8, Math.min(window.innerHeight - 130, e.clientY + 14));
+      if (hit && !contextMenu) {
+        const ttW = ttRef.current.offsetWidth || 320;
+        const ttH = ttRef.current.offsetHeight || 110;
+        const rawX = e.clientX + 14;
+        const rawY = e.clientY + 14;
+        const tx =
+          rawX + ttW > window.innerWidth - 8
+            ? Math.max(8, e.clientX - ttW - 14)
+            : Math.max(8, rawX);
+        const ty =
+          rawY + ttH > window.innerHeight - 8
+            ? Math.max(8, e.clientY - ttH - 14)
+            : Math.max(8, rawY);
         ttRef.current.style.transform = `translate3d(${tx}px, ${ty}px, 0)`;
         ttRef.current.style.opacity = '1';
       } else {
@@ -490,12 +549,12 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
     drawOverlay(matchingArc, false);
   };
 
-  const handleCanvasClick = () => {
-    if (hubHoverRef.current) {
+  const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const { onHub, arc: hit } = hitTestClientPoint(e.clientX, e.clientY);
+    if (onHub) {
       navigateParent();
       return;
     }
-    const hit = hoveredRef.current;
     if (!hit || hit.isOther) return;
     setSelectedArc(hit);
     if (hit.node.is_dir && ((hit.node.children && hit.node.children.length > 0) || hit.node.truncated)) {
@@ -503,24 +562,116 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
     }
   };
 
-  const handleCopyPath = (path: string) => {
+  const handleCopyPath = useCallback((path: string) => {
     navigator.clipboard?.writeText(path).then(() => {
       setCopiedPath(path);
       setTimeout(() => setCopiedPath((prev) => (prev === path ? null : prev)), 1400);
     });
-  };
+  }, []);
 
-  const handleReveal = async (path: string) => {
-    setRevealError(null);
-    if (!product.can_reveal_in_os) {
-      handleCopyPath(path);
-      return;
-    }
-    try {
-      await revealPath(path);
-    } catch (err: unknown) {
-      setRevealError(err instanceof Error ? err.message : 'Reveal failed');
-    }
+  const handleReveal = useCallback(
+    async (path: string) => {
+      setRevealError(null);
+      if (!product.can_reveal_in_os) {
+        handleCopyPath(path);
+        return;
+      }
+      try {
+        await revealPath(path);
+      } catch (err: unknown) {
+        setRevealError(err instanceof Error ? err.message : 'Reveal failed');
+      }
+    },
+    [handleCopyPath, product.can_reveal_in_os],
+  );
+
+  const openMenuForNode = useCallback(
+    (node: FileNode, x: number, y: number) => {
+      if (node.is_aggregate) return;
+      if (ttRef.current) ttRef.current.style.opacity = '0';
+      const canZoom = node.is_dir && ((node.children && node.children.length > 0) || node.truncated);
+      const isCollected = collectedPaths.has(node.path);
+      const items: ContextMenuItem[] = [];
+
+      if (canZoom) {
+        items.push({
+          id: 'zoom-in',
+          label: 'Zoom In',
+          icon: <Folder size={13} strokeWidth={1.6} />,
+          onSelect: () => zoomToNode(node),
+        });
+      }
+      if (onOpenInTreemap) {
+        const treemapTarget = node.is_dir ? node.path : parentDirectoryOf(node.path) || zoomNode?.path;
+        if (treemapTarget) {
+          items.push({
+            id: 'open-treemap',
+            label: 'Open in Treemap',
+            icon: <Grid2x2 size={13} strokeWidth={1.6} />,
+            onSelect: () => onOpenInTreemap(treemapTarget),
+          });
+        }
+      }
+      if (product.can_reveal_in_os) {
+        items.push({
+          id: 'reveal',
+          label: product.reveal_label,
+          icon: <ExternalLink size={13} strokeWidth={1.6} />,
+          separatorBefore: items.length > 0,
+          onSelect: () => handleReveal(node.path),
+        });
+      }
+      items.push({
+        id: 'copy-path',
+        label: 'Copy Path',
+        icon: <Copy size={13} strokeWidth={1.6} />,
+        separatorBefore: !product.can_reveal_in_os && items.length > 0,
+        onSelect: () => handleCopyPath(node.path),
+      });
+      items.push({
+        id: 'collect',
+        label: isCollected ? 'Unstage from Collector' : 'Stage in Collector',
+        icon: isCollected ? <Check size={13} strokeWidth={1.75} /> : <Plus size={13} strokeWidth={1.75} />,
+        separatorBefore: true,
+        onSelect: () =>
+          onToggleCollect({
+            path: node.path,
+            name: node.name,
+            size: node.size,
+            is_dir: node.is_dir,
+          }),
+      });
+      if (node.is_dir && onFindDuplicates) {
+        items.push({
+          id: 'find-dupes',
+          label: 'Find Duplicates Here',
+          icon: <Search size={13} strokeWidth={1.6} />,
+          onSelect: () => onFindDuplicates(node.path),
+        });
+      }
+
+      setContextMenu({ x, y, title: node.name, items });
+    },
+    [
+      collectedPaths,
+      handleCopyPath,
+      handleReveal,
+      onFindDuplicates,
+      onOpenInTreemap,
+      onToggleCollect,
+      product.can_reveal_in_os,
+      product.reveal_label,
+      zoomNode?.path,
+      zoomToNode,
+    ],
+  );
+
+  const handleCanvasContextMenu = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const { arc } = hitTestClientPoint(e.clientX, e.clientY);
+    if (!arc || arc.isOther) return;
+    e.preventDefault();
+    setSelectedArc(arc);
+    openMenuForNode(arc.node, e.clientX, e.clientY);
   };
 
   if (!rootNode) {
@@ -535,7 +686,13 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
     );
   }
 
-  const parentSize = Math.max(1, zoomNode?.size || 1);
+  const parentSize = Math.max(1, zoomMetricSize || 1);
+  const isHydratingCurrent = Boolean(zoomNode && hydratingPaths?.has(zoomNode.path));
+  const selectedNode = selectedArc && !selectedArc.isOther ? selectedArc.node : null;
+  const selectedParentNode =
+    selectedArc && selectedArc.parentPath && selectedArc.parentPath !== zoomNode?.path
+      ? findNodeByPath(rootNode, selectedArc.parentPath)
+      : null;
 
   return (
     <div className="sunburst-view">
@@ -553,13 +710,39 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
               </button>
             </React.Fragment>
           ))}
+          {isHydratingCurrent && (
+            <span className="hydrating-pill" role="status">
+              Loading folder…
+            </span>
+          )}
         </div>
 
         <div className="treemap-bar-actions">
+          {onSizeMetricChange && (
+            <div className="seg-control" role="group" aria-label="Size metric">
+              <button
+                type="button"
+                className={`seg-btn ${sizeMetric === 'logical' ? 'active' : ''}`}
+                aria-pressed={sizeMetric === 'logical'}
+                onClick={() => onSizeMetricChange('logical')}
+              >
+                Logical
+              </button>
+              <button
+                type="button"
+                className={`seg-btn ${sizeMetric === 'allocated' ? 'active' : ''}`}
+                aria-pressed={sizeMetric === 'allocated'}
+                onClick={() => onSizeMetricChange('allocated')}
+              >
+                On disk
+              </button>
+            </div>
+          )}
+
           <label className="tb-label" htmlFor="sunburst-rings">Rings</label>
           <select
             id="sunburst-rings"
-            className="dsm-select"
+            className="dsm-select dsm-select-sm"
             value={maxRings}
             onChange={(e) => setMaxRings(Number(e.target.value))}
           >
@@ -584,6 +767,14 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
       {revealError && (
         <div className="app-banner app-banner-error" role="alert">
           <span>{revealError}</span>
+          <button
+            type="button"
+            className="dsm-btn dsm-btn-sm"
+            onClick={() => setRevealError(null)}
+            aria-label="Dismiss error"
+          >
+            <X size={14} strokeWidth={1.5} />
+          </button>
         </div>
       )}
 
@@ -596,7 +787,13 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
             onMouseMove={handlePointerMove}
             onMouseLeave={handlePointerLeave}
             onClick={handleCanvasClick}
+            onContextMenu={handleCanvasContextMenu}
           />
+          {isHydratingCurrent && (
+            <div className="sunburst-loading-overlay">
+              <span className="hydrating-pill">Loading folder…</span>
+            </div>
+          )}
           <div
             ref={ttRef}
             className="treemap-tooltip"
@@ -608,7 +805,7 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
               <strong ref={ttPathRef} className="mono" />
             </div>
             <div className="tt-row">
-              <span>Size</span>
+              <span>{sizeMetric === 'allocated' ? 'On disk' : 'Size'}</span>
               <strong ref={ttSizeRef} className="tabular" />
             </div>
             <div className="tt-row">
@@ -621,17 +818,21 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
         <aside className="sunburst-sidebar" aria-label="Items in current folder">
           <div className="sunburst-sidebar-head">
             <span className="mono" title={zoomNode?.path}>{zoomNode?.name || '/'}</span>
-            <span className="tabular text-muted">{formatBytes(zoomNode?.size || 0)}</span>
+            <span className="tabular text-muted">{formatBytes(zoomMetricSize)}</span>
           </div>
 
           <div className="sunburst-list">
             {rankedChildren.map((child, idx) => {
-              const pct = Math.min(100, (child.size / parentSize) * 100);
+              const childMetricSize = nodeSizeForMetric(child, sizeMetric);
+              const pct = Math.min(100, (childMetricSize / parentSize) * 100);
               const collected = collectedPaths.has(child.path);
               const hovered = activeHoverPath === child.path;
-              const swatch = child.is_dir
-                ? BRANCH_PALETTE[idx % BRANCH_PALETTE.length]
-                : getExtensionColor(child.ext);
+              const matchedArc = arcByPath.get(child.path);
+              const swatch = matchedArc
+                ? arcColor(matchedArc, theme)
+                : child.is_dir
+                  ? BRANCH_PALETTE[idx % BRANCH_PALETTE.length]
+                  : getExtensionColor(child.ext);
 
               return (
                 <div
@@ -639,6 +840,10 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
                   className={`sunburst-row ${collected ? 'is-collected' : ''} ${hovered ? 'is-hovered' : ''}`}
                   onMouseEnter={() => handleSidebarHover(child.path)}
                   onMouseLeave={() => handleSidebarHover(null)}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    openMenuForNode(child, e.clientX, e.clientY);
+                  }}
                 >
                   <button
                     type="button"
@@ -646,6 +851,8 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
                     onClick={() => {
                       if (child.is_dir && ((child.children && child.children.length > 0) || child.truncated)) {
                         zoomToNode(child);
+                      } else if (matchedArc) {
+                        setSelectedArc(matchedArc);
                       }
                     }}
                     title={child.path}
@@ -655,11 +862,14 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
                       {child.is_dir ? <Folder size={14} strokeWidth={1.5} /> : <File size={14} strokeWidth={1.5} />}
                     </span>
                     <span className="sunburst-row-name">{child.name}</span>
-                    <span className="sunburst-row-size tabular">{formatBytes(child.size)}</span>
+                    {hydratingPaths?.has(child.path) && (
+                      <span className="hydrating-pill">Loading…</span>
+                    )}
+                    <span className="sunburst-row-size tabular">{formatBytes(childMetricSize)}</span>
                     <span className="sunburst-row-pct tabular text-muted">{pct.toFixed(1)}%</span>
                   </button>
 
-                  <div className="sunburst-row-actions">
+                  <div className="sunburst-row-actions row-actions">
                     <button
                       type="button"
                       className={`row-action-btn ${collected ? 'is-active' : ''}`}
@@ -709,6 +919,96 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
           </div>
         </aside>
       </div>
+
+      <div className="treemap-footer">
+        {selectedNode ? (
+          <>
+            <span className="treemap-footer-path">
+              <strong className="mono">{selectedNode.path}</strong>
+              {' · '}
+              <span className="tabular">{formatBytes(nodeSizeForMetric(selectedNode, sizeMetric))}</span>
+            </span>
+            <div style={{ display: 'flex', gap: '6px', flexShrink: 0 }}>
+              <button
+                type="button"
+                className={`dsm-btn dsm-btn-sm ${collectedPaths.has(selectedNode.path) ? 'dsm-btn-primary' : ''}`}
+                onClick={() =>
+                  onToggleCollect({
+                    path: selectedNode.path,
+                    name: selectedNode.name,
+                    size: selectedNode.size,
+                    is_dir: selectedNode.is_dir,
+                  })
+                }
+              >
+                {collectedPaths.has(selectedNode.path) ? (
+                  <Check size={13} strokeWidth={1.75} />
+                ) : (
+                  <Plus size={13} strokeWidth={1.75} />
+                )}
+                <span>{collectedPaths.has(selectedNode.path) ? 'Staged' : 'Collect'}</span>
+              </button>
+              {product.can_reveal_in_os && (
+                <button
+                  type="button"
+                  className="dsm-btn dsm-btn-sm"
+                  onClick={() => handleReveal(selectedNode.path)}
+                >
+                  <ExternalLink size={13} strokeWidth={1.5} />
+                  <span>{product.reveal_label}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="dsm-btn dsm-btn-sm"
+                onClick={() => handleCopyPath(selectedNode.path)}
+              >
+                {copiedPath === selectedNode.path ? (
+                  <Check size={13} strokeWidth={1.5} />
+                ) : (
+                  <Copy size={13} strokeWidth={1.5} />
+                )}
+                <span>{copiedPath === selectedNode.path ? 'Copied' : 'Copy path'}</span>
+              </button>
+              {selectedParentNode && (
+                <button
+                  type="button"
+                  className="dsm-btn dsm-btn-sm"
+                  onClick={() => zoomToNode(selectedParentNode)}
+                >
+                  <Folder size={13} strokeWidth={1.5} />
+                  <span>Zoom parent</span>
+                </button>
+              )}
+              {onFindDuplicates && (
+                <button
+                  type="button"
+                  className="dsm-btn dsm-btn-sm"
+                  onClick={() => {
+                    const scope = selectedNode.is_dir
+                      ? selectedNode.path
+                      : selectedParentNode?.path || zoomNode?.path;
+                    if (scope) onFindDuplicates(scope);
+                  }}
+                >
+                  <Search size={13} strokeWidth={1.5} />
+                  <span>Duplicates</span>
+                </button>
+              )}
+            </div>
+          </>
+        ) : (
+          <span className="treemap-footer-path">
+            <span className="mono">{zoomNode?.path}</span>
+            {' · '}
+            <span className="tabular">{formatBytes(zoomMetricSize)}</span>
+            {' · '}
+            <span className="tabular">{rankedChildren.length.toLocaleString()} items</span>
+          </span>
+        )}
+      </div>
+
+      <ContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
     </div>
   );
 };

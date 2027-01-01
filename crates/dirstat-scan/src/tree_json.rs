@@ -93,32 +93,68 @@ pub fn write_subtree_json(
     Ok(true)
 }
 
+fn is_windows_style_path(norm_slash_path: &str) -> bool {
+    let b = norm_slash_path.as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+        || norm_slash_path.starts_with("//")
+}
+
 fn resolve_path_in_tree(
     tree: &ScanTree,
     root_path: &str,
     target_path: &str,
 ) -> Option<(NodeId, String)> {
     let norm = |p: &str| {
-        let s = p.replace('\\', "/");
-        if s.len() > 1 {
-            s.trim_end_matches('/').to_string()
-        } else {
-            s
+        let stripped = crate::platform::strip_extended_win_path_str(p);
+        let mut s = stripped.replace('\\', "/");
+        // Preserve "/" and "X:/" roots while stripping trailing slashes on deeper paths.
+        while s.len() > 1 && s.ends_with('/') {
+            let b = s.as_bytes();
+            if s.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                break;
+            }
+            s.pop();
         }
+        // Normalize bare "C:" to "C:/" so drive root matches cleanly.
+        let b = s.as_bytes();
+        if s.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            s.push('/');
+        }
+        s
     };
     let root_norm = norm(root_path);
     let target_norm = norm(target_path);
-    if target_norm.is_empty() || target_norm == root_norm {
+    let case_insensitive = cfg!(windows) || is_windows_style_path(&root_norm);
+    let eq = |a: &str, b: &str| {
+        if case_insensitive {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+
+    if target_norm.is_empty() || eq(&target_norm, &root_norm) {
         return Some((tree.root_id(), root_path.to_string()));
     }
-    let rel = if root_norm == "/" {
+    let rel: &str = if root_norm == "/" {
         target_norm.strip_prefix('/')?
+    } else if root_norm.ends_with('/') {
+        let prefix_len = root_norm.len();
+        if target_norm.len() < prefix_len || !eq(&target_norm[..prefix_len], &root_norm) {
+            return None;
+        }
+        &target_norm[prefix_len..]
     } else {
-        target_norm.strip_prefix(&root_norm)?.strip_prefix('/')?
+        let prefix_len = root_norm.len();
+        if target_norm.len() <= prefix_len || !eq(&target_norm[..prefix_len], &root_norm) {
+            return None;
+        }
+        target_norm[prefix_len..].strip_prefix('/')?
     };
+
     let mut current = tree.root_id();
     let mut built = root_path.to_string();
-    let sep = if root_path.contains('\\') && !root_path.contains('/') {
+    let sep = if root_path.contains('\\') && !root_path.starts_with('/') {
         '\\'
     } else {
         '/'
@@ -128,11 +164,12 @@ fn resolve_path_in_tree(
             .children(current)
             .iter()
             .copied()
-            .find(|&cid| tree.name_lossy(cid) == part)?;
+            .find(|&cid| eq(&tree.name_lossy(cid), part))?;
+        let canonical_name = tree.name_lossy(next);
         if !built.ends_with('/') && !built.ends_with('\\') {
             built.push(sep);
         }
-        built.push_str(part);
+        built.push_str(&canonical_name);
         current = next;
     }
     Some((current, built))
@@ -601,6 +638,45 @@ impl<'de> DeserializeSeed<'de> for ChildrenSeed<'_> {
     where
         D: serde::Deserializer<'de>,
     {
+        deserializer.deserialize_option(ChildrenOptionVisitor {
+            builder: self.builder,
+            parent: self.parent,
+            depth: self.depth,
+        })
+    }
+}
+
+struct ChildrenOptionVisitor<'a> {
+    builder: &'a mut ScanTreeBuilder,
+    parent: NodeId,
+    depth: usize,
+}
+
+impl<'de> Visitor<'de> for ChildrenOptionVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an array of child FileNode objects or null")
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(())
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
         deserializer.deserialize_seq(ChildrenVisitor {
             builder: self.builder,
             parent: self.parent,
@@ -1039,5 +1115,86 @@ mod tests {
         let sub_val: serde_json::Value = serde_json::from_slice(&sub).unwrap();
         assert_eq!(sub_val["name"], "a");
         assert_eq!(sub_val["children"][0]["children"][0]["name"], "deep.bin");
+    }
+
+    #[test]
+    fn resolve_path_in_tree_handles_windows_case_insensitivity_and_mixed_separators() {
+        let mut b = ScanTreeBuilder::default();
+        let (r_off, r_len) = b.push_name(br"C:\");
+        b.nodes.push(ArenaNode::new(
+            true,
+            10,
+            10,
+            0,
+            0,
+            0,
+            u16::MAX,
+            r_off,
+            r_len,
+            NodeId::NONE,
+            false,
+            false,
+            false,
+            false,
+        ));
+        let (u_off, u_len) = b.push_name(b"Users");
+        b.nodes.push(ArenaNode::new(
+            true,
+            10,
+            10,
+            0,
+            0,
+            1,
+            u16::MAX,
+            u_off,
+            u_len,
+            NodeId(0),
+            false,
+            false,
+            false,
+            false,
+        ));
+        let (a_off, a_len) = b.push_name(b"Alice");
+        b.nodes.push(ArenaNode::new(
+            true,
+            10,
+            10,
+            0,
+            0,
+            2,
+            u16::MAX,
+            a_off,
+            a_len,
+            NodeId(1),
+            false,
+            false,
+            false,
+            false,
+        ));
+        let tree = b.finish();
+
+        let (nid, resolved) = resolve_path_in_tree(&tree, r"C:\", r"c:/users/ALICE/").unwrap();
+        assert_eq!(nid, NodeId(2));
+        assert_eq!(resolved, r"C:\Users\Alice");
+
+        let (root_nid, root_resolved) = resolve_path_in_tree(&tree, r"C:\", r"\\?\c:\").unwrap();
+        assert_eq!(root_nid, NodeId(0));
+        assert_eq!(root_resolved, r"C:\");
+    }
+
+    #[test]
+    fn tree_gzip_accepts_null_children_field() {
+        let json_with_null_children =
+            br#"{"name":"empty","is_dir":true,"size":0,"allocated":0,"mtime":0,"children":null}"#;
+        let mut gz = Vec::new();
+        {
+            let mut enc = GzEncoder::new(&mut gz, Compression::fast());
+            enc.write_all(json_with_null_children).unwrap();
+            enc.finish().unwrap();
+        }
+        let tree = read_tree_gzip(gz.as_slice()).unwrap();
+        assert_eq!(tree.len(), 1);
+        assert_eq!(tree.name_lossy(tree.root_id()), "empty");
+        assert!(tree.children(tree.root_id()).is_empty());
     }
 }

@@ -50,13 +50,24 @@ if command -v dpkg-deb >/dev/null 2>&1; then
     cp "${ROOT_DIR}/THIRD_PARTY_NOTICES.md" "${DEB_STAGE}/usr/share/doc/lindirstat/THIRD_PARTY_NOTICES.md"
     cp "${SCRIPT_DIR}/lindirstat.png" "${DEB_STAGE}/usr/share/icons/hicolor/256x256/apps/lindirstat.png"
 
+    WEBKIT_DEP="libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37"
+    if command -v ldd >/dev/null 2>&1; then
+        LDD_OUT="$(ldd "${ROOT_DIR}/target/release/lindirstat" 2>/dev/null || true)"
+        if printf '%s\n' "${LDD_OUT}" | grep -q 'libwebkit2gtk-4\.1\.so'; then
+            WEBKIT_DEP="libwebkit2gtk-4.1-0"
+        elif printf '%s\n' "${LDD_OUT}" | grep -q 'libwebkit2gtk-4\.0\.so'; then
+            WEBKIT_DEP="libwebkit2gtk-4.0-37"
+        fi
+    fi
+
     cat <<EOF > "${DEB_STAGE}/DEBIAN/control"
 Package: lindirstat
 Version: ${VERSION}
 Section: utils
 Priority: optional
 Architecture: ${DEB_ARCH}
-Depends: libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37, libgtk-3-0
+Depends: ${WEBKIT_DEP}, libgtk-3-0
+Recommends: xdg-utils, zenity | kdialog
 Maintainer: cwmoriarty <https://github.com/cwmoriarty>
 Description: Storage visualizer and duplicate finder for Linux
  Native desktop and browser-mode storage analyzer powered by the dirstat engine.

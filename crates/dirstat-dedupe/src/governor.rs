@@ -35,16 +35,29 @@ impl LoadGovernor {
     }
 
     pub fn apply_worker_priority() {
-        #[cfg(unix)]
+        #[cfg(target_os = "macos")]
         {
-            // SAFETY: setting nice=10 on the current process/thread via `setpriority` has no memory-safety preconditions.
+            const QOS_CLASS_UTILITY: libc::c_uint = 0x11;
+            unsafe extern "C" {
+                fn pthread_set_qos_class_self_np(
+                    qos_class: libc::c_uint,
+                    relative_priority: libc::c_int,
+                ) -> libc::c_int;
+            }
+            // SAFETY: thread-local macOS QoS hint has no memory-safety preconditions and
+            // avoids renicing the entire process (unlike `setpriority(PRIO_PROCESS, ...)` on macOS).
             unsafe {
-                let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+                let _ = pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
             }
         }
 
         #[cfg(target_os = "linux")]
         {
+            // SAFETY: on Linux NPTL, `setpriority(PRIO_PROCESS, 0, 10)` applies to the calling thread only.
+            unsafe {
+                let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+            }
+
             const IOPRIO_WHO_PROCESS: libc::c_int = 1;
             const IOPRIO_CLASS_BE: libc::c_int = 2;
             const IOPRIO_CLASS_IDLE: libc::c_int = 3;
@@ -253,6 +266,22 @@ mod tests {
 
     #[test]
     fn apply_worker_priority_and_pace_run_without_panicking() {
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: `getpriority(PRIO_PROCESS, 0)` queries current process nice value.
+            let before = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+            std::thread::spawn(|| {
+                LoadGovernor::apply_worker_priority();
+            })
+            .join()
+            .unwrap();
+            let after = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+            assert_eq!(
+                before, after,
+                "macOS worker priority must use thread-local QoS and never renice the process"
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
         LoadGovernor::apply_worker_priority();
         let gov = LoadGovernor::new();
         gov.pace();

@@ -29,9 +29,86 @@ pub fn discover_volumes(_platform: &dyn PlatformOps) -> Vec<VolumeInfo> {
         }
 
         for i in 1..=8 {
-            let vol_path = PathBuf::from(format!("/volumeUSB{i}"));
-            if vol_path.is_dir() {
-                volumes.push(inspect_volume(&vol_path, &format!("USB {i}"), true, true));
+            let usb_base = PathBuf::from(format!("/volumeUSB{i}"));
+            if usb_base.is_dir()
+                && let Ok(entries) = std::fs::read_dir(&usb_base)
+            {
+                let mut shares: Vec<PathBuf> = entries
+                    .flatten()
+                    .filter_map(|e| {
+                        let ft = e.file_type().ok()?;
+                        if !ft.is_dir() || ft.is_symlink() {
+                            return None;
+                        }
+                        let name = e.file_name();
+                        let name_str = name.to_string_lossy();
+                        if name_str.starts_with("usbshare") {
+                            Some(e.path())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                shares.sort();
+                for share_path in shares {
+                    let share_name = share_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| format!("usbshare{i}"));
+                    volumes.push(inspect_volume(
+                        &share_path,
+                        &format!("USB {i} ({share_name})"),
+                        true,
+                        true,
+                    ));
+                }
+            }
+        }
+
+        for i in 1..=8 {
+            let sata_base = PathBuf::from(format!("/volumeSATA{i}"));
+            if sata_base.is_dir() {
+                let mut found_sub = false;
+                if let Ok(entries) = std::fs::read_dir(&sata_base) {
+                    let mut shares: Vec<PathBuf> = entries
+                        .flatten()
+                        .filter_map(|e| {
+                            let ft = e.file_type().ok()?;
+                            if !ft.is_dir() || ft.is_symlink() {
+                                return None;
+                            }
+                            let name = e.file_name();
+                            let name_str = name.to_string_lossy();
+                            if name_str.starts_with("satashare") {
+                                Some(e.path())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    shares.sort();
+                    for share_path in shares {
+                        found_sub = true;
+                        let share_name = share_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| format!("satashare{i}"));
+                        volumes.push(inspect_volume(
+                            &share_path,
+                            &format!("eSATA {i} ({share_name})"),
+                            true,
+                            true,
+                        ));
+                    }
+                }
+                if !found_sub {
+                    volumes.push(inspect_volume(
+                        &sata_base,
+                        &format!("eSATA {i}"),
+                        true,
+                        true,
+                    ));
+                }
             }
         }
 
@@ -58,26 +135,43 @@ pub fn discover_volumes(_platform: &dyn PlatformOps) -> Vec<VolumeInfo> {
             }
 
             let mac_data = Path::new("/System/Volumes/Data");
-            if mac_data.is_dir() {
+            let has_mac_data = mac_data.is_dir();
+            if has_mac_data {
                 let mut mac_vol = inspect_volume(mac_data, "Macintosh HD (Data)", syno_os, false);
                 mac_vol.shares = collect_macos_top_folders();
                 push_unique(mac_vol);
             }
 
-            // Discover external/mounted drives under /Volumes on macOS (skipping symlinks and APFS internal system volumes)
-            let mac_volumes = Path::new("/Volumes");
-            if mac_volumes.is_dir()
-                && let Ok(entries) = std::fs::read_dir(mac_volumes)
+            // Discover mounted external drives under /Volumes on macOS via getfsstat(MNT_NOWAIT)
+            // so stale unmounted directories, MNT_NOBROWSE internal mounts, and hanging network mounts are skipped.
+            #[cfg(target_os = "macos")]
             {
-                let mut ext_vols: Vec<PathBuf> = entries
-                    .flatten()
-                    .filter_map(|e| {
-                        let ft = e.file_type().ok()?;
-                        if !ft.is_dir() || ft.is_symlink() {
+                use std::ffi::{CStr, OsStr};
+                use std::os::unix::ffi::OsStrExt;
+                let mut ext_vols: Vec<PathBuf> = crate::platform::macos_getfsstat()
+                    .into_iter()
+                    .filter_map(|st| {
+                        #[allow(clippy::unnecessary_cast)]
+                        if (u64::from(st.f_flags) & (libc::MNT_DONTBROWSE as u64)) != 0 {
                             return None;
                         }
-                        let name = e.file_name();
-                        let name_str = name.to_string_lossy();
+                        // SAFETY: `f_fstypename` and `f_mntonname` are NUL-terminated C strings from `getfsstat`.
+                        let fst =
+                            unsafe { CStr::from_ptr(st.f_fstypename.as_ptr()) }.to_string_lossy();
+                        if crate::platform::is_network_fstype_name(&fst) {
+                            return None;
+                        }
+                        // SAFETY: `f_mntonname` is a NUL-terminated C string from `getfsstat`.
+                        let mnt_bytes =
+                            unsafe { CStr::from_ptr(st.f_mntonname.as_ptr()) }.to_bytes();
+                        let mnt_path = PathBuf::from(OsStr::from_bytes(mnt_bytes));
+                        let rel = mnt_path.strip_prefix("/Volumes").ok()?;
+                        let mut comps = rel.components();
+                        let first = comps.next()?;
+                        if comps.next().is_some() {
+                            return None;
+                        }
+                        let name_str = first.as_os_str().to_string_lossy();
                         if matches!(
                             name_str.as_ref(),
                             "Recovery"
@@ -92,10 +186,11 @@ pub fn discover_volumes(_platform: &dyn PlatformOps) -> Vec<VolumeInfo> {
                         {
                             return None;
                         }
-                        Some(e.path())
+                        Some(mnt_path)
                     })
                     .collect();
                 ext_vols.sort();
+                ext_vols.dedup();
                 for p in ext_vols {
                     let name = p
                         .file_name()
@@ -105,30 +200,57 @@ pub fn discover_volumes(_platform: &dyn PlatformOps) -> Vec<VolumeInfo> {
                 }
             }
 
-            // Discover mounted local drives on Linux (excluding pseudo/snap/container mounts)
+            // Discover mounted local drives on Linux (excluding pseudo/snap/container mounts
+            // and deduplicating mounts sharing the same st_dev or Btrfs backing device).
             #[cfg(target_os = "linux")]
             {
+                use std::os::unix::fs::MetadataExt;
                 if let Ok(contents) = std::fs::read_to_string("/proc/mounts") {
-                    let mut mounts: Vec<_> = parse_proc_mounts(&contents).into_values().collect();
+                    let parsed = parse_proc_mounts(&contents);
+                    let mut seen_devs: std::collections::HashSet<u64> =
+                        std::collections::HashSet::new();
+                    let mut seen_btrfs_devices: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    if let Ok(root_meta) = std::fs::metadata("/") {
+                        seen_devs.insert(root_meta.dev());
+                    }
+                    if let Some(root_entry) = parsed.get(Path::new("/"))
+                        && root_entry.fs_type.eq_ignore_ascii_case("btrfs")
+                    {
+                        seen_btrfs_devices.insert(root_entry.device.clone());
+                    }
+
+                    let mut mounts: Vec<_> = parsed.into_values().collect();
                     mounts.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
                     for m in mounts {
                         let mp = m.mount_point.to_string_lossy();
                         if mp == "/" || is_ignored_linux_mount(&mp, &m.fs_type) {
                             continue;
                         }
-                        if m.mount_point.is_dir() {
-                            let name = m
-                                .mount_point
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| mp.into_owned());
-                            push_unique(inspect_volume(&m.mount_point, &name, syno_os, false));
+                        if m.fs_type.eq_ignore_ascii_case("btrfs")
+                            && !seen_btrfs_devices.insert(m.device.clone())
+                        {
+                            continue;
                         }
+                        let Ok(meta) = std::fs::metadata(&m.mount_point) else {
+                            continue;
+                        };
+                        if !meta.is_dir() || !seen_devs.insert(meta.dev()) {
+                            continue;
+                        }
+                        let name = m
+                            .mount_point
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| mp.into_owned());
+                        push_unique(inspect_volume(&m.mount_point, &name, syno_os, false));
                     }
                 }
             }
 
-            push_unique(inspect_volume(Path::new("/"), "Root (/)", syno_os, false));
+            if !has_mac_data {
+                push_unique(inspect_volume(Path::new("/"), "Root (/)", syno_os, false));
+            }
         }
 
         volumes
@@ -136,16 +258,118 @@ pub fn discover_volumes(_platform: &dyn PlatformOps) -> Vec<VolumeInfo> {
 }
 
 #[cfg(windows)]
+const WIN_DRIVE_REMOVABLE: u32 = 2;
+#[cfg(windows)]
+const WIN_DRIVE_FIXED: u32 = 3;
+#[cfg(windows)]
+const WIN_DRIVE_REMOTE: u32 = 4;
+
+#[cfg(windows)]
+const WIN_SEM_FAILCRITICALERRORS: u32 = 0x0001;
+#[cfg(windows)]
+const WIN_SEM_NOOPENFILEERRORBOX: u32 = 0x8000;
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn SetThreadErrorMode(dw_new_mode: u32, lp_old_mode: *mut u32) -> i32;
+}
+
+#[cfg(windows)]
+struct ThreadErrorModeGuard {
+    old_mode: u32,
+    active: bool,
+}
+
+#[cfg(windows)]
+impl Drop for ThreadErrorModeGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let mut ignored: u32 = 0;
+            // SAFETY: restores the previous thread error mode saved by `SetThreadErrorMode`.
+            unsafe {
+                SetThreadErrorMode(self.old_mode, &mut ignored);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn probe_windows_drive(drive_str: String, drive_nul: Vec<u16>, dtype: u32) -> Option<VolumeInfo> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
+
+    let mut label_buf = vec![0u16; 256];
+    let mut fs_buf = vec![0u16; 64];
+    // SAFETY: valid buffers passed to GetVolumeInformationW.
+    let ok = unsafe {
+        GetVolumeInformationW(
+            drive_nul.as_ptr(),
+            label_buf.as_mut_ptr(),
+            label_buf.len() as u32,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            fs_buf.as_mut_ptr(),
+            fs_buf.len() as u32,
+        )
+    };
+    let label = if ok != 0 {
+        let n = label_buf.iter().position(|&c| c == 0).unwrap_or(0);
+        OsString::from_wide(&label_buf[..n])
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        String::new()
+    };
+    let short_drive = drive_str.trim_end_matches('\\');
+    let display_name = if label.is_empty() {
+        match dtype {
+            WIN_DRIVE_REMOVABLE => format!("Removable Disk ({short_drive})"),
+            WIN_DRIVE_REMOTE => format!("Network Drive ({short_drive})"),
+            _ => format!("Local Disk ({short_drive})"),
+        }
+    } else {
+        format!("{label} ({short_drive})")
+    };
+    let mut vol = inspect_volume(Path::new(&drive_str), &display_name, false, false);
+    if ok != 0 {
+        let n = fs_buf.iter().position(|&c| c == 0).unwrap_or(0);
+        let fst = OsString::from_wide(&fs_buf[..n])
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        if !fst.is_empty() {
+            vol.filesystem_type = fst;
+        }
+    }
+    if matches!(dtype, WIN_DRIVE_REMOVABLE | WIN_DRIVE_REMOTE) && vol.total_bytes == 0 {
+        return None;
+    }
+    Some(vol)
+}
+
+#[cfg(windows)]
 fn discover_windows_volumes() -> Vec<VolumeInfo> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
+    use std::time::Duration;
     use windows_sys::Win32::Storage::FileSystem::{
-        GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW, QueryDosDeviceW,
+        GetDriveTypeW, GetLogicalDriveStringsW, QueryDosDeviceW,
     };
 
-    const DRIVE_FIXED: u32 = 3;
-    const DRIVE_REMOVABLE: u32 = 2;
-    const DRIVE_REMOTE: u32 = 4;
+    let mut old_mode: u32 = 0;
+    // SAFETY: suppresses OS modal dialogs for empty optical/card-reader drives on this thread.
+    let sem_ok = unsafe {
+        SetThreadErrorMode(
+            WIN_SEM_FAILCRITICALERRORS | WIN_SEM_NOOPENFILEERRORBOX,
+            &mut old_mode,
+        )
+    };
+    let _sem_guard = ThreadErrorModeGuard {
+        old_mode,
+        active: sem_ok != 0,
+    };
 
     let mut volumes = Vec::new();
     let mut buf = vec![0u16; 512];
@@ -154,6 +378,10 @@ fn discover_windows_volumes() -> Vec<VolumeInfo> {
     if len == 0 || len > buf.len() {
         return volumes;
     }
+
+    let user_profile = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir());
 
     let mut start = 0;
     while start < len {
@@ -172,7 +400,10 @@ fn discover_windows_volumes() -> Vec<VolumeInfo> {
         drive_nul.push(0);
         // SAFETY: `drive_nul` is NUL-terminated UTF-16.
         let dtype = unsafe { GetDriveTypeW(drive_nul.as_ptr()) };
-        if !matches!(dtype, DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_REMOTE) {
+        if !matches!(
+            dtype,
+            WIN_DRIVE_FIXED | WIN_DRIVE_REMOVABLE | WIN_DRIVE_REMOTE
+        ) {
             continue;
         }
 
@@ -195,49 +426,40 @@ fn discover_windows_volumes() -> Vec<VolumeInfo> {
         }
 
         let drive_str = OsString::from_wide(slice).to_string_lossy().into_owned();
-        let mut label_buf = vec![0u16; 256];
-        let mut fs_buf = vec![0u16; 64];
-        // SAFETY: valid buffers passed to GetVolumeInformationW.
-        let ok = unsafe {
-            GetVolumeInformationW(
-                drive_nul.as_ptr(),
-                label_buf.as_mut_ptr(),
-                label_buf.len() as u32,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                fs_buf.as_mut_ptr(),
-                fs_buf.len() as u32,
-            )
-        };
-        let label = if ok != 0 {
-            let n = label_buf.iter().position(|&c| c == 0).unwrap_or(0);
-            OsString::from_wide(&label_buf[..n])
-                .to_string_lossy()
-                .into_owned()
+        let vol_opt = if dtype == WIN_DRIVE_REMOTE {
+            // Avoid blocking drive discovery for 20-30s on disconnected/offline SMB shares.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ds = drive_str.clone();
+            let dn = drive_nul.clone();
+            std::thread::spawn(move || {
+                let mut old: u32 = 0;
+                // SAFETY: suppress modal dialogs on the probe worker thread as well.
+                unsafe {
+                    SetThreadErrorMode(
+                        WIN_SEM_FAILCRITICALERRORS | WIN_SEM_NOOPENFILEERRORBOX,
+                        &mut old,
+                    );
+                }
+                let _ = tx.send(probe_windows_drive(ds, dn, dtype));
+            });
+            rx.recv_timeout(Duration::from_millis(500)).ok().flatten()
         } else {
-            String::new()
+            probe_windows_drive(drive_str.clone(), drive_nul, dtype)
         };
-        let display_name = if label.is_empty() {
-            format!("Local Disk ({})", drive_str.trim_end_matches('\\'))
-        } else {
-            format!("{label} ({})", drive_str.trim_end_matches('\\'))
+
+        let Some(mut vol) = vol_opt else {
+            continue;
         };
-        let mut vol = inspect_volume(Path::new(&drive_str), &display_name, false, false);
-        if ok != 0 {
-            let n = fs_buf.iter().position(|&c| c == 0).unwrap_or(0);
-            let fst = OsString::from_wide(&fs_buf[..n])
-                .to_string_lossy()
-                .to_ascii_lowercase();
-            if !fst.is_empty() {
-                vol.filesystem_type = fst;
+
+        if let Some(ref profile) = user_profile {
+            let prof_str = profile.to_string_lossy().replace('/', "\\");
+            let drv_prefix = drive_str.replace('/', "\\");
+            if prof_str
+                .to_ascii_lowercase()
+                .starts_with(&drv_prefix.to_ascii_lowercase())
+            {
+                vol.shares = collect_quick_subfolders(profile);
             }
-        }
-        if drive_str.eq_ignore_ascii_case("C:\\")
-            && let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from)
-            && profile.is_dir()
-        {
-            vol.shares = collect_quick_subfolders(&profile);
         }
         volumes.push(vol);
     }
@@ -292,7 +514,7 @@ fn collect_macos_top_folders() -> Vec<SharedFolder> {
     out
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn is_ignored_linux_mount(mount_path: &str, fs_type: &str) -> bool {
     let ignored_fs = matches!(
         fs_type,
@@ -313,6 +535,7 @@ fn is_ignored_linux_mount(mount_path: &str, fs_type: &str) -> bool {
             | "mqueue"
             | "overlay"
             | "squashfs"
+            | "erofs"
             | "autofs"
             | "ramfs"
             | "rpc_pipefs"
@@ -320,19 +543,34 @@ fn is_ignored_linux_mount(mount_path: &str, fs_type: &str) -> bool {
             | "binfmt_misc"
             | "efivarfs"
             | "bpf"
+            | "fuse.portal"
+            | "fuse.gvfsd-fuse"
+            | "fuse.snapfuse"
+            | "fuse.lxcfs"
     );
     if ignored_fs {
         return true;
     }
-    mount_path.starts_with("/proc")
-        || mount_path.starts_with("/sys")
-        || mount_path.starts_with("/dev")
-        || mount_path.starts_with("/run/user")
-        || mount_path.starts_with("/run/lock")
-        || mount_path.starts_with("/snap")
-        || mount_path.starts_with("/boot")
-        || mount_path.starts_with("/var/lib/docker")
-        || mount_path.starts_with("/var/lib/containers")
+    let has_prefix = |prefix: &str| {
+        mount_path == prefix
+            || (mount_path.starts_with(prefix)
+                && mount_path.as_bytes().get(prefix.len()) == Some(&b'/'))
+    };
+    has_prefix("/proc")
+        || has_prefix("/sys")
+        || has_prefix("/dev")
+        || has_prefix("/run/user")
+        || has_prefix("/run/lock")
+        || has_prefix("/run/credentials")
+        || has_prefix("/snap")
+        || has_prefix("/var/snap")
+        || has_prefix("/boot")
+        || has_prefix("/var/lib/docker")
+        || has_prefix("/var/lib/containers")
+        || has_prefix("/nix/store")
+        || has_prefix("/sysroot")
+        || has_prefix("/.snapshots")
+        || mount_path.starts_with("/tmp/.mount_")
 }
 
 pub fn get_volume_capacity(path: &Path, _platform: &dyn PlatformOps) -> VolumeInfo {
@@ -340,7 +578,10 @@ pub fn get_volume_capacity(path: &Path, _platform: &dyn PlatformOps) -> VolumeIn
     let name = clean
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "/".to_string());
+        .unwrap_or_else(|| {
+            let s = clean.to_string_lossy().into_owned();
+            if s.is_empty() { "/".to_string() } else { s }
+        });
     inspect_volume(&clean, &name, is_synology_os(), false)
 }
 
@@ -352,6 +593,44 @@ pub fn is_mount_root(path: &Path, platform: &dyn PlatformOps) -> bool {
     let clean = lexical_clean(path);
     if clean == Path::new("/") {
         return true;
+    }
+
+    if is_windows_drive_root_str(&clean.to_string_lossy()) {
+        return true;
+    }
+
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
+
+        let stripped = crate::platform::strip_extended_win_path(&clean);
+        let mut wide: Vec<u16> = stripped.as_os_str().encode_wide().collect();
+        wide.push(0);
+        let mut vol_buf = vec![0u16; 260];
+        // SAFETY: valid NUL-terminated UTF-16 input and writable buffer.
+        let ok = unsafe {
+            GetVolumePathNameW(wide.as_ptr(), vol_buf.as_mut_ptr(), vol_buf.len() as u32)
+        };
+        if ok != 0 {
+            let n = vol_buf.iter().position(|&c| c == 0).unwrap_or(0);
+            let vol_str = OsString::from_wide(&vol_buf[..n])
+                .to_string_lossy()
+                .into_owned();
+            let a = stripped
+                .to_string_lossy()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase();
+            let b = vol_str
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase();
+            if !a.is_empty() && a == b {
+                return true;
+            }
+        }
     }
 
     let mounts = platform.mount_points();
@@ -470,8 +749,41 @@ pub fn inspect_btrfs_from_mounts(
     info
 }
 
+fn is_windows_drive_root_str(s: &str) -> bool {
+    let stripped = crate::platform::strip_extended_win_path_str(s);
+    let trimmed = stripped.trim_end_matches(['\\', '/']);
+    let b = trimmed.as_bytes();
+    b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+fn volume_id_for_path(clean: &Path) -> String {
+    let raw = clean.to_string_lossy();
+    let stripped = crate::platform::strip_extended_win_path_str(&raw);
+    if is_windows_drive_root_str(&stripped) {
+        let drive = stripped.as_bytes()[0].to_ascii_lowercase() as char;
+        return drive.to_string();
+    }
+    clean
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "/".to_string())
+}
+
 pub fn extract_volume_root(path: &Path) -> String {
     let clean = lexical_clean(path);
+    let raw = clean.to_string_lossy();
+    let stripped = crate::platform::strip_extended_win_path_str(&raw);
+    let sb = stripped.as_bytes();
+    if sb.len() >= 2 && sb[0].is_ascii_alphabetic() && sb[1] == b':' {
+        let drive = sb[0].to_ascii_uppercase() as char;
+        return format!("{drive}:\\");
+    }
+    if let Some(rest) = stripped.strip_prefix(r"\\") {
+        let mut parts = rest.split('\\').filter(|s| !s.is_empty());
+        if let (Some(server), Some(share)) = (parts.next(), parts.next()) {
+            return format!(r"\\{server}\{share}");
+        }
+    }
     let mut comps = clean.components();
     if let Some(Component::RootDir) = comps.next()
         && let Some(Component::Normal(first)) = comps.next()
@@ -492,10 +804,7 @@ fn inspect_volume(
 ) -> VolumeInfo {
     let clean = lexical_clean(mount_path);
     let clean_str = clean.to_string_lossy().into_owned();
-    let id = clean
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "/".to_string());
+    let id = volume_id_for_path(&clean);
 
     let mut info = VolumeInfo {
         id,
@@ -616,9 +925,21 @@ fn stat_volume_fs(path: &Path) -> Option<FsStats> {
 
     let total_bytes = blocks.saturating_mul(block_size);
     let free_bytes = bavail.saturating_mul(block_size);
-    let used_bytes = blocks.saturating_sub(bfree).saturating_mul(block_size);
+    let is_apfs = cfg!(target_os = "macos") && fs_type.eq_ignore_ascii_case("apfs");
+    let used_bytes = if is_apfs {
+        // On APFS (especially macOS 13+ sealed root snapshot `/`), `f_blocks - f_bfree` only
+        // reflects the single volume's blocks rather than the shared container, contradicting
+        // `f_bavail`. Computing `total - free` keeps `used_bytes`, `free_bytes`, and `percent_used` consistent.
+        total_bytes.saturating_sub(free_bytes)
+    } else {
+        blocks.saturating_sub(bfree).saturating_mul(block_size)
+    };
 
-    let usable = used_bytes.saturating_add(free_bytes);
+    let usable = if is_apfs {
+        total_bytes
+    } else {
+        used_bytes.saturating_add(free_bytes)
+    };
     let mut percent_used = if usable > 0 {
         (used_bytes as f64 / usable as f64) * 100.0
     } else if total_bytes > 0 {
@@ -717,10 +1038,14 @@ fn macos_purgeable_bytes(path: &Path, strict_free_bytes: u64) -> u64 {
 
 #[cfg(windows)]
 fn stat_volume_fs(path: &Path) -> Option<FsStats> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetDiskFreeSpaceExW, GetVolumeInformationW, GetVolumePathNameW,
+    };
 
-    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let clean = crate::platform::strip_extended_win_path(path);
+    let mut wide: Vec<u16> = clean.as_os_str().encode_wide().collect();
     wide.push(0);
     let mut free_avail = 0u64;
     let mut total_bytes = 0u64;
@@ -743,13 +1068,57 @@ fn stat_volume_fs(path: &Path) -> Option<FsStats> {
     } else {
         0.0
     };
+
+    let mut vol_buf = vec![0u16; 260];
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `vol_buf` is valid writable storage.
+    let ok_vol =
+        unsafe { GetVolumePathNameW(wide.as_ptr(), vol_buf.as_mut_ptr(), vol_buf.len() as u32) };
+    let root_wide = if ok_vol != 0 {
+        let n = vol_buf.iter().position(|&c| c == 0).unwrap_or(0);
+        let mut v = vol_buf[..n].to_vec();
+        v.push(0);
+        v
+    } else {
+        let root = extract_volume_root(&clean);
+        let mut v: Vec<u16> = OsString::from(root).encode_wide().collect();
+        v.push(0);
+        v
+    };
+    let mut fs_buf = vec![0u16; 64];
+    // SAFETY: valid NUL-terminated volume root and writable `fs_buf`.
+    let ok_fs = unsafe {
+        GetVolumeInformationW(
+            root_wide.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            fs_buf.as_mut_ptr(),
+            fs_buf.len() as u32,
+        )
+    };
+    let filesystem_type = if ok_fs != 0 {
+        let n = fs_buf.iter().position(|&c| c == 0).unwrap_or(0);
+        let s = OsString::from_wide(&fs_buf[..n])
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        if s.is_empty() {
+            "unknown".to_string()
+        } else {
+            s
+        }
+    } else {
+        "unknown".to_string()
+    };
+
     Some(FsStats {
         total_bytes,
         used_bytes,
         free_bytes: free_avail,
         purgeable_bytes: 0,
         percent_used,
-        filesystem_type: "ntfs".to_string(),
+        filesystem_type,
     })
 }
 
@@ -773,7 +1142,40 @@ fn detect_fstype_from_proc(path: &Path) -> String {
 }
 
 fn unescape_mount_spaces(raw: &str) -> String {
-    raw.replace("\\040", " ")
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            match &bytes[i + 1..i + 4] {
+                b"040" => {
+                    out.push(' ');
+                    i += 4;
+                    continue;
+                }
+                b"011" => {
+                    out.push('\t');
+                    i += 4;
+                    continue;
+                }
+                b"012" => {
+                    out.push('\n');
+                    i += 4;
+                    continue;
+                }
+                b"134" => {
+                    out.push('\\');
+                    i += 4;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let ch = raw[i..].chars().next().expect("valid utf-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 pub fn lexical_clean(path: &Path) -> PathBuf {
@@ -838,6 +1240,40 @@ mod tests {
             "/volumeUSB1"
         );
         assert_eq!(extract_volume_root(Path::new("/Users/cwm/data")), "/");
+        assert_eq!(extract_volume_root(Path::new(r"C:\Users\alice")), r"C:\");
+        assert_eq!(extract_volume_root(Path::new(r"\\?\d:\Projects")), r"D:\");
+        assert_eq!(
+            extract_volume_root(Path::new(r"\\nas\media\movies")),
+            r"\\nas\media"
+        );
+        assert_eq!(volume_id_for_path(Path::new(r"C:\")), "c");
+        assert_eq!(volume_id_for_path(Path::new(r"D:\")), "d");
+        assert!(is_mount_root(Path::new(r"C:\"), &RealPlatform));
+    }
+
+    #[test]
+    fn unescape_mount_spaces_and_linux_mount_filters_work() {
+        assert_eq!(
+            unescape_mount_spaces(r"/mnt/My\040Drive\011tab\012nl\134end\134040"),
+            "/mnt/My Drive\ttab\nnl\\end\\040"
+        );
+        assert!(is_ignored_linux_mount("/run/user/1000/doc", "fuse.portal"));
+        assert!(is_ignored_linux_mount(
+            "/run/user/1000/gvfs",
+            "fuse.gvfsd-fuse"
+        ));
+        assert!(is_ignored_linux_mount("/nix/store", "ext4"));
+        assert!(is_ignored_linux_mount("/var/snap/firefox/common", "ext4"));
+        assert!(is_ignored_linux_mount(
+            "/tmp/.mount_AppImg123",
+            "fuse.appimage"
+        ));
+        assert!(is_ignored_linux_mount("/run/credentials/systemd", "tmpfs"));
+        assert!(is_ignored_linux_mount("/sysroot", "btrfs"));
+        assert!(is_ignored_linux_mount("/.snapshots", "btrfs"));
+        assert!(is_ignored_linux_mount("/mnt/img", "erofs"));
+        assert!(!is_ignored_linux_mount("/mnt/data", "ext4"));
+        assert!(!is_ignored_linux_mount("/home", "btrfs"));
     }
 
     #[test]
@@ -847,5 +1283,20 @@ mod tests {
         let cap = get_volume_capacity(Path::new("/"), &RealPlatform);
         assert!(cap.total_bytes > 0);
         assert_ne!(cap.filesystem_type, "");
+        #[cfg(target_os = "macos")]
+        {
+            if cap.filesystem_type.eq_ignore_ascii_case("apfs") {
+                assert_eq!(
+                    cap.used_bytes,
+                    cap.total_bytes.saturating_sub(cap.free_bytes)
+                );
+            }
+            if Path::new("/System/Volumes/Data").is_dir() {
+                assert!(
+                    !vols.iter().any(|v| v.mount_path == "/"),
+                    "should not emit duplicate Root (/) alongside Macintosh HD (Data)"
+                );
+            }
+        }
     }
 }

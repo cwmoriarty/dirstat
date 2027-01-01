@@ -1,6 +1,6 @@
 # dirstat
 
-Fast, read-only-by-default disk space visualizers and duplicate finders built on a shared Rust storage engine, plus a 25 KB zero-dependency Win32 Classic build for Windows XP through Windows 11.
+Fast, read-only-by-default disk space visualizers and duplicate finders built on a shared Rust storage engine, plus a 60 KB zero-dependency Win32 Classic build for Windows XP through Windows 11.
 
 **Website:** [dirstat.app](https://dirstat.app) (also via [dirstat.org](https://dirstat.org) and [lindirstat.com](https://lindirstat.com)) · **License:** MIT · **Telemetry:** None
 
@@ -13,7 +13,7 @@ All source code, issues, and CI live in this repository (`cwmoriarty/dirstat`). 
 | Tool | Platforms | UI & Engine | Deduplication | Packages & Releases |
 | --- | --- | --- | --- | --- |
 | **[DirStat](https://github.com/cwmoriarty/dirstat/releases/latest)** | Windows 10 – 11 (`x86_64`) | Native WebView2 window + `--browser` / `--serve` · Rust (`dirstat-scan`) | Exact (BLAKE3 / XXH3 / SHA-256) + Perceptual Images | Portable `.zip` (zero Registry writes, `--portable`) · [Releases](https://github.com/cwmoriarty/dirstat/releases/latest) |
-| **[DirStat Classic](https://github.com/cwmoriarty/dirstat/releases/latest)** | Windows XP SP3 – 11 (`x86` / `x64`) | Native Win32 GDI TreeView + Squarified Cushion Treemap · Pure C99, zero CRT (~25 KB) | — (focused disk visualizer) | Single portable `.exe` (PE32 OS 5.1, `\\?\` long paths) · [Releases](https://github.com/cwmoriarty/dirstat/releases/latest) |
+| **[DirStat Classic](https://github.com/cwmoriarty/dirstat/releases/latest)** | Windows XP SP3 – 11 (`x86` / `x64`) | Native Win32 GDI TreeView + Squarified Cushion Treemap · Pure C99, zero CRT (~60 KB) | — (focused disk visualizer) | Single portable `.exe` (PE32 OS 5.1, HiDPI, `\\?\` long paths) · [Releases](https://github.com/cwmoriarty/dirstat/releases/latest) |
 | **[FinderStat](https://github.com/cwmoriarty/finderstat/releases/latest)** | macOS 13+ (`arm64`) | Native WKWebView app + `--browser` / `--serve` · Rust `getattrlistbulk` | Exact + Perceptual Images | `.dmg` + Homebrew (`brew install --cask cwmoriarty/tap/finderstat`) · [Releases](https://github.com/cwmoriarty/finderstat/releases/latest) |
 | **[LinDirStat](https://github.com/cwmoriarty/lindirstat/releases/latest)** | Linux (`x86_64`, `arm64`) | Native WebKitGTK window + `--browser` / `--serve` · Rust `getdents64` / Btrfs | Exact + Perceptual Images + Btrfs Reflink | `.deb` + `.tar.gz` · [Releases](https://github.com/cwmoriarty/lindirstat/releases/latest) |
 | **[SynDirStat](https://github.com/cwmoriarty/syndirstat/releases/latest)** | Synology DSM 7 (`x86_64`, `arm64`) + Docker | Web UI (port `8742`) · Rust + LBA HDD sort + scheduled digests | Exact + Perceptual Images + Video (bundled LGPLv2.1 `ffmpeg`) + Btrfs Reflink | Universal `.spk` via [cpan.zip](https://cpan.zip) + GHCR Docker · [Releases](https://github.com/cwmoriarty/syndirstat/releases/latest) |
@@ -44,7 +44,7 @@ crates/
   dirstat-server/     Shared Axum HTTP/SSE backend, embedded Web UI, reqwest alerts, optional scheduler/watcher
 apps/
   dirstat-win/        DirStat for Windows 10–11 (WebView2 + --browser / --serve + --portable)
-  dirstat-classic/    DirStat Classic for Windows XP SP3–11 (zero-CRT C99/Win32 GDI, ~25 KB)
+  dirstat-classic/    DirStat Classic for Windows XP SP3–11 (zero-CRT C99/Win32 GDI, ~60 KB)
   finderstat/         FinderStat for macOS (WKWebView + --browser / --serve)
   lindirstat/         LinDirStat for Linux (WebKitGTK + --browser / --serve)
   syndirstat/         SynDirStat for Synology DSM 7 & Docker (enables video-dedupe + daemon scheduler/alerts/auth)

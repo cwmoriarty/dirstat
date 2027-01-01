@@ -12,6 +12,10 @@ use bytes::Bytes;
 use dirstat_dedupe::image_dedupe::render_oriented_image_preview;
 #[cfg(feature = "video-dedupe")]
 use dirstat_dedupe::video_dedupe::probe_media_capabilities;
+use dirstat_scan::platform::{
+    file_dev_ino_nlink, is_cloud_placeholder, open_regular_nofollow, strip_extended_win_path,
+    to_extended_win_path,
+};
 use dirstat_scan::volumes::lexical_clean;
 use futures_util::stream;
 use serde::Deserialize;
@@ -50,7 +54,7 @@ pub fn invalidate_allowed_media_roots(state: &AppState) {
 }
 
 pub fn invalidate_allowed_media_roots_cache(cache: &std::sync::RwLock<AllowedMediaRootsCache>) {
-    let mut guard = cache.write().expect("allowed_media_roots RwLock poisoned");
+    let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
     guard.dirty = true;
 }
 
@@ -111,26 +115,14 @@ pub async fn handle_media_image(
         .unwrap_or(DEFAULT_IMAGE_MAX_DIM)
         .clamp(MIN_IMAGE_MAX_DIM, MAX_IMAGE_MAX_DIM);
 
-    let _decode_permit = if !raw_requested {
-        Some(
-            state
-                .image_decode_semaphore
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
-        )
-    } else {
-        None
-    };
-    let _decode_permit = match _decode_permit {
-        Some(Ok(p)) => Some(p),
-        Some(Err(resp)) => return resp,
-        None => None,
+    let _decode_permit = match state.image_decode_semaphore.clone().acquire_owned().await {
+        Ok(p) => p,
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
 
     let res = tokio::task::spawn_blocking(move || {
-        let (canon, lstat_meta) = resolve_confined_media_path(&state, &raw_path)?;
+        let confined = resolve_confined_media_path(&state, &raw_path)?;
+        let canon = confined.canon;
         let ext = canon
             .extension()
             .and_then(|e| e.to_str())
@@ -143,7 +135,7 @@ pub async fn handle_media_image(
             ));
         };
 
-        let (file, meta) = open_verified_regular_media(&canon, &lstat_meta)?;
+        let (file, meta) = open_verified_regular_media(&canon, confined.expected_id)?;
         if meta.len() > MAX_IMAGE_PREVIEW_BYTES {
             return Err((
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -209,8 +201,9 @@ pub async fn handle_media_video(
     }
 
     let resolved = tokio::task::spawn_blocking(move || {
-        let (canon, lstat_meta) = resolve_confined_media_path(&state, &raw_path)?;
-        let ext = canon
+        let confined = resolve_confined_media_path(&state, &raw_path)?;
+        let ext = confined
+            .canon
             .extension()
             .and_then(|e| e.to_str())
             .map(str::to_ascii_lowercase)
@@ -221,7 +214,7 @@ pub async fn handle_media_video(
                 "Unsupported video file extension".to_string(),
             ));
         };
-        let (std_file, meta) = open_verified_regular_media(&canon, &lstat_meta)?;
+        let (std_file, meta) = open_verified_regular_media(&confined.canon, confined.expected_id)?;
         Ok((std_file, meta, mime))
     })
     .await;
@@ -325,8 +318,8 @@ pub async fn handle_media_video_storyboard(
     let raw_path_precheck = raw_path.clone();
     let precheck =
         tokio::task::spawn_blocking(move || -> Result<StoryboardLookup, (StatusCode, String)> {
-            let (canon, lstat_meta) =
-                resolve_confined_media_path(&state_precheck, &raw_path_precheck)?;
+            let confined = resolve_confined_media_path(&state_precheck, &raw_path_precheck)?;
+            let canon = confined.canon;
             let ext = canon
                 .extension()
                 .and_then(|e| e.to_str())
@@ -339,10 +332,12 @@ pub async fn handle_media_video_storyboard(
                 ));
             }
 
-            let (_std_file, file_meta) = open_verified_regular_media(&canon, &lstat_meta)?;
+            let (_std_file, file_meta) = open_verified_regular_media(&canon, confined.expected_id)?;
             let mtime_ns = metadata_mtime_ns(&file_meta);
             let size = file_meta.len();
-            let canon_str = canon.to_string_lossy().into_owned();
+            let canon_str = strip_extended_win_path(&canon)
+                .to_string_lossy()
+                .into_owned();
             if let Ok(Some(cached)) = state_precheck
                 .db
                 .get_cached_video_storyboard(&canon_str, mtime_ns, size, frames)
@@ -350,9 +345,10 @@ pub async fn handle_media_video_storyboard(
                 return Ok(StoryboardLookup::Hit(cached));
             }
 
-            let raw_lex_str = lexical_clean(Path::new(&raw_path_precheck))
-                .to_string_lossy()
-                .into_owned();
+            let raw_lex_str =
+                strip_extended_win_path(&lexical_clean(Path::new(&raw_path_precheck)))
+                    .to_string_lossy()
+                    .into_owned();
             if raw_lex_str != canon_str
                 && let Ok(Some(cached)) = state_precheck.db.get_cached_video_storyboard(
                     &raw_lex_str,
@@ -551,7 +547,7 @@ fn get_allowed_roots(state: &AppState) -> (Vec<PathBuf>, Vec<PathBuf>) {
         let guard = state
             .allowed_media_roots
             .read()
-            .expect("allowed_media_roots RwLock poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         if !guard.dirty
             && guard
                 .built_at
@@ -565,7 +561,7 @@ fn get_allowed_roots(state: &AppState) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut guard = state
         .allowed_media_roots
         .write()
-        .expect("allowed_media_roots RwLock poisoned");
+        .unwrap_or_else(|e| e.into_inner());
     guard.canonical_roots = canonical_roots.clone();
     guard.lexical_roots = lexical_roots.clone();
     guard.dirty = false;
@@ -579,7 +575,7 @@ fn collect_allowed_roots(state: &AppState) -> (Vec<PathBuf>, Vec<PathBuf>) {
     if let Some(active) = state
         .active_scan_root
         .lock()
-        .expect("active_scan_root mutex poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .clone()
     {
         raw_roots.push(active);
@@ -592,12 +588,23 @@ fn collect_allowed_roots(state: &AppState) -> (Vec<PathBuf>, Vec<PathBuf>) {
     if let Some(dedupe_root) = state
         .latest_dedupe
         .lock()
-        .expect("latest_dedupe mutex poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .map(|r| r.root_path.clone())
         .filter(|s| !s.is_empty())
     {
         raw_roots.push(PathBuf::from(dedupe_root));
+    }
+
+    for report in state
+        .latest_dedupe_by_mode
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+    {
+        if !report.root_path.is_empty() {
+            raw_roots.push(PathBuf::from(&report.root_path));
+        }
     }
 
     for configured in &state.base_scan_roots {
@@ -638,13 +645,14 @@ fn collect_allowed_roots(state: &AppState) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let base_canon: Vec<PathBuf> = state
         .base_scan_roots
         .iter()
-        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .filter_map(|p| std::fs::canonicalize(to_extended_win_path(p)).ok())
+        .map(|p| strip_extended_win_path(&p))
         .collect();
     let base_lex: Vec<PathBuf> = state
         .base_scan_roots
         .iter()
         .filter(|p| p.is_absolute())
-        .map(|p| lexical_clean(p))
+        .map(|p| strip_extended_win_path(&lexical_clean(p)))
         .collect();
     let enforce_base_roots = !state.base_scan_roots.is_empty();
 
@@ -657,9 +665,10 @@ fn collect_allowed_roots(state: &AppState) -> (Vec<PathBuf>, Vec<PathBuf>) {
         if !root.is_absolute() {
             continue;
         }
-        let lex = lexical_clean(&root);
-        match std::fs::canonicalize(&root) {
+        let lex = strip_extended_win_path(&lexical_clean(&root));
+        match std::fs::canonicalize(to_extended_win_path(&root)) {
             Ok(canon) => {
+                let canon = strip_extended_win_path(&canon);
                 if enforce_base_roots && !base_canon.iter().any(|b| canon.starts_with(b)) {
                     continue;
                 }
@@ -684,8 +693,9 @@ fn collect_allowed_roots(state: &AppState) -> (Vec<PathBuf>, Vec<PathBuf>) {
     if enforce_base_roots {
         for b in &base_lex {
             if base_canon.iter().any(|bc| {
-                std::fs::canonicalize(b)
+                std::fs::canonicalize(to_extended_win_path(b))
                     .ok()
+                    .map(|c| strip_extended_win_path(&c))
                     .is_some_and(|c| c.starts_with(bc))
             }) && seen_lex.insert(b.clone())
             {
@@ -730,10 +740,15 @@ pub(crate) fn has_dsm_internal_segment(path: &Path) -> bool {
         && normal_segments[1].starts_with('@')
 }
 
+struct ConfinedMedia {
+    canon: PathBuf,
+    expected_id: Option<(u64, u64, u64)>,
+}
+
 fn resolve_confined_media_path(
     state: &AppState,
     raw_path: &str,
-) -> Result<(PathBuf, std::fs::Metadata), (StatusCode, String)> {
+) -> Result<ConfinedMedia, (StatusCode, String)> {
     let raw = Path::new(raw_path);
     if !raw.is_absolute() {
         return Err((StatusCode::BAD_REQUEST, "Path must be absolute".to_string()));
@@ -745,7 +760,7 @@ fn resolve_confined_media_path(
         ));
     }
 
-    if let Ok(raw_lstat) = std::fs::symlink_metadata(raw)
+    if let Ok(raw_lstat) = std::fs::symlink_metadata(to_extended_win_path(raw))
         && raw_lstat.file_type().is_symlink()
     {
         return Err((
@@ -756,10 +771,10 @@ fn resolve_confined_media_path(
 
     let (canonical_roots, lexical_roots) = get_allowed_roots(state);
 
-    let canon = match std::fs::canonicalize(raw) {
-        Ok(c) => c,
+    let canon = match std::fs::canonicalize(to_extended_win_path(raw)) {
+        Ok(c) => strip_extended_win_path(&c),
         Err(e) => {
-            let lex = lexical_clean(raw);
+            let lex = strip_extended_win_path(&lexical_clean(raw));
             let lex_inside = lexical_roots
                 .iter()
                 .chain(canonical_roots.iter())
@@ -773,14 +788,33 @@ fn resolve_confined_media_path(
 
             // Walk existing prefix components to detect symlink escapes or broken symlinks,
             // preventing a 404 vs 403 existence oracle on outside targets.
+            // Combine Windows drive `Prefix` + `RootDir` before calling `symlink_metadata`.
             let mut prefix = PathBuf::new();
             for comp in raw.components() {
-                prefix.push(comp.as_os_str());
-                match std::fs::symlink_metadata(&prefix) {
+                match comp {
+                    Component::Prefix(p) => {
+                        prefix.push(p.as_os_str());
+                        continue;
+                    }
+                    Component::RootDir => {
+                        prefix.push(comp.as_os_str());
+                        continue;
+                    }
+                    Component::CurDir => continue,
+                    Component::ParentDir => {
+                        prefix.pop();
+                        continue;
+                    }
+                    Component::Normal(seg) => {
+                        prefix.push(seg);
+                    }
+                }
+                match std::fs::symlink_metadata(to_extended_win_path(&prefix)) {
                     Ok(meta) => {
                         if meta.file_type().is_symlink() {
-                            match std::fs::canonicalize(&prefix) {
+                            match std::fs::canonicalize(to_extended_win_path(&prefix)) {
                                 Ok(canon_prefix) => {
+                                    let canon_prefix = strip_extended_win_path(&canon_prefix);
                                     if has_dsm_internal_segment(&canon_prefix)
                                         || !canonical_roots
                                             .iter()
@@ -838,7 +872,7 @@ fn resolve_confined_media_path(
         ));
     }
 
-    let lstat_meta = std::fs::symlink_metadata(&canon).map_err(|e| {
+    let lstat_meta = std::fs::symlink_metadata(to_extended_win_path(&canon)).map_err(|e| {
         (
             StatusCode::NOT_FOUND,
             format!("Unable to stat media file: {e}"),
@@ -851,39 +885,44 @@ fn resolve_confined_media_path(
         ));
     }
 
-    Ok((canon, lstat_meta))
+    let expected_id = file_dev_ino_nlink(&canon, &lstat_meta);
+    Ok(ConfinedMedia { canon, expected_id })
 }
 
 fn open_verified_regular_media(
     canon: &Path,
-    expected_lstat: &std::fs::Metadata,
+    expected_id: Option<(u64, u64, u64)>,
 ) -> Result<(std::fs::File, std::fs::Metadata), (StatusCode, String)> {
-    let (file, file_meta) =
-        dirstat_scan::platform::open_regular_nofollow(canon, false).map_err(|e| {
-            match e.kind() {
-                std::io::ErrorKind::NotFound => {
-                    (StatusCode::NOT_FOUND, format!("Media file not found: {e}"))
-                }
-                std::io::ErrorKind::InvalidInput => (
-                    StatusCode::FORBIDDEN,
-                    "Media path must be a regular file".to_string(),
-                ),
-                _ => (
-                    StatusCode::FORBIDDEN,
-                    format!("Unable to open media file: {e}"),
-                ),
-            }
-        })?;
+    if is_cloud_placeholder(canon) {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Media file is an offline cloud placeholder and will not be downloaded for preview"
+                .to_string(),
+        ));
+    }
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if file_meta.dev() != expected_lstat.dev() || file_meta.ino() != expected_lstat.ino() {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "Media file changed during open".to_string(),
-            ));
+    let (file, file_meta) = open_regular_nofollow(canon, false).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            (StatusCode::NOT_FOUND, format!("Media file not found: {e}"))
         }
+        std::io::ErrorKind::InvalidInput => (
+            StatusCode::FORBIDDEN,
+            "Media path must be a regular file".to_string(),
+        ),
+        _ => (
+            StatusCode::FORBIDDEN,
+            format!("Unable to open media file: {e}"),
+        ),
+    })?;
+
+    if let (Some((exp_dev, exp_ino, _)), Some((got_dev, got_ino, _))) =
+        (expected_id, file_dev_ino_nlink(canon, &file_meta))
+        && (got_dev != exp_dev || got_ino != exp_ino)
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Media file changed during open".to_string(),
+        ));
     }
 
     Ok((file, file_meta))

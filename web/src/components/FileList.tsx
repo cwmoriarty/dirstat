@@ -1,22 +1,36 @@
 import React, { useState, useMemo, useEffect, useDeferredValue } from 'react';
-import { ArrowDown, ArrowUp, Check, Copy, ExternalLink, FileText, Plus } from 'lucide-react';
+import { ArrowDown, ArrowUp, Check, Copy, Disc, ExternalLink, FileText, Grid2x2, Plus } from 'lucide-react';
 import { CollectedItem, FileNode, ProductProfile } from '../types';
 import { formatBytes, getExtensionColor, revealPath } from '../api/client';
+import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './ContextMenu';
 
 interface FileListProps {
   rootNode: FileNode | null;
   product?: ProductProfile;
   initialExt?: string;
+  onOpenInSunburst?: (path: string) => void;
+  onOpenInTreemap?: (path: string) => void;
   collectedPaths?: Set<string>;
   onToggleCollect?: (item: CollectedItem) => void;
 }
 
 type SortKey = 'name' | 'ext' | 'size' | 'allocated' | 'mtime';
 
+function parentDirectoryOf(path: string): string | null {
+  const cleaned = path.replace(/[\\/]+$/, '');
+  const idx = Math.max(cleaned.lastIndexOf('/'), cleaned.lastIndexOf('\\'));
+  if (idx < 0) return null;
+  if (idx === 0) return '/';
+  const parent = cleaned.slice(0, idx);
+  return /^[a-zA-Z]:$/.test(parent) ? `${parent}\\` : parent;
+}
+
 export const FileList: React.FC<FileListProps> = ({
   rootNode,
   product,
   initialExt,
+  onOpenInSunburst,
+  onOpenInTreemap,
   collectedPaths,
   onToggleCollect,
 }) => {
@@ -28,6 +42,7 @@ export const FileList: React.FC<FileListProps> = ({
   const [sortBy, setSortBy] = useState<SortKey>('size');
   const [sortAsc, setSortAsc] = useState(false);
   const [copiedPath, setCopiedPath] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
 
   useEffect(() => {
     if (initialExt !== undefined) {
@@ -61,7 +76,6 @@ export const FileList: React.FC<FileListProps> = ({
     return list;
   }, [rootNode]);
 
-  // Deferred inputs keep typing responsive on volumes with millions of files.
   const deferredFilter = useDeferredValue(filterText);
   const deferredExt = useDeferredValue(extFilter);
 
@@ -93,7 +107,6 @@ export const FileList: React.FC<FileListProps> = ({
     }
 
     if (sortBy === 'size') {
-      // allFiles is already size-descending; filtering preserves that order.
       return { matchedFiles: sortAsc ? [...matched].reverse() : matched, matchedBytes: bytes };
     }
     const sorted = [...matched];
@@ -139,6 +152,63 @@ export const FileList: React.FC<FileListProps> = ({
     }
   };
 
+  const handleRowContextMenu = (e: React.MouseEvent, file: FileNode) => {
+    e.preventDefault();
+    const items: ContextMenuItem[] = [];
+    const parentPath = parentDirectoryOf(file.path) || rootNode?.path;
+
+    if (onOpenInSunburst && parentPath) {
+      items.push({
+        id: 'open-sunburst',
+        label: 'Open in Sunburst',
+        icon: <Disc size={13} strokeWidth={1.6} />,
+        onSelect: () => onOpenInSunburst(parentPath),
+      });
+    }
+    if (onOpenInTreemap && parentPath) {
+      items.push({
+        id: 'open-treemap',
+        label: 'Open in Treemap',
+        icon: <Grid2x2 size={13} strokeWidth={1.6} />,
+        onSelect: () => onOpenInTreemap(parentPath),
+      });
+    }
+    if (product?.can_reveal_in_os) {
+      items.push({
+        id: 'reveal',
+        label: product.reveal_label,
+        icon: <ExternalLink size={13} strokeWidth={1.6} />,
+        separatorBefore: items.length > 0,
+        onSelect: () => revealPath(file.path).catch(() => {}),
+      });
+    }
+    items.push({
+      id: 'copy-path',
+      label: 'Copy Path',
+      icon: <Copy size={13} strokeWidth={1.6} />,
+      separatorBefore: !product?.can_reveal_in_os && items.length > 0,
+      onSelect: () => handleCopyPath(file.path),
+    });
+    if (onToggleCollect) {
+      const staged = Boolean(collectedPaths?.has(file.path));
+      items.push({
+        id: 'collect',
+        label: staged ? 'Unstage from Collector' : 'Stage in Collector',
+        icon: staged ? <Check size={13} strokeWidth={1.75} /> : <Plus size={13} strokeWidth={1.75} />,
+        separatorBefore: true,
+        onSelect: () =>
+          onToggleCollect({
+            path: file.path,
+            name: file.name,
+            size: file.size,
+            is_dir: false,
+          }),
+      });
+    }
+
+    setContextMenu({ x: e.clientX, y: e.clientY, title: file.name, items });
+  };
+
   const ariaSortFor = (col: SortKey): 'ascending' | 'descending' | 'none' =>
     sortBy === col ? (sortAsc ? 'ascending' : 'descending') : 'none';
 
@@ -153,7 +223,7 @@ export const FileList: React.FC<FileListProps> = ({
         <FileText size={28} strokeWidth={1.5} aria-hidden="true" />
         <div className="empty-state-title">No scan loaded</div>
         <div className="empty-state-desc">
-          Run a scan to inspect and filter the largest individual files on your storage pool.
+          Run a scan to inspect and filter the largest individual files.
         </div>
       </div>
     );
@@ -227,31 +297,31 @@ export const FileList: React.FC<FileListProps> = ({
       </div>
 
       <div tabIndex={0} role="region" aria-label="Files list" className="table-scroll-wrapper">
-        <table className="dsm-table">
+        <table className="dsm-table file-list-table">
           <thead>
             <tr>
-              <th scope="col" className="sortable" aria-sort={ariaSortFor('name')}>
+              <th scope="col" style={{ width: '22%' }} className="sortable" aria-sort={ariaSortFor('name')}>
                 <button type="button" className="th-sort-btn" onClick={() => handleSort('name')}>
                   <span>File name</span> <SortIcon col="name" />
                 </button>
               </th>
               <th scope="col">Path</th>
-              <th scope="col" style={{ width: '120px' }} className="sortable" aria-sort={ariaSortFor('ext')}>
+              <th scope="col" style={{ width: '108px' }} className="sortable" aria-sort={ariaSortFor('ext')}>
                 <button type="button" className="th-sort-btn" onClick={() => handleSort('ext')}>
                   <span>Type</span> <SortIcon col="ext" />
                 </button>
               </th>
-              <th scope="col" style={{ width: '108px' }} className="sortable num" aria-sort={ariaSortFor('size')}>
+              <th scope="col" style={{ width: '92px' }} className="sortable num" aria-sort={ariaSortFor('size')}>
                 <button type="button" className="th-sort-btn" onClick={() => handleSort('size')}>
                   <span>Size</span> <SortIcon col="size" />
                 </button>
               </th>
-              <th scope="col" style={{ width: '108px' }} className="sortable num" aria-sort={ariaSortFor('allocated')}>
+              <th scope="col" style={{ width: '92px' }} className="sortable num" aria-sort={ariaSortFor('allocated')}>
                 <button type="button" className="th-sort-btn" onClick={() => handleSort('allocated')}>
                   <span>Allocated</span> <SortIcon col="allocated" />
                 </button>
               </th>
-              <th scope="col" style={{ width: '112px' }} className="sortable num" aria-sort={ariaSortFor('mtime')}>
+              <th scope="col" style={{ width: '104px' }} className="sortable num" aria-sort={ariaSortFor('mtime')}>
                 <button type="button" className="th-sort-btn" onClick={() => handleSort('mtime')}>
                   <span>Modified</span> <SortIcon col="mtime" />
                 </button>
@@ -260,48 +330,50 @@ export const FileList: React.FC<FileListProps> = ({
           </thead>
           <tbody>
             {visibleFiles.map((file) => (
-              <tr key={file.path}>
-                <td>{file.name}</td>
-                <td className="mono text-muted" title={file.path}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{file.path}</span>
-                    <button
-                      type="button"
-                      className="row-action-btn"
-                      onClick={() => handleCopyPath(file.path)}
-                      aria-label={`Copy path ${file.path}`}
-                      title="Copy path"
-                    >
-                      {copiedPath === file.path ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
-                    </button>
-                    {product?.can_reveal_in_os && (
+              <tr key={file.path} onContextMenu={(e) => handleRowContextMenu(e, file)}>
+                <td className="file-name-cell" title={file.name}>{file.name}</td>
+                <td className="mono text-muted file-path-td" title={file.path}>
+                  <div className="file-path-cell">
+                    <span className="file-path-text">{file.path}</span>
+                    <div className="row-actions">
                       <button
                         type="button"
                         className="row-action-btn"
-                        onClick={() => revealPath(file.path).catch(() => {})}
-                        aria-label={`${product.reveal_label} ${file.path}`}
-                        title={product.reveal_label}
+                        onClick={() => handleCopyPath(file.path)}
+                        aria-label={`Copy path ${file.path}`}
+                        title="Copy path"
                       >
-                        <ExternalLink size={12} aria-hidden="true" />
+                        {copiedPath === file.path ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
                       </button>
-                    )}
-                    {onToggleCollect && (
-                      <button
-                        type="button"
-                        className={`row-action-btn ${collectedPaths?.has(file.path) ? 'is-active' : ''}`}
-                        onClick={() =>
-                          onToggleCollect({
-                            path: file.path,
-                            name: file.name,
-                            size: file.size,
-                            is_dir: false,
-                          })
-                        }
-                        title={collectedPaths?.has(file.path) ? 'Remove from Collector' : 'Add to Collector'}
-                      >
-                        {collectedPaths?.has(file.path) ? <Check size={12} strokeWidth={1.75} /> : <Plus size={12} strokeWidth={1.75} />}
-                      </button>
-                    )}
+                      {product?.can_reveal_in_os && (
+                        <button
+                          type="button"
+                          className="row-action-btn"
+                          onClick={() => revealPath(file.path).catch(() => {})}
+                          aria-label={`${product.reveal_label} ${file.path}`}
+                          title={product.reveal_label}
+                        >
+                          <ExternalLink size={12} aria-hidden="true" />
+                        </button>
+                      )}
+                      {onToggleCollect && (
+                        <button
+                          type="button"
+                          className={`row-action-btn ${collectedPaths?.has(file.path) ? 'is-active' : ''}`}
+                          onClick={() =>
+                            onToggleCollect({
+                              path: file.path,
+                              name: file.name,
+                              size: file.size,
+                              is_dir: false,
+                            })
+                          }
+                          title={collectedPaths?.has(file.path) ? 'Remove from Collector' : 'Add to Collector'}
+                        >
+                          {collectedPaths?.has(file.path) ? <Check size={12} strokeWidth={1.75} /> : <Plus size={12} strokeWidth={1.75} />}
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </td>
                 <td>
@@ -335,6 +407,8 @@ export const FileList: React.FC<FileListProps> = ({
           </button>
         </div>
       )}
+
+      <ContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
     </div>
   );
 };

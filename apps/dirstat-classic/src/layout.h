@@ -1,14 +1,25 @@
 /*
- * DirStat Classic — Portable C99 Layout & Formatting Core (Zero CRT dependencies)
+ * DirStat Classic — Portable C99 Layout, Safety & Formatting Core (Zero CRT dependencies)
  * Shared by Win32 XP–11 executable and host C unit tests.
  */
 #ifndef DIRSTAT_CLASSIC_LAYOUT_H
 #define DIRSTAT_CLASSIC_LAYOUT_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #define DS_PI 3.14159265358979323846
 #define DS_TWO_PI 6.28318530717958647692
+
+/* Windows NTFS reparse tags */
+#define DS_REPARSE_TAG_MOUNT_POINT   0xA0000003u
+#define DS_REPARSE_TAG_SYMLINK       0xA000000Cu
+#define DS_REPARSE_TAG_LX_SYMLINK    0xA000001Du
+#define DS_REPARSE_TAG_APPEXECLINK   0x8000001Bu
+#define DS_REPARSE_TAG_WOF           0x80000017u
+#define DS_REPARSE_TAG_DEDUP         0x80000013u
+#define DS_REPARSE_TAG_CLOUD_MASK    0xFFFF0000u
+#define DS_REPARSE_TAG_CLOUD_PREFIX  0x90000000u
 
 typedef struct {
     int32_t parent;
@@ -44,6 +55,213 @@ typedef struct {
     uint8_t branch_idx;
     uint8_t is_dir;
 } DsArc;
+
+typedef struct {
+    int32_t node_idx;
+    int32_t depth;
+    double a0;
+    double a1;
+    uint8_t branch;
+} DsSunburstFrame;
+
+/* Open-addressed hash set for NTFS (vol_serial, file_index) hardlink deduplication. */
+typedef struct {
+    uint64_t key;
+    uint32_t vol;
+    uint8_t used;
+} DsInodeSlot;
+
+typedef struct {
+    DsInodeSlot *slots;
+    uint32_t cap;
+    uint32_t len;
+} DsInodeSet;
+
+static int ds_mul_overflow_size(size_t a, size_t b, size_t *out) {
+    if (a != 0 && b > ((size_t)-1) / a) return 1;
+    *out = a * b;
+    return 0;
+}
+
+static void ds_inodeset_free(DsInodeSet *s, void (*free_fn)(void *)) {
+    if (s && s->slots && free_fn) free_fn(s->slots);
+    if (s) {
+        s->slots = NULL;
+        s->cap = 0;
+        s->len = 0;
+    }
+}
+
+/*
+ * Returns 1 if newly inserted (or unable to track due to OOM), 0 if duplicate hardlink.
+ * Never dereferences NULL and never enters an infinite loop on OOM or 32-bit overflow.
+ */
+static int ds_inodeset_insert(
+    DsInodeSet *s,
+    uint32_t vol,
+    uint64_t idx,
+    void *(*alloc_fn)(size_t),
+    void (*free_fn)(void *)
+) {
+    if (!s || !alloc_fn || !free_fn) return 1;
+
+    /* Grow when empty or load factor >= 50% (using shift avoids 32-bit overflow). */
+    if (s->cap == 0 || s->len >= (s->cap >> 1)) {
+        uint32_t new_cap;
+        if (s->cap == 0) {
+            new_cap = 4096u;
+        } else {
+            /* Cap below 2^26 slots (<= 1 GiB in 32-bit address space). */
+            if (s->cap >= (1u << 26)) return 1;
+            new_cap = s->cap << 1;
+        }
+        size_t bytes = 0;
+        if (ds_mul_overflow_size((size_t)new_cap, sizeof(DsInodeSlot), &bytes)) {
+            return 1;
+        }
+        DsInodeSlot *ns = (DsInodeSlot *)alloc_fn(bytes);
+        if (!ns) {
+            /* OOM: never fall through to probing a NULL or full table. */
+            return 1;
+        }
+        for (uint32_t i = 0; i < s->cap; i++) {
+            if (!s->slots[i].used) continue;
+            uint32_t h = (uint32_t)(((s->slots[i].key ^ ((uint64_t)s->slots[i].vol << 32)) * 11400714819323198485ULL) >> 32) & (new_cap - 1u);
+            while (ns[h].used) h = (h + 1u) & (new_cap - 1u);
+            ns[h] = s->slots[i];
+        }
+        if (s->slots) free_fn(s->slots);
+        s->slots = ns;
+        s->cap = new_cap;
+    }
+
+    if (!s->slots || s->cap == 0 || s->len >= s->cap) return 1;
+
+    uint32_t mask = s->cap - 1u;
+    uint32_t h = (uint32_t)(((idx ^ ((uint64_t)vol << 32)) * 11400714819323198485ULL) >> 32) & mask;
+    for (uint32_t probe = 0; probe < s->cap; probe++) {
+        if (!s->slots[h].used) {
+            s->slots[h].vol = vol;
+            s->slots[h].key = idx;
+            s->slots[h].used = 1;
+            s->len++;
+            return 1;
+        }
+        if (s->slots[h].vol == vol && s->slots[h].key == idx) {
+            return 0; /* duplicate hardlink */
+        }
+        h = (h + 1u) & mask;
+    }
+    return 1;
+}
+
+/*
+ * Inspects WIN32_FIND_DATAW.dwReserved0 when FILE_ATTRIBUTE_REPARSE_POINT is set.
+ * ONLY skips link/mount reparse tags; NEVER skips OneDrive/Cloud placeholders,
+ * WOF (Windows 10/11 system file compression), or NTFS Deduplication.
+ */
+static int ds_should_skip_reparse_tag(uint32_t tag) {
+    if ((tag & DS_REPARSE_TAG_CLOUD_MASK) == DS_REPARSE_TAG_CLOUD_PREFIX) return 0;
+    if (tag == DS_REPARSE_TAG_WOF) return 0;
+    if (tag == DS_REPARSE_TAG_DEDUP) return 0;
+    if (tag == DS_REPARSE_TAG_SYMLINK ||
+        tag == DS_REPARSE_TAG_MOUNT_POINT ||
+        tag == DS_REPARSE_TAG_LX_SYMLINK ||
+        tag == DS_REPARSE_TAG_APPEXECLINK) {
+        return 1;
+    }
+    return 0;
+}
+
+static uint16_t ds_ascii_lower16(uint16_t c) {
+    return (c >= 'A' && c <= 'Z') ? (uint16_t)(c + 32) : c;
+}
+
+static int ds_ieq_u16_ascii(const uint16_t *a, size_t a_len, const char *b) {
+    size_t i = 0;
+    while (i < a_len && b[i]) {
+        if (ds_ascii_lower16(a[i]) != ds_ascii_lower16((uint16_t)(unsigned char)b[i])) return 0;
+        i++;
+    }
+    return i == a_len && b[i] == '\0';
+}
+
+/*
+ * Returns 1 if the Windows UTF-16 path refers to a drive root, UNC share root,
+ * or critical top-level OS directory that must never be recycled.
+ */
+static int ds_is_protected_win_path_u16(const uint16_t *path) {
+    if (!path || !path[0]) return 1;
+
+    const uint16_t *p = path;
+    size_t len = 0;
+    while (p[len]) len++;
+
+    /* Strip \\?\UNC\ or \\?\ extended-length prefix */
+    if (len >= 8 && p[0] == '\\' && p[1] == '\\' && p[2] == '?' && p[3] == '\\' &&
+        ds_ascii_lower16(p[4]) == 'u' && ds_ascii_lower16(p[5]) == 'n' &&
+        ds_ascii_lower16(p[6]) == 'c' && p[7] == '\\') {
+        /* UNC path: \\server\share or \\server\share\... */
+        p += 8;
+        len -= 8;
+        while (len > 0 && (p[len - 1] == '\\' || p[len - 1] == '/')) len--;
+        /* Protect \\server and \\server\share (fewer than 2 separators after UNC\) */
+        int seps = 0;
+        for (size_t i = 0; i < len; i++) {
+            if (p[i] == '\\' || p[i] == '/') seps++;
+        }
+        return seps < 2 ? 1 : 0;
+    }
+    if (len >= 4 && p[0] == '\\' && p[1] == '\\' && p[2] == '?' && p[3] == '\\') {
+        p += 4;
+        len -= 4;
+    }
+
+    /* Strip trailing slashes */
+    while (len > 0 && (p[len - 1] == '\\' || p[len - 1] == '/')) len--;
+    if (len == 0) return 1;
+
+    /* Standard UNC path \\server or \\server\share */
+    if (len >= 2 && p[0] == '\\' && p[1] == '\\') {
+        int seps = 0;
+        for (size_t i = 2; i < len; i++) {
+            if (p[i] == '\\' || p[i] == '/') seps++;
+        }
+        return seps < 2 ? 1 : 0;
+    }
+
+    /* Drive root: "C:" */
+    if (len <= 2 && p[1] == ':') return 1;
+
+    /* Check top-level directory immediately under X:\ */
+    if (len > 3 && p[1] == ':' && (p[2] == '\\' || p[2] == '/')) {
+        const uint16_t *sub = p + 3;
+        size_t sub_len = len - 3;
+        /* Only top-level folder under drive root (no deeper separator) */
+        int has_sep = 0;
+        for (size_t i = 0; i < sub_len; i++) {
+            if (sub[i] == '\\' || sub[i] == '/') { has_sep = 1; break; }
+        }
+        if (!has_sep) {
+            static const char *const PROTECTED[] = {
+                "windows",
+                "program files",
+                "program files (x86)",
+                "users",
+                "system volume information",
+                "programdata",
+                "$recycle.bin",
+                "recovery",
+                "boot",
+                "perflogs"
+            };
+            for (size_t k = 0; k < sizeof(PROTECTED) / sizeof(PROTECTED[0]); k++) {
+                if (ds_ieq_u16_ascii(sub, sub_len, PROTECTED[k])) return 1;
+            }
+        }
+    }
+    return 0;
+}
 
 /* Pure-C trig approximations (zero libm/CRT dependency, accurate to <1e-6 rad). */
 static double ds_sin(double x) {
@@ -224,34 +442,27 @@ static int ds_layout_treemap(
     return out_n;
 }
 
-/* Iterative multi-ring radial sunburst layout (zero recursion, bounded output). */
-static int ds_layout_sunburst(
+/* Iterative multi-ring radial sunburst layout using caller-supplied scratch stack (zero large stack arrays). */
+static int ds_layout_sunburst_with_scratch(
     const DsNode *nodes,
     int32_t root_idx,
     int max_rings,
     double min_angle_rad,
     DsArc *out_arcs,
-    int max_arcs
+    int max_arcs,
+    DsSunburstFrame *stack,
+    int stack_cap
 ) {
-    if (root_idx < 0 || max_rings <= 0 || max_arcs <= 0) return 0;
+    if (!nodes || root_idx < 0 || max_rings <= 0 || max_arcs <= 0 || !stack || stack_cap <= 0) return 0;
     uint64_t root_size = nodes[root_idx].size;
     if (root_size == 0) return 0;
 
-    typedef struct {
-        int32_t node_idx;
-        int32_t depth;
-        double a0;
-        double a1;
-        uint8_t branch;
-    } Frame;
-
-    Frame stack[256];
     int sp = 0;
-    stack[sp++] = (Frame){ root_idx, 0, 0.0, DS_TWO_PI, 0 };
+    stack[sp++] = (DsSunburstFrame){ root_idx, 0, 0.0, DS_TWO_PI, 0 };
     int out_n = 0;
 
     while (sp > 0 && out_n < max_arcs) {
-        Frame f = stack[--sp];
+        DsSunburstFrame f = stack[--sp];
         if (f.depth >= max_rings) continue;
 
         uint64_t parent_size = nodes[f.node_idx].size;
@@ -285,8 +496,8 @@ static int ds_layout_sunburst(
                 out_n++;
             }
 
-            if (cn->is_dir && f.depth + 1 < max_rings && sp < 256) {
-                stack[sp++] = (Frame){ cid, f.depth + 1, cur, next_a, br };
+            if (cn->is_dir && f.depth + 1 < max_rings && sp < stack_cap) {
+                stack[sp++] = (DsSunburstFrame){ cid, f.depth + 1, cur, next_a, br };
             }
             cur = next_a;
             child_ord++;
@@ -382,6 +593,27 @@ static void ds_format_bytes_ascii(uint64_t bytes, char *out, int cap) {
     if (pos < cap - 1) out[pos++] = ' ';
     const char *un = units[u];
     while (*un && pos < cap - 1) out[pos++] = *un++;
+    out[pos] = '\0';
+}
+
+/* Formats unsigned 32-bit count with comma grouping (e.g., "12,345") without CRT. */
+static void ds_format_u32_ascii(uint32_t val, char *out, int cap) {
+    if (cap < 2) return;
+    char rev[20];
+    int rn = 0;
+    int digits = 0;
+    if (val == 0) {
+        rev[rn++] = '0';
+    } else {
+        while (val > 0 && rn < 19) {
+            if (digits > 0 && (digits % 3) == 0 && rn < 19) rev[rn++] = ',';
+            rev[rn++] = (char)('0' + (val % 10u));
+            val /= 10u;
+            digits++;
+        }
+    }
+    int pos = 0;
+    for (int i = rn - 1; i >= 0 && pos < cap - 1; i--) out[pos++] = rev[i];
     out[pos] = '\0';
 }
 

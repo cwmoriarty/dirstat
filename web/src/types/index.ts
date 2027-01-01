@@ -89,7 +89,11 @@ export interface ProductProfile {
   daemon_features: boolean;
   default_port: number;
   bloat_categories: BloatCategorySpec[];
+  initial_path?: string;
+  full_disk_access?: boolean;
 }
+
+export type SizeMetric = 'logical' | 'allocated';
 
 export type CollectorAction = 'trash' | 'delete';
 
@@ -413,6 +417,7 @@ export interface RemediationOp {
 
 export interface RemediationRequest {
   action: RemediationAction;
+  mode?: DedupeMode;
   dry_run: boolean;
   confirm_permanent: boolean;
   create_recycle_if_missing: boolean;

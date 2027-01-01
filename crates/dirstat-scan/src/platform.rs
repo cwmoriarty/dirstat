@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 #[cfg(unix)]
 use std::ffi::CString;
@@ -5,6 +6,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(target_os = "macos")]
 use std::ffi::CStr;
@@ -304,7 +306,28 @@ fn reject_network_mount_from_proc_mounts(
     Ok(())
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn is_windows_unc_path_str(s: &str) -> bool {
+    if s.starts_with(r"\\?\UNC\") || s.starts_with(r"\\?\unc\") {
+        return true;
+    }
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(s);
+    let norm = stripped.replace('/', "\\");
+    norm.starts_with(r"\\")
+}
+
 pub fn ensure_local_db_dir(dir: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let raw_str = dir.to_string_lossy();
+        if is_windows_unc_path_str(&raw_str) {
+            return Err(format!(
+                "refusing to place SQLite database on UNC network path at {}",
+                dir.display()
+            ));
+        }
+    }
+
     let target = existing_stat_target(dir)?;
 
     #[cfg(target_os = "linux")]
@@ -350,7 +373,55 @@ pub fn ensure_local_db_dir(dir: &Path) -> Result<(), String> {
         Ok(())
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumePathNameW};
+        const DRIVE_REMOTE: u32 = 4;
+
+        let canonical = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+        let canon_str = canonical.to_string_lossy();
+        if is_windows_unc_path_str(&canon_str) {
+            return Err(format!(
+                "refusing to place SQLite database on UNC network path at {}",
+                dir.display()
+            ));
+        }
+
+        let probe_path = strip_extended_win_path(&canonical);
+        let mut wide: Vec<u16> = probe_path.as_os_str().encode_wide().collect();
+        wide.push(0);
+        let mut vol_buf = vec![0u16; 260];
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `vol_buf` is valid writable storage.
+        let ok = unsafe {
+            GetVolumePathNameW(wide.as_ptr(), vol_buf.as_mut_ptr(), vol_buf.len() as u32)
+        };
+        let root_wide = if ok != 0 {
+            let n = vol_buf.iter().position(|&c| c == 0).unwrap_or(0);
+            let mut v = vol_buf[..n].to_vec();
+            v.push(0);
+            v
+        } else {
+            let s = probe_path.to_string_lossy();
+            let b = s.as_bytes();
+            if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                vec![u16::from(b[0]), u16::from(b':'), u16::from(b'\\'), 0]
+            } else {
+                return Ok(());
+            }
+        };
+        // SAFETY: `root_wide` is NUL-terminated UTF-16.
+        let dtype = unsafe { GetDriveTypeW(root_wide.as_ptr()) };
+        if dtype == DRIVE_REMOTE {
+            return Err(format!(
+                "refusing to place SQLite database on remote network drive at {}",
+                dir.display()
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = target;
         Ok(())
@@ -419,6 +490,28 @@ fn sysfs_block_is_rotational(block_dir: &Path) -> bool {
     false
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_getfsstat() -> Vec<libc::statfs> {
+    // SAFETY: passing null buffer with size 0 queries the active mount count without blocking.
+    let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+    if count <= 0 {
+        return Vec::new();
+    }
+    let cap = (count as usize).saturating_add(8);
+    let mut entries: Vec<libc::statfs> = vec![unsafe { std::mem::zeroed::<libc::statfs>() }; cap];
+    let buf_bytes = cap.saturating_mul(std::mem::size_of::<libc::statfs>());
+    let Ok(buf_len) = libc::c_int::try_from(buf_bytes) else {
+        return Vec::new();
+    };
+    // SAFETY: `entries` is valid writable storage of `buf_len` bytes.
+    let got = unsafe { libc::getfsstat(entries.as_mut_ptr(), buf_len, libc::MNT_NOWAIT) };
+    if got <= 0 {
+        return Vec::new();
+    }
+    entries.truncate((got as usize).min(cap));
+    entries
+}
+
 #[cfg(target_os = "linux")]
 fn real_mount_points() -> HashSet<PathBuf> {
     match std::fs::read_to_string("/proc/mounts") {
@@ -427,7 +520,26 @@ fn real_mount_points() -> HashSet<PathBuf> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn real_mount_points() -> HashSet<PathBuf> {
+    use std::ffi::OsStr;
+    let entries = macos_getfsstat();
+    let mut out = HashSet::with_capacity(entries.len().max(1));
+    for st in entries {
+        // SAFETY: `f_mntonname` is a NUL-terminated C string populated by `getfsstat`.
+        let cstr = unsafe { CStr::from_ptr(st.f_mntonname.as_ptr()) };
+        let bytes = cstr.to_bytes();
+        if !bytes.is_empty() {
+            out.insert(PathBuf::from(OsStr::from_bytes(bytes)));
+        }
+    }
+    if out.is_empty() {
+        out.insert(PathBuf::from("/"));
+    }
+    out
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn real_mount_points() -> HashSet<PathBuf> {
     HashSet::from([PathBuf::from("/")])
 }
@@ -500,7 +612,153 @@ fn real_pool_for_dev(dev: u64, path: &Path) -> PoolInfo {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+fn real_pool_for_dev(dev: u64, path: &Path) -> PoolInfo {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetVolumeInformationW, GetVolumePathNameW,
+        OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+    const STORAGE_DEVICE_SEEK_PENALTY_PROPERTY: u32 = 7;
+    const PROPERTY_STANDARD_QUERY: u32 = 0;
+
+    #[repr(C)]
+    struct StoragePropertyQuery {
+        property_id: u32,
+        query_type: u32,
+        additional_parameters: [u8; 1],
+    }
+
+    #[repr(C)]
+    struct DeviceSeekPenaltyDescriptor {
+        version: u32,
+        size: u32,
+        incurs_seek_penalty: u8,
+    }
+
+    let clean = strip_extended_win_path(path);
+    let mut wide: Vec<u16> = clean.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let mut vol_buf = vec![0u16; 260];
+    // SAFETY: valid NUL-terminated UTF-16 input and writable buffer.
+    let ok_vol =
+        unsafe { GetVolumePathNameW(wide.as_ptr(), vol_buf.as_mut_ptr(), vol_buf.len() as u32) };
+    let mount_path = if ok_vol != 0 {
+        let n = vol_buf.iter().position(|&c| c == 0).unwrap_or(0);
+        OsString::from_wide(&vol_buf[..n])
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        let s = clean.to_string_lossy();
+        let b = s.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            format!("{}:\\", b[0] as char)
+        } else {
+            "\\".to_string()
+        }
+    };
+
+    let mut root_wide: Vec<u16> = OsString::from(&mount_path).encode_wide().collect();
+    root_wide.push(0);
+    let mut serial: u32 = 0;
+    let mut fs_buf = vec![0u16; 64];
+    // SAFETY: valid buffers passed to GetVolumeInformationW.
+    let ok_info = unsafe {
+        GetVolumeInformationW(
+            root_wide.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            &mut serial,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            fs_buf.as_mut_ptr(),
+            fs_buf.len() as u32,
+        )
+    };
+    let fs_type = if ok_info != 0 {
+        let n = fs_buf.iter().position(|&c| c == 0).unwrap_or(0);
+        let s = OsString::from_wide(&fs_buf[..n])
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        if s.is_empty() {
+            "unknown".to_string()
+        } else {
+            s
+        }
+    } else {
+        "unknown".to_string()
+    };
+
+    let pool_id = if serial != 0 { u64::from(serial) } else { dev };
+
+    let mut is_rotational = false;
+    let mb = mount_path.as_bytes();
+    if mb.len() >= 2 && mb[0].is_ascii_alphabetic() && mb[1] == b':' {
+        let dev_path = format!(r"\\.\{}:", mb[0] as char);
+        let mut dev_wide: Vec<u16> = OsString::from(&dev_path).encode_wide().collect();
+        dev_wide.push(0);
+        // SAFETY: desired access 0 queries storage property metadata without admin privileges.
+        let handle = unsafe {
+            CreateFileW(
+                dev_wide.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle != INVALID_HANDLE_VALUE {
+            let query = StoragePropertyQuery {
+                property_id: STORAGE_DEVICE_SEEK_PENALTY_PROPERTY,
+                query_type: PROPERTY_STANDARD_QUERY,
+                additional_parameters: [0],
+            };
+            let mut desc = DeviceSeekPenaltyDescriptor {
+                version: 0,
+                size: 0,
+                incurs_seek_penalty: 0,
+            };
+            let mut returned: u32 = 0;
+            // SAFETY: valid device handle and properly sized `#[repr(C)]` buffers.
+            let io_ok = unsafe {
+                DeviceIoControl(
+                    handle,
+                    IOCTL_STORAGE_QUERY_PROPERTY,
+                    (&query as *const StoragePropertyQuery).cast(),
+                    std::mem::size_of::<StoragePropertyQuery>() as u32,
+                    (&mut desc as *mut DeviceSeekPenaltyDescriptor).cast(),
+                    std::mem::size_of::<DeviceSeekPenaltyDescriptor>() as u32,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            // SAFETY: closing owned handle returned by `CreateFileW`.
+            unsafe {
+                CloseHandle(handle);
+            }
+            if io_ok != 0 && returned as usize >= std::mem::size_of::<DeviceSeekPenaltyDescriptor>()
+            {
+                is_rotational = desc.incurs_seek_penalty != 0;
+            }
+        }
+    }
+
+    PoolInfo {
+        id: pool_id,
+        mount_path,
+        fs_type,
+        is_rotational,
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn real_pool_for_dev(dev: u64, _path: &Path) -> PoolInfo {
     PoolInfo {
         id: dev,
@@ -756,42 +1014,283 @@ fn real_first_lba(_path: &Path, _logical_size: u64) -> io::Result<u64> {
     Ok(0)
 }
 
-/// Opens `path` as a regular file without following symlinks (`O_NOFOLLOW` on Unix)
-/// and verifies the opened file descriptor is a regular file via `fstat`.
-pub fn open_regular_nofollow(path: &Path, write: bool) -> io::Result<(File, fs::Metadata)> {
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(write);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = opts.open(path)?;
-    let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("path is not a regular file: {}", path.display()),
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        let fd = file.as_raw_fd();
-        // SAFETY: `fd` is a valid open file descriptor owned by `file`.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if flags < 0 {
-            return Err(io::Error::last_os_error());
+/// Returns `true` if a Windows NTFS reparse tag represents a link/junction/exec-alias
+/// that must NOT be traversed or opened as a regular file.
+/// Allows cloud placeholder/hydrated tags (`0x9000_xxxx`), WOF (`0x8000_0017`), and NTFS dedup (`0x8000_0013`).
+pub fn is_windows_link_reparse_tag(tag: u32) -> bool {
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+    const IO_REPARSE_TAG_LX_SYMLINK: u32 = 0xA000_001D;
+    const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000_001B;
+
+    matches!(
+        tag,
+        IO_REPARSE_TAG_SYMLINK
+            | IO_REPARSE_TAG_MOUNT_POINT
+            | IO_REPARSE_TAG_LX_SYMLINK
+            | IO_REPARSE_TAG_APPEXECLINK
+    )
+}
+
+#[cfg(windows)]
+fn query_windows_reparse_tag(path: &Path) -> Option<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FileAttributeTagInfo, FindClose, FindFirstFileW, GetFileInformationByHandleEx,
+        OPEN_EXISTING, WIN32_FIND_DATAW,
+    };
+
+    let ext = to_extended_win_path(path);
+    let trimmed_str = ext.to_string_lossy();
+    let find_str = if trimmed_str.len() > 3 && trimmed_str.ends_with('\\') {
+        trimmed_str.trim_end_matches('\\')
+    } else {
+        trimmed_str.as_ref()
+    };
+    let mut wide_find: Vec<u16> = std::ffi::OsStr::new(find_str).encode_wide().collect();
+    wide_find.push(0);
+    let mut find_data = std::mem::MaybeUninit::<WIN32_FIND_DATAW>::zeroed();
+    // SAFETY: `wide_find` is NUL-terminated UTF-16 and `find_data` is writable storage.
+    let fhandle = unsafe { FindFirstFileW(wide_find.as_ptr(), find_data.as_mut_ptr()) };
+    if fhandle != INVALID_HANDLE_VALUE {
+        // SAFETY: `FindFirstFileW` succeeded.
+        let data = unsafe { find_data.assume_init() };
+        // SAFETY: closing owned search handle.
+        unsafe {
+            FindClose(fhandle);
         }
-        if (flags & libc::O_NONBLOCK) != 0 {
-            // SAFETY: `fd` is a valid open file descriptor and clearing `O_NONBLOCK` restores standard blocking I/O on the verified regular file.
-            let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) };
-            if rc < 0 {
+        if data.dwReserved0 != 0 {
+            return Some(data.dwReserved0);
+        }
+    }
+
+    let mut wide: Vec<u16> = ext.as_os_str().encode_wide().collect();
+    wide.push(0);
+    // SAFETY: metadata-only open with `FILE_FLAG_OPEN_REPARSE_POINT` does not follow links or hydrate cloud files.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut tag_info = std::mem::MaybeUninit::<FILE_ATTRIBUTE_TAG_INFO>::zeroed();
+    // SAFETY: `handle` is valid and `tag_info` matches `FileAttributeTagInfo`.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileAttributeTagInfo,
+            tag_info.as_mut_ptr().cast(),
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    };
+    // SAFETY: closing owned handle.
+    unsafe {
+        CloseHandle(handle);
+    }
+    if ok == 0 {
+        return None;
+    }
+    // SAFETY: `GetFileInformationByHandleEx` succeeded.
+    let info = unsafe { tag_info.assume_init() };
+    Some(info.ReparseTag)
+}
+
+/// Returns `true` on Windows when `path` is a symlink, junction/mount-point, LX symlink,
+/// or AppExecLink reparse point. Returns `false` for OneDrive cloud files, WOF compressed files,
+/// NTFS dedup files, regular files, and on non-Windows OSes.
+pub fn is_windows_link_reparse_point(path: &Path, meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+            return false;
+        }
+        match query_windows_reparse_tag(path) {
+            Some(tag) => is_windows_link_reparse_tag(tag),
+            None => true,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path, meta);
+        false
+    }
+}
+
+/// Opens `path` as a regular file without following symlinks (`O_NOFOLLOW` on Unix,
+/// `FILE_FLAG_OPEN_REPARSE_POINT` inspection on Windows) and verifies the opened descriptor
+/// is a regular non-cloud-placeholder file.
+pub fn open_regular_nofollow(path: &Path, write: bool) -> io::Result<(File, fs::Metadata)> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY,
+            FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+            FILE_FLAG_OPEN_REPARSE_POINT, FileAttributeTagInfo, GetFileInformationByHandle,
+            GetFileInformationByHandleEx,
+        };
+        const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+        const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+        const CLOUD_MASK: u32 = FILE_ATTRIBUTE_OFFLINE
+            | FILE_ATTRIBUTE_RECALL_ON_OPEN
+            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+
+        let inspect_handle = |file: &File| -> io::Result<(u32, u32, u64, u64)> {
+            let h = file.as_raw_handle();
+            let mut tag_info = std::mem::MaybeUninit::<FILE_ATTRIBUTE_TAG_INFO>::zeroed();
+            // SAFETY: `h` is a valid open handle owned by `file`.
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    h,
+                    FileAttributeTagInfo,
+                    tag_info.as_mut_ptr().cast(),
+                    std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+                )
+            };
+            if ok == 0 {
                 return Err(io::Error::last_os_error());
             }
+            // SAFETY: `GetFileInformationByHandleEx` succeeded.
+            let ti = unsafe { tag_info.assume_init() };
+            let mut bhfi = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
+            // SAFETY: `h` is valid and `bhfi` is writable storage.
+            let ok_info = unsafe { GetFileInformationByHandle(h, bhfi.as_mut_ptr()) };
+            let (dev, ino) = if ok_info != 0 {
+                // SAFETY: `GetFileInformationByHandle` succeeded.
+                let info = unsafe { bhfi.assume_init() };
+                (
+                    u64::from(info.dwVolumeSerialNumber),
+                    (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+                )
+            } else {
+                (0, 0)
+            };
+            Ok((ti.FileAttributes, ti.ReparseTag, dev, ino))
+        };
+
+        let open_path = to_extended_win_path(path);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(write)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&open_path)?;
+        let (attrs, tag, dev, ino) = inspect_handle(&file)?;
+        if (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE)) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("path is not a regular file: {}", path.display()),
+            ));
         }
+        if (attrs & CLOUD_MASK) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to open offline cloud placeholder: {}",
+                    path.display()
+                ),
+            ));
+        }
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            if is_windows_link_reparse_tag(tag) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to follow Windows reparse link: {}",
+                        path.display()
+                    ),
+                ));
+            }
+            // Non-link reparse point (WOF compressed, NTFS dedup, or hydrated Cloud Files):
+            // re-open normally so filesystem filters serve real content, then re-verify identity.
+            drop(file);
+            let real_file = OpenOptions::new()
+                .read(true)
+                .write(write)
+                .open(&open_path)?;
+            let (attrs2, tag2, dev2, ino2) = inspect_handle(&real_file)?;
+            if (attrs2 & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE | CLOUD_MASK)) != 0
+                || ((attrs2 & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                    && is_windows_link_reparse_tag(tag2))
+                || (ino != 0 && (dev2 != dev || ino2 != ino))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "file changed or became unsafe reparse point: {}",
+                        path.display()
+                    ),
+                ));
+            }
+            let meta = real_file.metadata()?;
+            if !meta.file_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("path is not a regular file: {}", path.display()),
+                ));
+            }
+            return Ok((real_file, meta));
+        }
+
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("path is not a regular file: {}", path.display()),
+            ));
+        }
+        Ok((file, meta))
     }
-    Ok((file, meta))
+
+    #[cfg(not(windows))]
+    {
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(write);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = opts.open(path)?;
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("path is not a regular file: {}", path.display()),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let fd = file.as_raw_fd();
+            // SAFETY: `fd` is a valid open file descriptor owned by `file`.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if (flags & libc::O_NONBLOCK) != 0 {
+                // SAFETY: `fd` is a valid open file descriptor and clearing `O_NONBLOCK` restores standard blocking I/O on the verified regular file.
+                let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) };
+                if rc < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+        }
+        Ok((file, meta))
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -900,8 +1399,15 @@ fn real_dedupe_extents(_keeper: &Path, _target: &Path, _len: u64) -> io::Result<
     ))
 }
 
+#[cfg(target_os = "linux")]
+fn has_linux_graphical_display() -> bool {
+    std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+}
+
 /// Reveals `path` in the native OS file manager (`open -R` on macOS FinderStat,
-/// `xdg-open` on Linux LinDirStat). Refuses symlinks and unsupported products.
+/// `xdg-open` on Linux LinDirStat, `explorer.exe /select,"<path>"` on Windows DirStat).
+/// Refuses symlinks and unsupported products, and spawns non-blocking so HTTP handlers never stall.
 pub fn reveal_in_file_manager(product: crate::product::ProductKind, path: &Path) -> io::Result<()> {
     use std::process::{Command, Stdio};
 
@@ -917,8 +1423,8 @@ pub fn reveal_in_file_manager(product: crate::product::ProductKind, path: &Path)
             "reveal requires an absolute non-option path",
         ));
     }
-    let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() {
+    let meta = fs::symlink_metadata(to_extended_win_path(path))?;
+    if meta.file_type().is_symlink() || is_windows_link_reparse_point(path, &meta) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "refusing to reveal symlink target",
@@ -929,18 +1435,17 @@ pub fn reveal_in_file_manager(product: crate::product::ProductKind, path: &Path)
         crate::product::ProductKind::FinderStat => {
             #[cfg(target_os = "macos")]
             {
-                let status = Command::new("/usr/bin/open")
+                let mut child = Command::new("/usr/bin/open")
                     .arg("-R")
                     .arg(path)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .status()?;
-                if status.success() {
-                    Ok(())
-                } else {
-                    Err(io::Error::other(format!("open -R exited with {status}")))
-                }
+                    .spawn()?;
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                Ok(())
             }
             #[cfg(not(target_os = "macos"))]
             {
@@ -954,22 +1459,27 @@ pub fn reveal_in_file_manager(product: crate::product::ProductKind, path: &Path)
         crate::product::ProductKind::LinDirStat => {
             #[cfg(target_os = "linux")]
             {
+                if !has_linux_graphical_display() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "no graphical display available (DISPLAY/WAYLAND_DISPLAY not set)",
+                    ));
+                }
                 let target_dir = if meta.is_dir() {
                     path
                 } else {
                     path.parent().unwrap_or(path)
                 };
-                let status = Command::new("xdg-open")
+                let mut child = Command::new("xdg-open")
                     .arg(target_dir)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .status()?;
-                if status.success() {
-                    Ok(())
-                } else {
-                    Err(io::Error::other(format!("xdg-open exited with {status}")))
-                }
+                    .spawn()?;
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                Ok(())
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -983,16 +1493,25 @@ pub fn reveal_in_file_manager(product: crate::product::ProductKind, path: &Path)
         crate::product::ProductKind::DirStat => {
             #[cfg(windows)]
             {
-                let mut arg = std::ffi::OsString::from("/select,");
-                arg.push(path.as_os_str());
-                let status = Command::new("explorer.exe")
-                    .arg(arg)
+                use std::os::windows::process::CommandExt;
+                let clean = strip_extended_win_path(path);
+                let clean_str = clean.to_string_lossy();
+                if clean_str.contains('"') {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid quote in Windows path",
+                    ));
+                }
+                let raw = format!("/select,\"{clean_str}\"");
+                let mut child = Command::new("explorer.exe")
+                    .raw_arg(raw)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .status()?;
-                // explorer.exe often returns exit code 1 even on success.
-                let _ = status;
+                    .spawn()?;
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
                 Ok(())
             }
             #[cfg(not(windows))]
@@ -1011,10 +1530,28 @@ pub fn reveal_in_file_manager(product: crate::product::ProductKind, path: &Path)
     }
 }
 
+static PICKER_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct PickerSingleFlightGuard;
+
+impl Drop for PickerSingleFlightGuard {
+    fn drop(&mut self) {
+        PICKER_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
 /// Opens a native OS folder chooser dialog and returns the selected directory path,
-/// or `Ok(None)` when the user cancels.
+/// or `Ok(None)` when the user cancels or another picker dialog is already open.
 pub fn pick_folder_native(product: crate::product::ProductKind) -> io::Result<Option<PathBuf>> {
     use std::process::{Command, Stdio};
+
+    if PICKER_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Ok(None);
+    }
+    let _single_flight = PickerSingleFlightGuard;
 
     match product {
         crate::product::ProductKind::FinderStat => {
@@ -1022,6 +1559,8 @@ pub fn pick_folder_native(product: crate::product::ProductKind) -> io::Result<Op
             {
                 let out = Command::new("/usr/bin/osascript")
                     .args([
+                        "-e",
+                        "activate",
                         "-e",
                         "try",
                         "-e",
@@ -1063,34 +1602,67 @@ pub fn pick_folder_native(product: crate::product::ProductKind) -> io::Result<Op
         crate::product::ProductKind::LinDirStat => {
             #[cfg(target_os = "linux")]
             {
-                let zenity = Command::new("zenity")
-                    .args([
-                        "--file-selection",
-                        "--directory",
-                        "--title=Choose a folder to scan",
-                    ])
-                    .stdin(Stdio::null())
-                    .output();
-                if let Ok(out) = zenity {
-                    if out.status.success() {
-                        let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                        return Ok((!raw.is_empty()).then(|| PathBuf::from(raw)));
-                    }
-                    if out.status.code() == Some(1) {
-                        return Ok(None);
-                    }
+                if !has_linux_graphical_display() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "no graphical display available (DISPLAY/WAYLAND_DISPLAY not set)",
+                    ));
                 }
-                let kdialog = Command::new("kdialog")
-                    .args(["--getexistingdirectory", "."])
-                    .stdin(Stdio::null())
-                    .output();
-                if let Ok(out) = kdialog {
+                let run_kdialog = || -> Option<io::Result<Option<PathBuf>>> {
+                    let start_dir = std::env::var_os("HOME")
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_else(|| std::ffi::OsString::from("/"));
+                    let out = Command::new("kdialog")
+                        .arg("--getexistingdirectory")
+                        .arg(start_dir)
+                        .stdin(Stdio::null())
+                        .output()
+                        .ok()?;
                     if out.status.success() {
                         let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                        return Ok((!raw.is_empty()).then(|| PathBuf::from(raw)));
+                        return Some(Ok((!raw.is_empty()).then(|| PathBuf::from(raw))));
                     }
                     if out.status.code() == Some(1) {
-                        return Ok(None);
+                        return Some(Ok(None));
+                    }
+                    None
+                };
+                let run_zenity = || -> Option<io::Result<Option<PathBuf>>> {
+                    let out = Command::new("zenity")
+                        .args([
+                            "--file-selection",
+                            "--directory",
+                            "--title=Choose a folder to scan",
+                        ])
+                        .stdin(Stdio::null())
+                        .output()
+                        .ok()?;
+                    if out.status.success() {
+                        let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                        return Some(Ok((!raw.is_empty()).then(|| PathBuf::from(raw))));
+                    }
+                    if out.status.code() == Some(1) {
+                        return Some(Ok(None));
+                    }
+                    None
+                };
+
+                let prefer_kde = std::env::var("XDG_CURRENT_DESKTOP")
+                    .map(|v| v.to_ascii_lowercase().contains("kde"))
+                    .unwrap_or(false);
+                if prefer_kde {
+                    if let Some(res) = run_kdialog() {
+                        return res;
+                    }
+                    if let Some(res) = run_zenity() {
+                        return res;
+                    }
+                } else {
+                    if let Some(res) = run_zenity() {
+                        return res;
+                    }
+                    if let Some(res) = run_kdialog() {
+                        return res;
                     }
                 }
                 Err(io::Error::new(
@@ -1110,7 +1682,10 @@ pub fn pick_folder_native(product: crate::product::ProductKind) -> io::Result<Op
         crate::product::ProductKind::DirStat => {
             #[cfg(windows)]
             {
-                let ps_script = "Add-Type -AssemblyName System.Windows.Forms; \
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let ps_script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+                    Add-Type -AssemblyName System.Windows.Forms; \
                     $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
                     $d.Description = 'Choose a folder to scan'; \
                     if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { \
@@ -1118,6 +1693,7 @@ pub fn pick_folder_native(product: crate::product::ProductKind) -> io::Result<Op
                     }";
                 let out = Command::new("powershell.exe")
                     .args(["-NoProfile", "-STA", "-Command", ps_script])
+                    .creation_flags(CREATE_NO_WINDOW)
                     .stdin(Stdio::null())
                     .output()?;
                 if !out.status.success() {
@@ -1139,6 +1715,32 @@ pub fn pick_folder_native(product: crate::product::ProductKind) -> io::Result<Op
             io::ErrorKind::Unsupported,
             "Native folder picker is not available on SynDirStat",
         )),
+    }
+}
+
+/// Probes whether the current process has macOS Full Disk Access (`Some(true/false)` on macOS,
+/// `None` on non-macOS).
+pub fn has_macos_full_disk_access() -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            let safari = home.join("Library/Safari");
+            match fs::read_dir(&safari) {
+                Ok(_) => return Some(true),
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Some(false),
+                Err(_) => {}
+            }
+        }
+        let tcc_db = Path::new("/Library/Application Support/com.apple.TCC/TCC.db");
+        match File::open(tcc_db) {
+            Ok(_) => Some(true),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Some(false),
+            Err(_) => Some(false),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
     }
 }
 
@@ -1247,23 +1849,24 @@ pub fn is_cloud_sync_path(path: &Path) -> Option<&'static str> {
     None
 }
 
-/// Returns `(dev, ino)` uniquely identifying the underlying file on Unix (via `stat`)
+/// Returns `(dev, ino, nlink)` uniquely identifying the underlying file on Unix (via `stat`)
 /// and Windows NTFS/ReFS (via `GetFileInformationByHandle`). Returns `None` if the
 /// filesystem does not expose a stable non-zero file index (e.g. FAT32).
-pub fn file_dev_ino(path: &Path, meta: &fs::Metadata) -> Option<(u64, u64)> {
+pub fn file_dev_ino_nlink(path: &Path, meta: &fs::Metadata) -> Option<(u64, u64, u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let _ = path;
-        Some((meta.dev(), meta.ino()))
+        Some((meta.dev(), meta.ino(), meta.nlink()))
     }
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE,
-            FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING,
+            BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            GetFileInformationByHandle, OPEN_EXISTING,
         };
         let _ = meta;
         let ext = to_extended_win_path(path);
@@ -1277,7 +1880,7 @@ pub fn file_dev_ino(path: &Path, meta: &fs::Metadata) -> Option<(u64, u64)> {
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 std::ptr::null(),
                 OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
                 std::ptr::null_mut(),
             )
         };
@@ -1298,7 +1901,12 @@ pub fn file_dev_ino(path: &Path, meta: &fs::Metadata) -> Option<(u64, u64)> {
         let info = unsafe { info.assume_init() };
         let dev = u64::from(info.dwVolumeSerialNumber);
         let ino = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-        if ino == 0 { None } else { Some((dev, ino)) }
+        let nlink = u64::from(info.nNumberOfLinks.max(1));
+        if ino == 0 {
+            None
+        } else {
+            Some((dev, ino, nlink))
+        }
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -1307,20 +1915,83 @@ pub fn file_dev_ino(path: &Path, meta: &fs::Metadata) -> Option<(u64, u64)> {
     }
 }
 
-/// Prepends the Win32 extended-length path prefix (`\\?\` or `\\?\UNC\`) for long paths
-/// (>= 240 chars) on Windows so >260 character paths never fail. No-op on non-Windows.
+/// Returns `(dev, ino)` uniquely identifying the underlying file on Unix (via `stat`)
+/// and Windows NTFS/ReFS (via `GetFileInformationByHandle`). Returns `None` if the
+/// filesystem does not expose a stable non-zero file index (e.g. FAT32).
+pub fn file_dev_ino(path: &Path, meta: &fs::Metadata) -> Option<(u64, u64)> {
+    file_dev_ino_nlink(path, meta).map(|(dev, ino, _)| (dev, ino))
+}
+
+pub(crate) fn strip_extended_win_path_str(s: &str) -> Cow<'_, str> {
+    if let Some(rest) = s
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| s.strip_prefix(r"\\?\unc\"))
+    {
+        Cow::Owned(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        Cow::Borrowed(rest)
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
+/// Strips Win32 verbatim extended-length prefixes (`\\?\UNC\` -> `\\`, `\\?\` -> ``) on Windows.
+/// Safe no-op on non-Windows platforms.
+pub fn strip_extended_win_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        match strip_extended_win_path_str(&s) {
+            Cow::Borrowed(b) if b.len() == s.len() => path.to_path_buf(),
+            other => PathBuf::from(other.into_owned()),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn to_extended_win_path_str(s: &str) -> Option<String> {
+    if s.starts_with(r"\\?\") || s.starts_with(r"\\.\") {
+        return None;
+    }
+    let norm = s.replace('/', "\\");
+    if norm.starts_with(r"\\?\") || norm.starts_with(r"\\.\") {
+        return None;
+    }
+    let utf16_len = norm.encode_utf16().count();
+    let has_trailing_space_or_dot = norm.split('\\').any(|seg| {
+        !seg.is_empty() && seg != "." && seg != ".." && (seg.ends_with(' ') || seg.ends_with('.'))
+    });
+    if utf16_len < 200 && !has_trailing_space_or_dot {
+        return None;
+    }
+    if let Some(rest) = norm.strip_prefix(r"\\") {
+        return Some(format!(r"\\?\UNC\{rest}"));
+    }
+    let bytes = norm.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        if bytes.len() == 2 {
+            return Some(format!(r"\\?\{norm}\"));
+        }
+        if bytes[2] == b'\\' {
+            return Some(format!(r"\\?\{norm}"));
+        }
+    }
+    None
+}
+
+/// Prepends the Win32 extended-length path prefix (`\\?\` or `\\?\UNC\`) on Windows when
+/// UTF-16 length >= 200 or any path segment has a trailing space/dot, normalizing `/` -> `\`
+/// and never double-prefixing. No-op on non-Windows.
 pub fn to_extended_win_path(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         let s = path.to_string_lossy();
-        if s.starts_with(r"\\?\") || s.len() < 240 {
-            return path.to_path_buf();
-        }
-        if let Some(rest) = s.strip_prefix(r"\\") {
-            return PathBuf::from(format!(r"\\?\UNC\{rest}"));
-        }
-        if s.len() >= 2 && s.as_bytes()[1] == b':' {
-            return PathBuf::from(format!(r"\\?\{s}"));
+        if let Some(ext) = to_extended_win_path_str(&s) {
+            return PathBuf::from(ext);
         }
         path.to_path_buf()
     }
@@ -1592,5 +2263,85 @@ mod tests {
             is_cloud_sync_path(Path::new("/Users/a/Downloads/archive.zip")),
             None
         );
+    }
+
+    #[test]
+    fn strip_and_extend_win_path_helpers_handle_unc_long_and_trailing_space_dot() {
+        assert_eq!(
+            strip_extended_win_path_str(r"\\?\C:\Users\alice\file.txt"),
+            r"C:\Users\alice\file.txt"
+        );
+        assert_eq!(
+            strip_extended_win_path_str(r"\\?\UNC\nas\share\doc.pdf"),
+            r"\\nas\share\doc.pdf"
+        );
+        assert_eq!(
+            strip_extended_win_path_str("/volume1/media"),
+            "/volume1/media"
+        );
+
+        // Short normal path stays untouched.
+        assert_eq!(to_extended_win_path_str(r"C:\Users\alice\ok.txt"), None);
+        // Already prefixed never double-prefixes.
+        assert_eq!(to_extended_win_path_str(r"\\?\C:\Users\alice\ok.txt"), None);
+        // Long path (>= 200 UTF-16 units) normalizes `/` -> `\` and prefixes `\\?\`.
+        let long = format!("C:/{}", "a/".repeat(110));
+        let extended = to_extended_win_path_str(&long).unwrap();
+        assert!(extended.starts_with(r"\\?\C:\"));
+        assert!(!extended.contains('/'));
+        // Trailing space or dot segment triggers `\\?\` even when short.
+        assert_eq!(
+            to_extended_win_path_str(r"C:\Users\alice\folder \file.txt").as_deref(),
+            Some(r"\\?\C:\Users\alice\folder \file.txt")
+        );
+        assert_eq!(
+            to_extended_win_path_str("C:/Users/alice/trailing./file.txt").as_deref(),
+            Some(r"\\?\C:\Users\alice\trailing.\file.txt")
+        );
+        // Long UNC path uses `\\?\UNC\`.
+        let long_unc = format!(r"\\server\share\{}", "dir\\".repeat(60));
+        let ext_unc = to_extended_win_path_str(&long_unc).unwrap();
+        assert!(ext_unc.starts_with(r"\\?\UNC\server\share\"));
+
+        // UNC detection catches standard and verbatim UNC paths.
+        assert!(is_windows_unc_path_str(r"\\server\share\db"));
+        assert!(is_windows_unc_path_str(r"\\?\UNC\server\share\db"));
+        assert!(!is_windows_unc_path_str(r"C:\Users\alice\db"));
+    }
+
+    #[test]
+    fn windows_reparse_tag_classification_allows_cloud_wof_dedup_and_rejects_links() {
+        assert!(is_windows_link_reparse_tag(0xA000_000C)); // SYMLINK
+        assert!(is_windows_link_reparse_tag(0xA000_0003)); // MOUNT_POINT
+        assert!(is_windows_link_reparse_tag(0xA000_001D)); // LX_SYMLINK
+        assert!(is_windows_link_reparse_tag(0x8000_001B)); // APPEXECLINK
+
+        assert!(!is_windows_link_reparse_tag(0x9000_001A)); // CLOUD
+        assert!(!is_windows_link_reparse_tag(0x9000_101A)); // CLOUD_1
+        assert!(!is_windows_link_reparse_tag(0x8000_0017)); // WOF
+        assert!(!is_windows_link_reparse_tag(0x8000_0013)); // DEDUP
+    }
+
+    #[test]
+    fn file_dev_ino_nlink_and_macos_mount_points_and_fda_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("a.bin");
+        fs::write(&f, b"hello").unwrap();
+        let meta = fs::metadata(&f).unwrap();
+        let (dev, ino, nlink) = file_dev_ino_nlink(&f, &meta).unwrap();
+        assert!(ino != 0);
+        assert!(nlink >= 1);
+        assert_eq!(file_dev_ino(&f, &meta), Some((dev, ino)));
+
+        #[cfg(target_os = "macos")]
+        {
+            let mounts = real_mount_points();
+            assert!(mounts.contains(Path::new("/")));
+            assert!(has_macos_full_disk_access().is_some());
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(has_macos_full_disk_access(), None);
+        }
     }
 }

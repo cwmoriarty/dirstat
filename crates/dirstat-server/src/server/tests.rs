@@ -306,7 +306,7 @@ async fn scan_etag_bloat_history_compare_and_gzip() {
         .to_str()
         .unwrap()
         .to_string();
-    assert_eq!(etag, format!("W/\"{snap1_id}-2000\""));
+    assert_eq!(etag, format!("W/\"{snap1_id}-2000-auto\""));
 
     let req_304 = Request::builder()
         .method(Method::GET)
@@ -3086,4 +3086,606 @@ async fn collector_remediate_endpoint_dry_run_and_live_validation() {
     assert_eq!(st_live, StatusCode::OK);
     assert_eq!(body_live["succeeded"], 1);
     assert!(!target.exists());
+}
+
+#[tokio::test]
+async fn sse_streams_terminate_cleanly_on_graceful_shutdown() {
+    let dir = TempDir::new().unwrap();
+    let db_dir = dir.path().join("db");
+    fs::create_dir_all(&db_dir).unwrap();
+
+    let bound = crate::start_server(crate::ServerConfig {
+        product: ProductKind::FinderStat,
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        data_dir: db_dir,
+        web_dir: None,
+        initial_path: None,
+        launch_token: None,
+        allow_unauth_localhost: true,
+        daemon_features: false,
+    })
+    .await
+    .expect("start_server should bind ephemeral port");
+
+    let mut scan_sse = tokio::net::TcpStream::connect(bound.addr).await.unwrap();
+    scan_sse
+        .write_all(
+            format!(
+                "GET /api/scan/events HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\n\r\n",
+                bound.addr
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+
+    let mut dedupe_sse = tokio::net::TcpStream::connect(bound.addr).await.unwrap();
+    dedupe_sse
+        .write_all(
+            format!(
+                "GET /api/duplicates/events HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\n\r\n",
+                bound.addr
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+
+    // Confirm both SSE streams have delivered their initial event and are actively open.
+    let mut buf1 = [0u8; 1024];
+    let n1 = tokio::time::timeout(Duration::from_secs(2), scan_sse.read(&mut buf1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&buf1[..n1]).contains("200 OK"));
+
+    let mut buf2 = [0u8; 1024];
+    let n2 = tokio::time::timeout(Duration::from_secs(2), dedupe_sse.read(&mut buf2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&buf2[..n2]).contains("200 OK"));
+
+    // Trigger graceful shutdown while both SSE clients are still connected; must exit rapidly.
+    let start = std::time::Instant::now();
+    let _ = bound.shutdown_tx.send(());
+    let join_res = tokio::time::timeout(Duration::from_secs(1), bound.handle)
+        .await
+        .expect("server must not deadlock on open SSE streams");
+    join_res.unwrap().unwrap();
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "shutdown with open SSE streams took {:?}",
+        start.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn etag_includes_max_depth_and_tree_subtree_clamps_max_children_zero() {
+    let (dir, _state, router) = test_app();
+    let root = dir.path().join("depth_root");
+    fs::create_dir_all(root.join("a/b/c")).unwrap();
+    fs::write(root.join("a/b/c/deep.bin"), vec![1u8; 1024]).unwrap();
+    for i in 0..5 {
+        fs::write(root.join(format!("f{i}.txt")), vec![2u8; 64]).unwrap();
+    }
+
+    let (st, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/scan",
+        Some(json!({ "path": root })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    wait_for_scan_done(&router, None, None).await;
+
+    let (st2, hdr2, body2) = send_json(
+        &router,
+        Method::GET,
+        "/api/scan/latest?max_depth=2",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+    let snap_id = body2["id"].as_str().unwrap().to_string();
+    let etag2 = hdr2
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(etag2, format!("W/\"{snap_id}-2000-2\""));
+
+    // Sending max_depth=2 ETag to max_depth=10 must NOT return 304.
+    let (st10, hdr10, _) = send(
+        &router,
+        Request::builder()
+            .uri("/api/scan/latest?max_depth=10")
+            .header(header::HOST, "localhost:8742")
+            .header(header::IF_NONE_MATCH, etag2.as_str())
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st10, StatusCode::OK);
+    assert_eq!(
+        hdr10.get(header::ETAG).unwrap().to_str().unwrap(),
+        format!("W/\"{snap_id}-2000-10\"")
+    );
+
+    // Matching max_depth=2 ETag still returns 304 Not Modified.
+    let (st_304, _, _) = send(
+        &router,
+        Request::builder()
+            .uri("/api/scan/latest?max_depth=2")
+            .header(header::HOST, "localhost:8742")
+            .header(header::IF_NONE_MATCH, etag2.as_str())
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_304, StatusCode::NOT_MODIFIED);
+
+    // /api/tree?max_children=0 must clamp to 1 (1 real child + 1 aggregate), never unbounded.
+    let (st_tree, _, tree_body) =
+        send_json(&router, Method::GET, "/api/tree?max_children=0", None, None).await;
+    assert_eq!(st_tree, StatusCode::OK);
+    let children = tree_body["children"].as_array().unwrap();
+    assert_eq!(children.len(), 2, "clamped to 1 child + 1 aggregate");
+    assert_eq!(children[1]["is_aggregate"], true);
+
+    // Missing path in /api/tree returns 404.
+    let (st_missing, _, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/tree?path=/definitely/not/in/tree",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_missing, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn desktop_launch_token_is_single_use_port_scoped_and_does_not_trigger_login_screen() {
+    let dir = TempDir::new().unwrap();
+    let db = Arc::new(Database::new_unchecked_for_test(dir.path()).unwrap());
+    let scanner = Arc::new(Scanner::new(Arc::new(RealPlatform)));
+    let token = "0123456789abcdef0123456789abcdef".to_string();
+    let state = AppState::from_server_options(
+        db,
+        scanner,
+        None,
+        super::ServerStateOptions {
+            web_dir: None,
+            product: ProductKind::FinderStat,
+            launch_token: Some(token.clone()),
+            daemon_features: false,
+            allow_unauth_localhost: false,
+            initial_path: Some(dir.path().to_path_buf()),
+            bound_port: 43210,
+            version: "4.0.0".to_string(),
+        },
+    );
+    // Simulate a password previously configured in --serve mode.
+    state.auth.set_password("serve-secret-123").unwrap();
+    let router = build_router(Arc::clone(&state));
+
+    // First redemption succeeds with port-scoped cookie name.
+    let resp1 = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/?launch_token={token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::FOUND);
+    let set_cookie = resp1
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        set_cookie.starts_with("dirstat_desktop_session_43210="),
+        "desktop cookie must include bound port: {set_cookie}"
+    );
+    let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+    // Replay of the same launch_token MUST fail with 401.
+    let (st_replay, _, _) = send_json(
+        &router,
+        Method::GET,
+        &format!("/?launch_token={token}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_replay, StatusCode::UNAUTHORIZED);
+
+    // Desktop session cookie authenticates /api/auth/status AND /api/volumes even with a serve password set.
+    let (st_auth, _, auth_body) = send_json(
+        &router,
+        Method::GET,
+        "/api/auth/status",
+        None,
+        Some(&cookie_pair),
+    )
+    .await;
+    assert_eq!(st_auth, StatusCode::OK);
+    assert_eq!(auth_body["authenticated"], true);
+
+    let (st_prod, _, prod_body) = send_json(
+        &router,
+        Method::GET,
+        "/api/product",
+        None,
+        Some(&cookie_pair),
+    )
+    .await;
+    assert_eq!(st_prod, StatusCode::OK);
+    assert_eq!(
+        prod_body["initial_path"].as_str(),
+        Some(dir.path().to_string_lossy().as_ref())
+    );
+    #[cfg(target_os = "macos")]
+    assert!(prod_body["full_disk_access"].is_boolean());
+}
+
+#[tokio::test]
+async fn reverse_proxy_csrf_forwarded_host_and_secure_cookies() {
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+
+    let (_dir, state, router) = test_app();
+    state.auth.set_password("secret123").unwrap();
+
+    // Loopback reverse proxy with matching X-Forwarded-Host + X-Forwarded-Proto: https succeeds & gets Secure cookie.
+    let mut req_proxy = Request::builder()
+        .method(Method::POST)
+        .uri("/api/auth/login")
+        .header(header::HOST, "127.0.0.1:8742")
+        .header("x-forwarded-host", "nas.home.arpa")
+        .header("x-forwarded-proto", "https")
+        .header(header::ORIGIN, "https://nas.home.arpa")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"password":"secret123"}"#))
+        .unwrap();
+    req_proxy.extensions_mut().insert(ConnectInfo::<SocketAddr>(
+        "127.0.0.1:54321".parse().unwrap(),
+    ));
+    let (st_ok, hdr_ok, _) = send(&router, req_proxy).await;
+    assert_eq!(st_ok, StatusCode::OK);
+    let set_cookie = hdr_ok.get(header::SET_COOKIE).unwrap().to_str().unwrap();
+    assert!(
+        set_cookie.contains("; Secure"),
+        "X-Forwarded-Proto: https must emit Secure cookie: {set_cookie}"
+    );
+
+    // Non-loopback peer spoofing X-Forwarded-Host MUST be rejected with 403.
+    let mut req_spoof = Request::builder()
+        .method(Method::POST)
+        .uri("/api/auth/login")
+        .header(header::HOST, "192.168.1.10:8742")
+        .header("x-forwarded-host", "evil.example")
+        .header(header::ORIGIN, "https://evil.example")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"password":"secret123"}"#))
+        .unwrap();
+    req_spoof.extensions_mut().insert(ConnectInfo::<SocketAddr>(
+        "192.168.1.99:54321".parse().unwrap(),
+    ));
+    let (st_spoof, _, _) = send(&router, req_spoof).await;
+    assert_eq!(st_spoof, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn concurrent_login_attempts_enforce_lockout_and_scan_launch_is_serialized() {
+    use std::sync::atomic::Ordering;
+
+    let (dir, state, router) = test_app();
+    state.auth.set_password("secret123").unwrap();
+
+    // Fire 14 concurrent bad logins from the same IP; at most 8 may return 401, rest must be 429.
+    let mut handles = Vec::new();
+    for _ in 0..14 {
+        let r = router.clone();
+        handles.push(tokio::spawn(async move {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/login")
+                .header(header::HOST, "localhost:8742")
+                .header("x-real-ip", "203.0.113.7")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"password":"wrong"}"#))
+                .unwrap();
+            let (st, _, _) = send(&r, req).await;
+            st
+        }));
+    }
+    let mut unauthorized = 0usize;
+    let mut too_many = 0usize;
+    for h in handles {
+        match h.await.unwrap() {
+            StatusCode::UNAUTHORIZED => unauthorized += 1,
+            StatusCode::TOO_MANY_REQUESTS => too_many += 1,
+            other => panic!("unexpected status: {other}"),
+        }
+    }
+    assert!(
+        unauthorized <= 8,
+        "at most 8 concurrent attempts may pass lockout (got {unauthorized})"
+    );
+    assert!(
+        too_many >= 6,
+        "excess concurrent attempts must get 429 (got {too_many})"
+    );
+
+    // Disable password and verify atomic scan_launch_active rejects concurrent POST /api/scan with 409.
+    state.auth.set_password("").unwrap();
+    let scan_dir = dir.path().join("ser_scan");
+    fs::create_dir_all(&scan_dir).unwrap();
+    state.scan_launch_active.store(true, Ordering::Release);
+    let (st_conflict, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/scan",
+        Some(json!({ "path": scan_dir })),
+        None,
+    )
+    .await;
+    assert_eq!(st_conflict, StatusCode::CONFLICT);
+    let (st_status, _, status_body) =
+        send_json(&router, Method::GET, "/api/scan/status", None, None).await;
+    assert_eq!(st_status, StatusCode::OK);
+    assert_eq!(status_body["active"], true);
+    state.scan_launch_active.store(false, Ordering::Release);
+}
+
+#[tokio::test]
+async fn export_uses_product_id_filename_and_rank_keeps_modes_isolated() {
+    let dir = TempDir::new().unwrap();
+    let db = Arc::new(Database::new_unchecked_for_test(dir.path()).unwrap());
+    let scanner = Arc::new(Scanner::new(Arc::new(RealPlatform)));
+    let state = AppState::with_full_config(
+        db,
+        scanner,
+        None,
+        None,
+        Vec::new(),
+        false,
+        ProductKind::FinderStat,
+        None,
+        false,
+        "4.0.0",
+    );
+    let router = build_router(state);
+
+    let root = dir.path().join("multi_rank");
+    fs::create_dir_all(root.join("dir_a")).unwrap();
+    fs::create_dir_all(root.join("dir_b")).unwrap();
+    let payload = vec![0x61u8; 4096];
+    fs::write(root.join("dir_a/dup.bin"), &payload).unwrap();
+    fs::write(root.join("dir_b/dup.bin"), &payload).unwrap();
+    fs::write(root.join("dir_a/only_a.txt"), b"a").unwrap();
+    fs::write(root.join("dir_b/only_b.txt"), b"b").unwrap();
+
+    let png_a = make_test_png(128, 64);
+    let png_b = make_test_png(96, 48);
+    fs::write(root.join("dir_a/pic.png"), &png_a).unwrap();
+    fs::write(root.join("dir_b/pic_sm.png"), &png_b).unwrap();
+
+    let (st, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/scan",
+        Some(json!({ "path": root })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    wait_for_scan_done(&router, None, None).await;
+
+    // Export filename must use `finderstat_` instead of hardcoded `syndirstat_`.
+    let (st_exp, hdr_exp, _) = send(
+        &router,
+        Request::builder()
+            .uri("/api/export?format=csv")
+            .header(header::HOST, "localhost:8742")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_exp, StatusCode::OK);
+    let cd = hdr_exp
+        .get(header::CONTENT_DISPOSITION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        cd.contains("filename=\"finderstat_"),
+        "export filename should use product id: {cd}"
+    );
+
+    // Run exact dedupe, then image dedupe.
+    let (st_ex, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/duplicates",
+        Some(json!({ "mode": "exact", "min_size": 1024 })),
+        None,
+    )
+    .await;
+    assert_eq!(st_ex, StatusCode::OK);
+
+    let (st_im, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/duplicates",
+        Some(json!({
+            "mode": "image",
+            "image_params": { "hash_type": "p_hash", "similarity_pct": 90.0 }
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st_im, StatusCode::OK);
+
+    // Ranking exact mode must return exact report without clobbering image report.
+    let (st_rank_ex, _, ranked_ex) = send_json(
+        &router,
+        Method::POST,
+        "/api/duplicates/rank",
+        Some(json!({
+            "mode": "exact",
+            "preferred_roots": [root.join("dir_b").to_string_lossy()]
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st_rank_ex, StatusCode::OK);
+    assert_eq!(ranked_ex["mode"], "exact");
+    assert_eq!(ranked_ex["groups_count"], 1);
+
+    let (st_rank_im, _, ranked_im) = send_json(
+        &router,
+        Method::POST,
+        "/api/duplicates/rank",
+        Some(json!({
+            "mode": "image",
+            "preferred_roots": [root.join("dir_b").to_string_lossy()]
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st_rank_im, StatusCode::OK);
+    assert_eq!(ranked_im["mode"], "image");
+    assert_eq!(ranked_im["groups_count"], 1);
+}
+
+#[tokio::test]
+async fn start_server_formats_addr_in_use_and_supports_ipv6_bind() {
+    let dir = TempDir::new().unwrap();
+    let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let occupied_port = occupied.local_addr().unwrap().port();
+
+    let err = crate::start_server(crate::ServerConfig {
+        product: ProductKind::FinderStat,
+        host: "127.0.0.1".to_string(),
+        port: occupied_port,
+        data_dir: dir.path().join("db1"),
+        ..Default::default()
+    })
+    .await
+    .err()
+    .expect("binding occupied port must fail");
+    assert!(
+        err.contains("already in use") && err.contains("--port"),
+        "expected actionable AddrInUse error, got: {err}"
+    );
+    drop(occupied);
+
+    // IPv6 loopback bind test (skipped only if host has IPv6 disabled).
+    if TcpListener::bind("::1:0").await.is_ok() || TcpListener::bind(("::1", 0)).await.is_ok() {
+        let bound = crate::start_server(crate::ServerConfig {
+            product: ProductKind::FinderStat,
+            host: "::1".to_string(),
+            port: 0,
+            data_dir: dir.path().join("db_v6"),
+            ..Default::default()
+        })
+        .await
+        .expect("IPv6 ::1 binding should succeed");
+        assert!(bound.addr.is_ipv6());
+        let _ = bound.shutdown_tx.send(());
+        bound.handle.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn scan_save_error_surfaces_in_status_and_sse_and_csv_preserves_windows_paths() {
+    use dirstat_scan::models::BloatReport;
+
+    let (_dir, state, router) = test_app();
+
+    // Verify last_scan_save_error surfaces through both /api/scan/status and /api/scan/events.
+    *state
+        .last_scan_save_error
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) =
+        Some("Failed to save scan snapshot: disk full".into());
+
+    let (st, _, status_body) =
+        send_json(&router, Method::GET, "/api/scan/status", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        status_body["error"],
+        "Failed to save scan snapshot: disk full"
+    );
+
+    let sse_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/scan/events")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let frame = sse_resp
+        .into_body()
+        .frame()
+        .await
+        .expect("initial SSE frame")
+        .expect("valid frame");
+    let sse_text = String::from_utf8_lossy(frame.data_ref().unwrap());
+    assert!(sse_text.contains("Failed to save scan snapshot: disk full"));
+
+    // Verify write_csv_export preserves Windows backslash paths via join_display_path.
+    let raw_json = r#"{"name":"alice","is_dir":true,"size":42,"allocated":42,"mtime":0,"files":1,"dirs":0,"children":[{"name":"report.pdf","is_dir":false,"size":42,"allocated":42,"mtime":0}]}"#;
+    let mut gz_enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    std::io::Write::write_all(&mut gz_enc, raw_json.as_bytes()).unwrap();
+    let gz_bytes = gz_enc.finish().unwrap();
+    let parsed_tree = dirstat_scan::tree_json::read_tree_gzip(gz_bytes.as_slice()).unwrap();
+
+    let win_snap = ScanSnapshot {
+        id: "win-1".into(),
+        created_at: "2026-01-01T00:00:00Z".into(),
+        volume_path: r"C:\".into(),
+        root_path: r"C:\Users\alice".into(),
+        total_bytes: 42,
+        total_allocated: 42,
+        total_files: 1,
+        total_dirs: 0,
+        duration_secs: 0.1,
+        recycle_bytes: 0,
+        syno_meta_bytes: 0,
+        hardlink_saved_bytes: 0,
+        cloud_only_files: 0,
+        cloud_only_bytes: 0,
+        inaccessible_dirs: 0,
+        access_errors: Vec::new(),
+        extensions: Vec::new(),
+        volume_info: None,
+        btrfs_info: None,
+        bloat_report: BloatReport::default(),
+        tree: Arc::new(parsed_tree),
+    };
+    let mut csv_buf = Vec::new();
+    super::system::write_csv_export(&mut csv_buf, &win_snap).unwrap();
+    let csv_out = String::from_utf8(csv_buf).unwrap();
+    assert!(
+        csv_out.contains(r"C:\Users\alice\report.pdf"),
+        "CSV export must preserve Windows backslashes: {csv_out}"
+    );
 }

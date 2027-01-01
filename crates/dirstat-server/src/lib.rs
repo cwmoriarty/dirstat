@@ -15,11 +15,11 @@ use dirstat_scan::platform::RealPlatform;
 use dirstat_scan::product::ProductKind;
 use dirstat_scan::scanner::Scanner;
 use tokio::net::TcpListener;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::auth::AuthManager;
-use crate::server::{AppState, build_router};
+use crate::server::{AppState, ServerStateOptions, build_router};
 use crate::watcher::FsWatcher;
 
 #[derive(Debug, Clone)]
@@ -29,9 +29,26 @@ pub struct ServerConfig {
     pub port: u16,
     pub data_dir: PathBuf,
     pub web_dir: Option<PathBuf>,
+    pub initial_path: Option<PathBuf>,
     pub launch_token: Option<String>,
     pub allow_unauth_localhost: bool,
     pub daemon_features: bool,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            product: ProductKind::SynDirStat,
+            host: "127.0.0.1".to_string(),
+            port: 8742,
+            data_dir: PathBuf::from(".dirstat"),
+            web_dir: None,
+            initial_path: None,
+            launch_token: None,
+            allow_unauth_localhost: true,
+            daemon_features: false,
+        }
+    }
 }
 
 pub struct BoundServer {
@@ -98,45 +115,72 @@ pub async fn start_server(cfg: ServerConfig) -> Result<BoundServer, String> {
     })?);
     let scanner = Arc::new(Scanner::new(Arc::new(RealPlatform)));
 
+    // Bind BEFORE spawning watchers/schedulers so port errors fail fast and we know the bound port
+    // (needed for port-scoped desktop session cookie names).
+    let bind_host = cfg
+        .host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let listener = TcpListener::bind((bind_host, cfg.port))
+        .await
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AddrInUse {
+                format!(
+                    "Port {} is already in use; pass --port <other> to choose a different port",
+                    cfg.port
+                )
+            } else {
+                format!("failed to bind {}:{}: {e}", cfg.host, cfg.port)
+            }
+        })?;
+    let local_addr = listener
+        .local_addr()
+        .map_err(|e| format!("failed to query local_addr: {e}"))?;
+
     // Only run background filesystem watcher and cron scheduler in daemon / --serve mode.
     let watcher = if cfg.daemon_features {
-        let w = FsWatcher::start(Arc::clone(&db));
-        if let Ok(recent) = db.list_snapshots(8) {
-            for snap in recent {
-                w.watch_path(Path::new(&snap.root_path));
-            }
-        }
-        Some(w)
+        Some(FsWatcher::start(Arc::clone(&db)))
     } else {
         None
     };
 
+    // Register initial snapshot watches asynchronously AFTER binding so startup never blocks.
+    if let Some(ref w) = watcher {
+        let w_init = Arc::clone(w);
+        let db_init = Arc::clone(&db);
+        tokio::task::spawn_blocking(move || {
+            if let Ok(recent) = db_init.list_snapshots(8) {
+                for snap in recent {
+                    w_init.watch_path_if_within_limit(Path::new(&snap.root_path), snap.total_dirs);
+                }
+            }
+        });
+    }
+
     let version = env!("CARGO_PKG_VERSION").to_string();
 
-    let state = AppState::with_product_desktop_and_daemon(
+    let state = AppState::from_server_options(
         Arc::clone(&db),
         Arc::clone(&scanner),
         watcher,
-        cfg.web_dir,
-        cfg.product,
-        cfg.launch_token,
-        cfg.daemon_features,
-        version,
+        ServerStateOptions {
+            web_dir: cfg.web_dir,
+            product: cfg.product,
+            launch_token: cfg.launch_token,
+            daemon_features: cfg.daemon_features,
+            allow_unauth_localhost: cfg.allow_unauth_localhost,
+            initial_path: cfg.initial_path,
+            bound_port: local_addr.port(),
+            version,
+        },
     );
 
-    let (sched_tx, sched_rx) = watch::channel(false);
     if cfg.daemon_features {
-        state.start_scheduler(sched_rx);
+        state.start_scheduler(state.shutdown_rx.clone());
     }
 
     let app = build_router(Arc::clone(&state));
-    let bind_addr = format!("{}:{}", cfg.host, cfg.port);
-    let listener = TcpListener::bind(&bind_addr)
-        .await
-        .map_err(|e| format!("failed to bind {bind_addr}: {e}"))?;
-    let local_addr = listener
-        .local_addr()
-        .map_err(|e| format!("failed to query local_addr: {e}"))?;
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let scanner_for_shutdown = Arc::clone(&scanner);
@@ -149,7 +193,7 @@ pub async fn start_server(cfg: ServerConfig) -> Result<BoundServer, String> {
         )
         .with_graceful_shutdown(async move {
             let _ = shutdown_rx.await;
-            let _ = sched_tx.send(true);
+            let _ = state_for_shutdown.shutdown_tx.send(true);
             scanner_for_shutdown.cancel();
             state_for_shutdown
                 .dedupe_cancel

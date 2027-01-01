@@ -42,6 +42,7 @@ import {
   fetchRemediationJournal,
   findDuplicates,
   formatBytes,
+  getMediaImageUrl,
   getMediaVideoStoryboardUrl,
   rankDuplicates,
   revealPath,
@@ -144,6 +145,49 @@ function pickKeeper(group: DuplicateGroup, selected: Set<string>): DuplicateItem
 function isItemProtected(item: DuplicateItem): boolean {
   return Boolean(item.locked_keeper);
 }
+
+const ImageRowThumb: React.FC<{ path: string; name: string; onClick?: () => void }> = ({
+  path,
+  name,
+  onClick,
+}) => {
+  const [hidden, setHidden] = useState(false);
+
+  useEffect(() => {
+    setHidden(false);
+  }, [path]);
+
+  if (hidden) return null;
+
+  const img = (
+    <img
+      className="dup-thumb-img"
+      width={40}
+      height={40}
+      loading="lazy"
+      decoding="async"
+      src={getMediaImageUrl(path, 96)}
+      alt={name}
+      onError={() => setHidden(true)}
+    />
+  );
+
+  if (!onClick) {
+    return <span className="dup-thumb-btn">{img}</span>;
+  }
+
+  return (
+    <button
+      type="button"
+      className="dup-thumb-btn"
+      onClick={onClick}
+      aria-label={`Compare ${name}`}
+      title="Open Image Diff Loupe"
+    >
+      {img}
+    </button>
+  );
+};
 
 const VideoStoryboardStrip: React.FC<{ path: string; onClick?: () => void }> = ({
   path,
@@ -342,7 +386,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
     };
   }, [snapshotId, product.supports_video_dedupe, hasMediaCaps]);
 
-  // Clear stale results when switching to a different snapshot
+  // Clear stale results when switching to a different snapshot or scope path
   useEffect(() => {
     setReportsByMode({});
     setSelectionsByMode({});
@@ -351,7 +395,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
     setLoupeGroup(null);
     setVideoGroup(null);
     setVisibleLimit(PAGE_SIZE);
-  }, [snapshotId]);
+  }, [snapshotId, scopePath]);
 
   useEffect(() => {
     setVisibleLimit(PAGE_SIZE);
@@ -453,7 +497,13 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
     setRanking(true);
     setError(null);
     try {
-      const ranked = await rankDuplicates(currentPolicy());
+      const ranked = await rankDuplicates(currentPolicy(), activeMode);
+      if (ranked.mode && ranked.mode !== activeMode) {
+        setError(
+          `Ranking returned ${ranked.mode} results instead of ${activeMode}. Run a scan in this tab first.`,
+        );
+        return;
+      }
       setReportForMode(activeMode, ranked);
       const nextSelection: Record<string, Set<string>> = {};
       for (const group of ranked.groups) {
@@ -1047,7 +1097,15 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
             <input
               type="text"
               className="dsm-input mono"
-              placeholder="/volume1/Archive, /volume1/Master"
+              placeholder={
+                product.platform === 'macos'
+                  ? '/Users/you/Photos, /Volumes/Archive'
+                  : product.platform === 'windows'
+                    ? 'C:\\Users\\you\\Pictures, D:\\Archive'
+                    : product.platform === 'linux'
+                      ? '/home/you/Pictures, /mnt/archive'
+                      : '/volume1/Archive, /volume1/Master'
+              }
               value={preferredRootsInput}
               onChange={(e) => setPreferredRootsInput(e.target.value)}
               disabled={ranking || isScanning}
@@ -1059,7 +1117,15 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
             <input
               type="text"
               className="dsm-input mono"
-              placeholder="/volume1/Backups"
+              placeholder={
+                product.platform === 'macos'
+                  ? '/Users/you/Backups'
+                  : product.platform === 'windows'
+                    ? 'D:\\Backups'
+                    : product.platform === 'linux'
+                      ? '/mnt/backups'
+                      : '/volume1/Backups'
+              }
               value={protectedRootsInput}
               onChange={(e) => setProtectedRootsInput(e.target.value)}
               disabled={ranking || isScanning}
@@ -1274,7 +1340,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                           )}
                           {group.already_reflinked && (
                             <span className="dsm-badge dsm-badge-positive">
-                              Shared Btrfs extents
+                              {product.platform === 'synology' ? 'Shared Btrfs extents' : 'Shared extents'}
                             </span>
                           )}
                         </div>
@@ -1341,6 +1407,14 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                                 }
                               />
 
+                              {isImageGroup && (
+                                <ImageRowThumb
+                                  path={item.path}
+                                  name={item.name}
+                                  onClick={canCompare ? () => setLoupeGroup(group) : undefined}
+                                />
+                              )}
+
                               <span className="mono dup-file-path" title={item.path}>
                                 {item.path}
                               </span>
@@ -1393,7 +1467,9 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                                   </span>
                                 )}
                                 {item.in_recycle && (
-                                  <span className="dsm-badge dsm-badge-warn">#recycle</span>
+                                  <span className="dsm-badge dsm-badge-warn">
+                                    {product.trash_label}
+                                  </span>
                                 )}
                                 {item.shared_extents && !group.already_reflinked && (
                                   <span className="dsm-badge">Shared extents</span>
@@ -1469,13 +1545,19 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
 
       <RemediationDrawer
         product={product}
+        mode={mode}
         operations={selectedOperations}
         scanRoot={report?.root_path || rootPath || ''}
         onClearSelection={() => setSelectedTargetsForMode(mode, {})}
         onExecuted={handleRemediationExecuted}
       />
 
-      <ImageDiffLoupe group={loupeGroup} onClose={() => setLoupeGroup(null)} />
+      <ImageDiffLoupe
+        group={loupeGroup}
+        selectedPaths={loupeGroup ? selectedTargets[loupeGroup.id] : undefined}
+        onToggleTarget={loupeGroup ? (item) => toggleTarget(loupeGroup, item) : undefined}
+        onClose={() => setLoupeGroup(null)}
+      />
       {product.supports_video_dedupe && (
         <DualVideoReviewer group={videoGroup} onClose={() => setVideoGroup(null)} />
       )}

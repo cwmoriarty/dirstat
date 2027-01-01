@@ -1,9 +1,8 @@
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
 use std::io::{Cursor, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use image::imageops::FilterType;
@@ -19,11 +18,12 @@ use dirstat_scan::models::{
     DedupeGroupKind, DedupeMode, DedupeProgress, DuplicateGroup, DuplicateItem, DuplicateReport,
     HashAlgo, ImageDedupeParams, ImageHashType, MediaSignatureRow, ScanSnapshot,
 };
-use dirstat_scan::platform::{ExtentSummary, PlatformOps};
+use dirstat_scan::platform::{ExtentSummary, PlatformOps, open_regular_nofollow};
 use dirstat_scan::remediate::{KeepPolicy, apply_keep_policy};
 use dirstat_scan::volumes::lexical_clean;
 
-const DB_BATCH_SIZE: usize = 250;
+const DB_BATCH_SIZE: usize = 64;
+const MAX_REPORT_WARNINGS: usize = 200;
 const MAX_IMAGE_READ_BYTES: u64 = 512 * 1024 * 1024;
 const THUMB_SIZE: usize = 32;
 const THUMB_BYTES: usize = THUMB_SIZE * THUMB_SIZE;
@@ -887,6 +887,21 @@ pub fn find_image_duplicates(
         let hash_type = params.hash_type;
         let flag_corrupt_jpeg = params.flag_corrupt_jpeg;
         let onnx_ref = onnx_embedder.as_deref();
+        // Periodically flush computed media signatures to SQLite DURING batch reads so
+        // cancelling a large photo library scan preserves already-computed signatures.
+        let live_db_buf: Mutex<Vec<MediaSignatureRow>> = Mutex::new(Vec::new());
+        let flush_live_sigs = || {
+            if let Some(database) = db {
+                let batch = {
+                    let mut g = live_db_buf.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.is_empty() {
+                        return;
+                    }
+                    std::mem::take(&mut *g)
+                };
+                let _ = database.put_cached_media_signatures(&batch);
+            }
+        };
 
         let outcomes = scheduler
             .execute_reads(sched_list, |item, buf| {
@@ -903,43 +918,8 @@ pub fn find_image_duplicates(
                     cancel,
                     buf,
                 );
-                if let Ok(Some(_)) = &res {
+                if let Ok(Some(ref proc_img)) = res {
                     bytes_counter.fetch_add(meta.size, Ordering::Relaxed);
-                }
-                let done = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
-                if done == total as usize || done.is_multiple_of(32) {
-                    on_progress(DedupeProgress {
-                        stage: "hashing".to_string(),
-                        files_done: done as u64,
-                        files_total: total,
-                        bytes_hashed: bytes_counter.load(Ordering::Relaxed),
-                        pool_mode: last_pool_mode.clone(),
-                        active: true,
-                        error: String::new(),
-                    });
-                }
-                res
-            })
-            .map_err(|Cancelled| {
-                emit_cancelled(
-                    "hashing",
-                    done_counter.load(Ordering::Relaxed) as u64,
-                    total,
-                    bytes_counter.load(Ordering::Relaxed),
-                    &last_pool_mode,
-                    &on_progress,
-                );
-                "image deduplication cancelled".to_string()
-            })?;
-
-        drop(by_path);
-        bytes_hashed = bytes_counter.load(Ordering::Relaxed);
-        let mut pending_db_rows: Vec<MediaSignatureRow> = Vec::new();
-
-        for outcome in outcomes {
-            match outcome {
-                Ok(Some(mut proc_img)) => {
-                    files_hashed += 1;
                     if let Some(database) = db {
                         let blob = match (&proc_img.signature, &proc_img.thumb) {
                             (Some(sig), Some(thumb)) => encode_signature_blob(sig, thumb),
@@ -951,7 +931,7 @@ pub fn find_image_duplicates(
                             } else {
                                 proc_img.codec.as_str()
                             };
-                        pending_db_rows.push(MediaSignatureRow {
+                        let row = MediaSignatureRow {
                             path: proc_img.file.path.to_string_lossy().into_owned(),
                             mtime_ns: combine_mtime_ns(
                                 proc_img.file.scan_mtime_sec,
@@ -971,12 +951,56 @@ pub fn find_image_duplicates(
                             exif_timestamp: proc_img.exif_timestamp,
                             corrupt: proc_img.corrupt,
                             corrupt_reason: proc_img.corrupt_reason.clone(),
-                        });
-                        if pending_db_rows.len() >= DB_BATCH_SIZE {
-                            let _ = database.put_cached_media_signatures(&pending_db_rows);
-                            pending_db_rows.clear();
+                        };
+                        let to_flush = {
+                            let mut g = live_db_buf.lock().unwrap_or_else(|e| e.into_inner());
+                            g.push(row);
+                            if g.len() >= DB_BATCH_SIZE {
+                                Some(std::mem::take(&mut *g))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(batch) = to_flush {
+                            let _ = database.put_cached_media_signatures(&batch);
                         }
                     }
+                }
+                let done = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                if done == total as usize || done.is_multiple_of(32) {
+                    on_progress(DedupeProgress {
+                        stage: "hashing".to_string(),
+                        files_done: done as u64,
+                        files_total: total,
+                        bytes_hashed: bytes_counter.load(Ordering::Relaxed),
+                        pool_mode: last_pool_mode.clone(),
+                        active: true,
+                        error: String::new(),
+                    });
+                }
+                res
+            })
+            .map_err(|Cancelled| {
+                flush_live_sigs();
+                emit_cancelled(
+                    "hashing",
+                    done_counter.load(Ordering::Relaxed) as u64,
+                    total,
+                    bytes_counter.load(Ordering::Relaxed),
+                    &last_pool_mode,
+                    &on_progress,
+                );
+                "image deduplication cancelled".to_string()
+            })?;
+
+        flush_live_sigs();
+        drop(by_path);
+        bytes_hashed = bytes_counter.load(Ordering::Relaxed);
+
+        for outcome in outcomes {
+            match outcome {
+                Ok(Some(mut proc_img)) => {
+                    files_hashed += 1;
                     if skip_ssim {
                         proc_img.thumb = None;
                     }
@@ -996,11 +1020,6 @@ pub fn find_image_duplicates(
                 }
                 Err(ReadFailure::Mutated | ReadFailure::IoError) => {}
             }
-        }
-        if !pending_db_rows.is_empty()
-            && let Some(database) = db
-        {
-            let _ = database.put_cached_media_signatures(&pending_db_rows);
         }
     }
 
@@ -1026,17 +1045,27 @@ pub fn find_image_duplicates(
         error: String::new(),
     });
 
-    // Surface un-decodable corrupt files as warnings so scans never silently drop them or crash.
+    // Surface un-decodable corrupt files as warnings (capped at MAX_REPORT_WARNINGS entries).
+    let mut omitted_warnings = 0usize;
     for img in &processed {
         if img.corrupt && img.signature.is_none() {
-            let reason = img
-                .corrupt_reason
-                .as_deref()
-                .unwrap_or("unreadable corrupt image");
-            report
-                .warnings
-                .push(format!("{}: {reason}", img.file.path.display()));
+            if report.warnings.len() < MAX_REPORT_WARNINGS {
+                let reason = img
+                    .corrupt_reason
+                    .as_deref()
+                    .unwrap_or("unreadable corrupt image");
+                report
+                    .warnings
+                    .push(format!("{}: {reason}", img.file.path.display()));
+            } else {
+                omitted_warnings += 1;
+            }
         }
+    }
+    if omitted_warnings > 0
+        && let Some(last) = report.warnings.last_mut()
+    {
+        *last = format!("… and {} more warnings omitted", omitted_warnings + 1);
     }
 
     // Match images that have computed signatures using BK-Tree / VPTree + secondary SSIM verification.
@@ -1405,7 +1434,8 @@ fn read_and_fingerprint_image(
     if dirstat_scan::platform::is_cloud_placeholder(&item.path) {
         return Err(ReadFailure::IoError);
     }
-    let mut f = File::open(&item.path).map_err(|_| ReadFailure::IoError)?;
+    let (mut f, _meta) =
+        open_regular_nofollow(&item.path, false).map_err(|_| ReadFailure::IoError)?;
     if !fstat_matches(&f, expected) {
         return Err(ReadFailure::Mutated);
     }
@@ -1512,17 +1542,100 @@ fn read_and_fingerprint_image(
     }))
 }
 
+/// Walks JPEG markers properly so valid JPEGs with appended trailing containers
+/// (Android Pixel / Samsung Motion Photos with appended MP4, Canon/Sony MPF secondary images)
+/// are accepted as intact once the primary image EOI (`FF D9`) is reached, while truly
+/// truncated JPEGs (even ones with an embedded EXIF thumbnail) are still flagged.
 fn inspect_jpeg_header_and_eoi(bytes: &[u8]) -> Option<String> {
     if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
         return Some("invalid JPEG header".to_string());
     }
-    let last_nonzero = bytes.iter().rposition(|&b| b != 0)?;
-    let trimmed = &bytes[..=last_nonzero];
-    let tail_window = &trimmed[trimmed.len().saturating_sub(16)..];
-    if !tail_window.windows(2).any(|w| w == [0xFF, 0xD9]) {
-        return Some("truncated JPEG (missing EOI)".to_string());
+
+    let mut pos = 2usize;
+    let len = bytes.len();
+    let mut saw_sos = false;
+
+    while pos < len {
+        // Advance to marker prefix `0xFF` (some encoders pad between markers with 0xFF).
+        if bytes[pos] != 0xFF {
+            break;
+        }
+        while pos < len && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= len {
+            break;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+
+        match marker {
+            // EOI: primary image cleanly terminated (any appended MP4/MPF trailer is valid!).
+            0xD9 => return None,
+            // Standalone markers without length fields (TEM, SOI, RST0..RST7, stuffed 0x00).
+            0x00 | 0x01 | 0xD0..=0xD8 => continue,
+            // SOS (Start of Scan): skip SOS header, then scan entropy-coded data to next marker.
+            0xDA => {
+                saw_sos = true;
+                if pos + 2 > len {
+                    break;
+                }
+                let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+                if seg_len < 2 || pos + seg_len > len {
+                    break;
+                }
+                pos += seg_len;
+                // Scan entropy-coded bytes until a real marker (`0xFF` followed by non-0x00, non-0xFF, non-RSTn).
+                while pos + 1 < len {
+                    if bytes[pos] == 0xFF {
+                        let mut next = pos + 1;
+                        while next < len && bytes[next] == 0xFF {
+                            next += 1;
+                        }
+                        if next >= len {
+                            pos = len;
+                            break;
+                        }
+                        let m = bytes[next];
+                        if m == 0x00 || (0xD0..=0xD7).contains(&m) {
+                            pos = next + 1;
+                            continue;
+                        }
+                        if m == 0xD9 {
+                            return None;
+                        }
+                        // Another marker (e.g. progressive JPEG next scan): let outer loop parse it.
+                        pos = next - 1;
+                        break;
+                    }
+                    pos += 1;
+                }
+            }
+            // Any length-delimited segment (APP0..APP15, EXIF, XMP, DQT, DHT, SOF*, COM, DRI, ...).
+            // Skipping by segment length ensures an embedded EXIF thumbnail's `FF D9` is ignored.
+            _ => {
+                if pos + 2 > len {
+                    break;
+                }
+                let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+                if seg_len < 2 || pos + seg_len > len {
+                    break;
+                }
+                pos += seg_len;
+            }
+        }
     }
-    None
+
+    // Fallback for non-standard trailing bytes only when we already scanned past SOS and a
+    // trailing EOI appears near EOF.
+    if !saw_sos && let Some(last_nonzero) = bytes.iter().rposition(|&b| b != 0) {
+        let trimmed = &bytes[..=last_nonzero];
+        let tail_window = &trimmed[trimmed.len().saturating_sub(16)..];
+        if tail_window.windows(2).any(|w| w == [0xFF, 0xD9]) {
+            return None;
+        }
+    }
+    Some("truncated JPEG (missing EOI)".to_string())
 }
 
 fn decode_bytes_with_limits(
@@ -2910,5 +3023,66 @@ mod tests {
 
         let smooth = generate_landscape_photo(128, 96);
         assert!(!has_extreme_jpeg_blockiness(&smooth));
+    }
+
+    #[test]
+    fn android_motion_photo_with_appended_mp4_trailer_is_not_flagged_corrupt() {
+        let img = generate_landscape_photo(128, 96);
+        let mut jpeg_raw = Vec::new();
+        img.write_to(&mut Cursor::new(&mut jpeg_raw), image::ImageFormat::Jpeg)
+            .unwrap();
+        assert_eq!(inspect_jpeg_header_and_eoi(&jpeg_raw), None);
+
+        // Append a 4 KiB MP4 box trailer (`ftypmp42`) after the JPEG EOI marker (`FF D9`),
+        // matching Android Pixel / Samsung Motion Photo files.
+        let mut motion_photo = jpeg_raw.clone();
+        motion_photo.extend_from_slice(&[0x00, 0x00, 0x00, 0x18]);
+        motion_photo.extend_from_slice(b"ftypmp42");
+        motion_photo.extend_from_slice(&vec![0x42u8; 4096]);
+        assert_eq!(
+            inspect_jpeg_header_and_eoi(&motion_photo),
+            None,
+            "valid Motion Photo with appended MP4 trailer must NOT be flagged corrupt"
+        );
+
+        // Truncated JPEG missing EOI must STILL be caught.
+        let truncated = &jpeg_raw[..jpeg_raw.len() - 4];
+        assert!(
+            inspect_jpeg_header_and_eoi(truncated)
+                .as_deref()
+                .is_some_and(|r| r.contains("missing EOI"))
+        );
+
+        // End-to-end find_image_duplicates confirms corrupt == false for Motion Photo duplicates.
+        let dir = tempfile::tempdir().unwrap();
+        let copy_a = dir.path().join("PXL_motion_a.jpg");
+        let copy_b = dir.path().join("PXL_motion_b.jpg");
+        std::fs::write(&copy_a, &motion_photo).unwrap();
+        std::fs::write(&copy_b, &jpeg_raw).unwrap();
+
+        let platform = Arc::new(MockPlatform::default());
+        let scanner = dirstat_scan::scanner::Scanner::new(platform.clone());
+        let snap = scanner
+            .scan_path(dir.path(), dirstat_scan::models::ScanOptions::default())
+            .unwrap();
+        let cancel = AtomicBool::new(false);
+        let report = find_image_duplicates(
+            &cancel,
+            &snap,
+            &ImageDedupeParams {
+                flag_corrupt_jpeg: true,
+                ..Default::default()
+            },
+            None,
+            platform.as_ref(),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(report.groups.len(), 1);
+        assert!(
+            report.groups[0].items.iter().all(|i| !i.corrupt),
+            "Motion Photo must not be marked corrupt in duplicate group: {:?}",
+            report.groups[0].items
+        );
     }
 }

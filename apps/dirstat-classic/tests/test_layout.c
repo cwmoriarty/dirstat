@@ -1,9 +1,28 @@
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "../src/layout.h"
+
+static void *test_calloc_wrapper(size_t n) {
+    return calloc(1, n ? n : 1);
+}
+
+static void *test_fail_alloc(size_t n) {
+    (void)n;
+    return NULL;
+}
+
+static void ascii_to_u16(const char *src, uint16_t *dst, size_t cap) {
+    size_t i = 0;
+    while (src[i] && i + 1 < cap) {
+        dst[i] = (uint16_t)(unsigned char)src[i];
+        i++;
+    }
+    dst[i] = 0;
+}
 
 int main(void) {
     /* 1. Pure-C trig & sqrt precision check */
@@ -32,9 +51,12 @@ int main(void) {
     assert(rects[0].w + rects[1].w == 600);
     assert(rects[0].h == 400 && rects[1].h == 400);
 
-    /* 4. Sunburst arcs + polar hit-testing */
+    /* 4. Sunburst arcs with heap scratch buffer + polar hit-testing */
     DsArc arcs[16];
-    int na = ds_layout_sunburst(nodes, 0, 3, 0.01, arcs, 16);
+    DsSunburstFrame *scratch = (DsSunburstFrame *)calloc(256, sizeof(DsSunburstFrame));
+    assert(scratch != NULL);
+    int na = ds_layout_sunburst_with_scratch(nodes, 0, 3, 0.01, arcs, 16, scratch, 256);
+    free(scratch);
     assert(na == 4);
     assert(ds_hit_test_sunburst(arcs, na, 200.0, 200.0, 40.0, 40.0, 3, 200.0, 200.0) == -2);
     /* Right side of ring 1 (3 o'clock = PI/2 rad -> inside node 1 which covers 0..0.6*2PI) */
@@ -48,7 +70,7 @@ int main(void) {
     assert(nodes[0].size == 600);
     assert(nodes[0].file_count == 2);
 
-    /* 6. Byte formatter */
+    /* 6. Byte & count formatters */
     char buf[32];
     ds_format_bytes_ascii(0, buf, sizeof(buf));
     assert(strcmp(buf, "0 B") == 0);
@@ -57,6 +79,78 @@ int main(void) {
     ds_format_bytes_ascii(5ULL * 1024 * 1024 * 1024, buf, sizeof(buf));
     assert(strcmp(buf, "5.0 GB") == 0);
 
-    printf("dirstat-classic layout tests: ALL PASSED\n");
+    ds_format_u32_ascii(0, buf, sizeof(buf));
+    assert(strcmp(buf, "0") == 0);
+    ds_format_u32_ascii(999, buf, sizeof(buf));
+    assert(strcmp(buf, "999") == 0);
+    ds_format_u32_ascii(1234567, buf, sizeof(buf));
+    assert(strcmp(buf, "1,234,567") == 0);
+
+    /* 7. NTFS Reparse tag safety (OneDrive Cloud, WOF, Dedup MUST NOT be skipped; links MUST be skipped) */
+    assert(ds_should_skip_reparse_tag(0xA000000Cu) == 1); /* IO_REPARSE_TAG_SYMLINK */
+    assert(ds_should_skip_reparse_tag(0xA0000003u) == 1); /* IO_REPARSE_TAG_MOUNT_POINT */
+    assert(ds_should_skip_reparse_tag(0xA000001Du) == 1); /* IO_REPARSE_TAG_LX_SYMLINK */
+    assert(ds_should_skip_reparse_tag(0x8000001Bu) == 1); /* IO_REPARSE_TAG_APPEXECLINK */
+    assert(ds_should_skip_reparse_tag(0x9000001Au) == 0); /* IO_REPARSE_TAG_CLOUD */
+    assert(ds_should_skip_reparse_tag(0x9000201Au) == 0); /* IO_REPARSE_TAG_CLOUD_2 (OneDrive) */
+    assert(ds_should_skip_reparse_tag(0x9000F01Au) == 0); /* IO_REPARSE_TAG_CLOUD_F */
+    assert(ds_should_skip_reparse_tag(0x80000017u) == 0); /* IO_REPARSE_TAG_WOF */
+    assert(ds_should_skip_reparse_tag(0x80000013u) == 0); /* IO_REPARSE_TAG_DEDUP */
+
+    /* 8. InodeSet dedup + OOM / full-table safety (no infinite loop, no NULL deref) */
+    DsInodeSet set = { 0 };
+    assert(ds_inodeset_insert(&set, 1, 100, test_fail_alloc, free) == 1);
+    assert(set.slots == NULL && set.cap == 0);
+    assert(ds_inodeset_insert(&set, 1, 100, test_calloc_wrapper, free) == 1);
+    assert(ds_inodeset_insert(&set, 1, 100, test_calloc_wrapper, free) == 0); /* duplicate */
+    assert(ds_inodeset_insert(&set, 2, 100, test_calloc_wrapper, free) == 1); /* different volume */
+    for (uint64_t i = 0; i < 5000; i++) {
+        assert(ds_inodeset_insert(&set, 1, 1000 + i, test_calloc_wrapper, free) == 1);
+    }
+    assert(ds_inodeset_insert(&set, 1, 1042, test_calloc_wrapper, free) == 0);
+    /* Simulate OOM during rehash on a populated table */
+    set.len = set.cap;
+    assert(ds_inodeset_insert(&set, 1, 999999, test_fail_alloc, free) == 1);
+    ds_inodeset_free(&set, free);
+
+    /* 9. Protected Windows root path guard */
+    uint16_t pbuf[256];
+    const char *protected_cases[] = {
+        "",
+        "C:\\",
+        "C:",
+        "\\\\?\\C:\\",
+        "C:\\Windows",
+        "C:\\WINDOWS\\",
+        "D:\\Program Files",
+        "C:\\Program Files (x86)",
+        "C:\\Users",
+        "C:\\System Volume Information",
+        "\\\\server\\share",
+        "\\\\?\\UNC\\server\\share\\"
+    };
+    for (size_t i = 0; i < sizeof(protected_cases) / sizeof(protected_cases[0]); i++) {
+        ascii_to_u16(protected_cases[i], pbuf, 256);
+        assert(ds_is_protected_win_path_u16(pbuf) == 1);
+    }
+    const char *allowed_cases[] = {
+        "C:\\Users\\Alice\\Downloads\\big.iso",
+        "C:\\Temp",
+        "C:\\Windows\\Temp\\old.log",
+        "D:\\Projects\\dirstat",
+        "\\\\server\\share\\folder\\file.bin",
+        "\\\\?\\UNC\\server\\share\\folder"
+    };
+    for (size_t i = 0; i < sizeof(allowed_cases) / sizeof(allowed_cases[0]); i++) {
+        ascii_to_u16(allowed_cases[i], pbuf, 256);
+        assert(ds_is_protected_win_path_u16(pbuf) == 0);
+    }
+
+    /* 10. Multiplication overflow helper */
+    size_t prod = 0;
+    assert(ds_mul_overflow_size((size_t)-1, 2, &prod) == 1);
+    assert(ds_mul_overflow_size(1024, 64, &prod) == 0 && prod == 65536);
+
+    printf("dirstat-classic layout tests: ALL PASSED (10/10 suites)\n");
     return 0;
 }

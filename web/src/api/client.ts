@@ -1,10 +1,11 @@
-import {
+import type {
   AppSettings,
   AuthStatus,
   BloatResponse,
   CollectorAction,
   CollectorOutcome,
   ComparisonResult,
+  DedupeMode,
   DedupeProgress,
   DuplicateReport,
   DuplicatesRequest,
@@ -273,8 +274,9 @@ export async function cancelDedupe(): Promise<void> {
   if (!res.ok) throw await errorFrom(res, 'Failed to stop duplicate scan');
 }
 
-export async function rankDuplicates(policy: KeepPolicy): Promise<DuplicateReport> {
-  const res = await postJSON('/api/duplicates/rank', policy);
+export async function rankDuplicates(policy: KeepPolicy, mode?: DedupeMode): Promise<DuplicateReport> {
+  const payload = mode ? { ...policy, mode } : policy;
+  const res = await postJSON('/api/duplicates/rank', payload);
   if (!res.ok) throw await errorFrom(res, 'Failed to rank duplicates');
   return res.json();
 }
@@ -360,36 +362,49 @@ const BYTE_UNITS = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes === 0) return '0 B';
   const abs = Math.abs(bytes);
-  const i = Math.min(BYTE_UNITS.length - 1, Math.floor(Math.log(abs) / Math.log(1024)));
-  const val = abs / Math.pow(1024, i);
+  let i = Math.max(0, Math.min(BYTE_UNITS.length - 1, Math.floor(Math.log(abs) / Math.log(1024))));
   const sign = bytes < 0 ? '-' : '';
-  const formatted =
-    i === 0 ? String(Math.round(val)) : val < 10 ? val.toFixed(2) : val < 100 ? val.toFixed(1) : String(Math.round(val));
+  const fmt = (v: number, unitIdx: number): string =>
+    unitIdx === 0 ? String(Math.round(v)) : v < 10 ? v.toFixed(2) : v < 100 ? v.toFixed(1) : String(Math.round(v));
+  let val = abs / Math.pow(1024, i);
+  let formatted = fmt(val, i);
+  if (i < BYTE_UNITS.length - 1 && Number(formatted) >= 1024) {
+    i += 1;
+    val = abs / Math.pow(1024, i);
+    formatted = fmt(val, i);
+  }
   return `${sign}${formatted} ${BYTE_UNITS[i]}`;
 }
 
 export function formatDuration(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return '';
-  if (seconds < 60) return `${Math.max(1, Math.round(seconds))}s`;
-  if (seconds < 3600) return `${Math.round(seconds / 60)} min`;
-  const h = Math.floor(seconds / 3600);
-  const m = Math.round((seconds % 3600) / 60);
+  const totalSecs = Math.max(1, Math.round(seconds));
+  if (totalSecs < 60) return `${totalSecs}s`;
+  const totalMins = Math.round(totalSecs / 60);
+  if (totalMins < 60) return `${totalMins} min`;
+  const h = Math.floor(totalMins / 60);
+  const m = totalMins % 60;
   return m ? `${h} h ${m} min` : `${h} h`;
+}
+
+function normalizeVolumePath(raw: string): string {
+  let s = raw.trim().replace(/\\/g, '/').toLowerCase();
+  if (!s) return '/';
+  if (/^[a-z]:$/.test(s)) s += '/';
+  return s;
 }
 
 export function findMatchingVolume(volumes: VolumeInfo[], path: string): VolumeInfo | undefined {
   if (!volumes.length) return undefined;
-  const normalized = path.trim() || '/';
-  const normLower = normalized.replace(/\\/g, '/').toLowerCase();
+  const normLower = normalizeVolumePath(path);
   let best: VolumeInfo | undefined;
   let bestLen = -1;
   for (const v of volumes) {
-    const mp = v.mount_path;
-    const mpLower = mp.replace(/\\/g, '/').toLowerCase();
+    const mpLower = normalizeVolumePath(v.mount_path);
     const prefix = mpLower.endsWith('/') ? mpLower : `${mpLower}/`;
     const isMatch = normLower === mpLower || mpLower === '/' || normLower.startsWith(prefix);
-    if (isMatch && mp.length > bestLen) {
-      bestLen = mp.length;
+    if (isMatch && mpLower.length > bestLen) {
+      bestLen = mpLower.length;
       best = v;
     }
   }

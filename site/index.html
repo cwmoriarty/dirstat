@@ -6,9 +6,15 @@
   <meta name="color-scheme" content="dark light">
   <title>dirstat — Storage Analyzers for Windows, macOS, Linux, and Synology</title>
   <meta name="description" content="Fast, read-only-by-default disk space visualizers and duplicate finders for Windows XP–11, macOS, Linux, and Synology NAS.">
+  <meta property="og:type" content="website">
   <meta property="og:title" content="dirstat — Storage Analyzers for Windows, macOS, Linux, and Synology">
   <meta property="og:description" content="Radial sunburst, squarified cushion treemap, Collector cleanup tray, and accurate cloud-safe scanning across Windows, macOS, Linux, and Synology DSM 7.">
   <meta property="og:url" content="https://dirstat.app">
+  <meta property="og:image" content="https://dirstat.app/preview.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="dirstat — Storage Analyzers for Windows, macOS, Linux, and Synology">
+  <meta name="twitter:description" content="Radial sunburst, squarified cushion treemap, Collector cleanup tray, and accurate cloud-safe scanning across Windows, macOS, Linux, and Synology DSM 7.">
+  <meta name="twitter:image" content="https://dirstat.app/preview.png">
   <link rel="icon" type="image/svg+xml" href="./favicon.svg">
   <link rel="stylesheet" href="./style.css">
 </head>
@@ -40,7 +46,7 @@
         <div class="eyebrow mono">v4.0.0 · Rust &amp; Win32 · Zero Telemetry · MIT License</div>
         <h1>See what fills your disks. Reclaim space safely.</h1>
         <p class="lead">
-          One open-source storage engine powering <strong>DirStat</strong> for Windows (including a 25 KB XP–11 Classic build),
+          One open-source storage engine powering <strong>DirStat</strong> for Windows (including a 60 KB XP–11 Classic build),
           <strong>FinderStat</strong> for macOS, <strong>LinDirStat</strong> for Linux, and
           <strong>SynDirStat</strong> for Synology NAS.
         </p>
@@ -68,6 +74,12 @@
       </div>
     </section>
 
+    <section class="section preview-section" aria-label="Application screenshot">
+      <figure class="preview-frame">
+        <img src="./preview.png" alt="FinderStat radial sunburst and directory breakdown showing storage usage and cleanup controls" width="1280" height="800" loading="eager" decoding="async">
+      </figure>
+    </section>
+
     <section id="apps" class="section">
       <h2>Four platforms, five builds</h2>
       <div class="product-grid">
@@ -77,15 +89,16 @@
             <span class="badge mono">Windows XP – 11</span>
           </div>
           <p class="card-desc">
-            Modern portable <code>dirstat.exe</code> for Windows 10/11 (zero Registry writes, NTFS hardlinks, <code>\\?\</code> long paths, OneDrive placeholder safe) plus a 25 KB zero-CRT Win32 Classic build for Windows XP SP3 – 11.
+            Modern portable <code>dirstat.exe</code> for Windows 10/11 (zero Registry writes, NTFS hardlinks, <code>\\?\</code> long paths, OneDrive placeholder safe) plus a 60 KB zero-CRT Win32 Classic build for Windows XP SP3 – 11.
           </p>
           <div class="card-meta mono">
             <span>Win 10/11 .zip</span>
             <span>XP–11 Classic .exe</span>
           </div>
           <div class="card-actions">
-            <a class="btn btn-primary btn-sm" href="https://github.com/cwmoriarty/dirstat/releases/latest">Windows Releases</a>
-            <a class="btn btn-sm" href="https://github.com/cwmoriarty/dirstat/releases/download/v4.0.0/dirstat-classic-4.0.0-win32-xp.exe">Classic .exe (25 KB)</a>
+            <a class="btn btn-primary btn-sm" href="https://github.com/cwmoriarty/dirstat/releases/latest/download/DirStat-4.0.0-windows-x86_64.zip">Download .zip</a>
+            <a class="btn btn-sm" href="https://github.com/cwmoriarty/dirstat/releases/latest/download/dirstat-classic-4.0.0-win32-xp.exe">Classic .exe (60 KB)</a>
+            <a class="btn btn-sm" href="https://github.com/cwmoriarty/dirstat/releases/latest">Releases</a>
           </div>
         </article>
 
@@ -102,8 +115,8 @@
             <span>Homebrew Cask</span>
           </div>
           <div class="card-actions">
-            <a class="btn btn-primary btn-sm" href="https://github.com/cwmoriarty/finderstat/releases/latest">Download .dmg</a>
-            <a class="btn btn-sm" href="https://github.com/cwmoriarty/finderstat">Repo</a>
+            <a class="btn btn-primary btn-sm" href="https://github.com/cwmoriarty/finderstat/releases/latest/download/FinderStat-4.0.0-arm64.dmg">Download .dmg</a>
+            <a class="btn btn-sm" href="https://github.com/cwmoriarty/finderstat/releases/latest">Releases</a>
           </div>
         </article>
 
@@ -120,8 +133,8 @@
             <span>--browser / --serve</span>
           </div>
           <div class="card-actions">
-            <a class="btn btn-primary btn-sm" href="https://github.com/cwmoriarty/lindirstat/releases/latest">Linux Releases</a>
-            <a class="btn btn-sm" href="https://github.com/cwmoriarty/lindirstat">Repo</a>
+            <a class="btn btn-primary btn-sm" href="https://github.com/cwmoriarty/lindirstat/releases/latest/download/lindirstat_4.0.0_amd64.deb">Download .deb</a>
+            <a class="btn btn-sm" href="https://github.com/cwmoriarty/lindirstat/releases/latest">All Linux Builds</a>
           </div>
         </article>
 
@@ -169,7 +182,7 @@
             <tr>
               <th scope="row"><a href="https://github.com/cwmoriarty/dirstat/releases/latest">DirStat Classic</a></th>
               <td>Windows XP SP3 – 11</td>
-              <td>Native Win32 GDI (25 KB, zero CRT)</td>
+              <td>Native Win32 GDI (60 KB, zero CRT)</td>
               <td>Visualizer only</td>
               <td>Single <code>.exe</code></td>
             </tr>
@@ -224,20 +237,61 @@
     <section id="install" class="section">
       <h2>Quick setup</h2>
       <div class="panel code-panel">
-        <pre class="mono"><code># macOS (Homebrew Cask)
+        <div class="setup-bar">
+          <div class="setup-tabs" role="tablist" aria-label="Operating system">
+            <button type="button" role="tab" id="tab-macos" class="setup-tab" aria-selected="true" tabindex="0">macOS</button>
+            <button type="button" role="tab" id="tab-windows" class="setup-tab" aria-selected="false" tabindex="-1">Windows</button>
+            <button type="button" role="tab" id="tab-linux" class="setup-tab" aria-selected="false" tabindex="-1">Linux</button>
+            <button type="button" role="tab" id="tab-synology" class="setup-tab" aria-selected="false" tabindex="-1">Synology</button>
+          </div>
+          <button type="button" class="btn btn-sm copy-btn" id="copy-setup-btn">Copy</button>
+        </div>
+
+        <div class="setup-panels">
+          <div role="tabpanel" id="panel-macos" aria-labelledby="tab-macos" tabindex="0">
+            <div class="setup-code-wrap">
+              <pre class="mono"><code># Homebrew Cask
 brew install --cask cwmoriarty/tap/finderstat
 
-# Linux (Debian / Ubuntu)
-sudo apt install ./lindirstat_4.0.0_amd64.deb && lindirstat
+# Or launch from terminal / browser mode
+finderstat /Users
+finderstat --browser</code></pre>
+            </div>
+          </div>
 
-# Windows (Portable — zero Registry writes)
-dirstat.exe --portable            # Windows 10 / 11
-dirstat-classic.exe               # Windows XP SP3 – 11 (25 KB)
+          <div role="tabpanel" id="panel-windows" aria-labelledby="tab-windows" hidden>
+            <div class="setup-code-wrap">
+              <pre class="mono"><code># Portable Windows 10 / 11 (zero Registry writes)
+dirstat.exe --portable
+dirstat.exe C:\ --browser
 
-# Browser or headless server mode
-finderstat --browser
-lindirstat --serve --host 127.0.0.1 --port 8742
-docker run -p 8742:8742 -v /volume1:/volume1 ghcr.io/cwmoriarty/dirstat/syndirstat:latest</code></pre>
+# Windows XP SP3 – 11 Classic (60 KB, zero CRT)
+dirstat-classic.exe</code></pre>
+            </div>
+          </div>
+
+          <div role="tabpanel" id="panel-linux" aria-labelledby="tab-linux" hidden>
+            <div class="setup-code-wrap">
+              <pre class="mono"><code># Debian / Ubuntu (.deb)
+sudo apt install ./lindirstat_4.0.0_amd64.deb
+lindirstat
+
+# Headless browser or local server mode
+lindirstat --serve --host 127.0.0.1 --port 8742</code></pre>
+            </div>
+          </div>
+
+          <div role="tabpanel" id="panel-synology" aria-labelledby="tab-synology" hidden>
+            <div class="setup-code-wrap">
+              <pre class="mono"><code># DSM 7 Package Center community source
+https://cpan.zip
+
+# Or run via Docker (amd64 / arm64)
+docker run -p 8742:8742 -v /volume1:/volume1 \
+  ghcr.io/cwmoriarty/dirstat/syndirstat:latest</code></pre>
+            </div>
+          </div>
+        </div>
       </div>
     </section>
   </main>
@@ -253,5 +307,77 @@ docker run -p 8742:8742 -v /volume1:/volume1 ghcr.io/cwmoriarty/dirstat/syndirst
       </p>
     </div>
   </footer>
+
+  <script>
+    (function () {
+      var tabs = Array.prototype.slice.call(document.querySelectorAll('.setup-tab'));
+      var panels = Array.prototype.slice.call(document.querySelectorAll('[role="tabpanel"]'));
+      var copyBtn = document.getElementById('copy-setup-btn');
+      var resetTimer = null;
+
+      function activateTab(tab, moveFocus) {
+        tabs.forEach(function (t, i) {
+          var active = t === tab;
+          t.setAttribute('aria-selected', active ? 'true' : 'false');
+          t.tabIndex = active ? 0 : -1;
+          var panel = panels[i];
+          if (panel) {
+            panel.hidden = !active;
+            if (active) {
+              panel.tabIndex = 0;
+            } else {
+              panel.removeAttribute('tabindex');
+            }
+          }
+        });
+        if (moveFocus) tab.focus();
+      }
+
+      tabs.forEach(function (tab, idx) {
+        tab.addEventListener('click', function () {
+          activateTab(tab, false);
+        });
+        tab.addEventListener('keydown', function (e) {
+          var nextIdx = -1;
+          if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length;
+          else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabs.length) % tabs.length;
+          else if (e.key === 'Home') nextIdx = 0;
+          else if (e.key === 'End') nextIdx = tabs.length - 1;
+          if (nextIdx >= 0) {
+            e.preventDefault();
+            activateTab(tabs[nextIdx], true);
+          }
+        });
+      });
+
+      if (copyBtn) {
+        copyBtn.addEventListener('click', function () {
+          var activePanel = panels.find(function (p) { return !p.hidden; });
+          var codeEl = activePanel && activePanel.querySelector('code');
+          if (!codeEl) return;
+          var text = codeEl.textContent || '';
+          var finish = function () {
+            copyBtn.textContent = 'Copied';
+            if (resetTimer) clearTimeout(resetTimer);
+            resetTimer = setTimeout(function () {
+              copyBtn.textContent = 'Copy';
+            }, 1600);
+          };
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(finish).catch(function () {});
+          } else {
+            var ta = document.createElement('textarea');
+            ta.value = text;
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            try { document.execCommand('copy'); finish(); } catch (_) {}
+            ta.remove();
+          }
+        });
+      }
+    })();
+  </script>
 </body>
 </html>

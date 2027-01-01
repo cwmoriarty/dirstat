@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -13,14 +14,17 @@ pub use dirstat_scan::models::{
     CachedHashRow, DedupeGroupKind, DedupeProgress, DuplicateGroup, DuplicateItem, DuplicateReport,
     ExactDedupeParams, HashAlgo, ScanSnapshot,
 };
-use dirstat_scan::platform::{ExtentSummary, PlatformOps};
+use dirstat_scan::platform::{
+    ExtentSummary, PlatformOps, is_windows_link_reparse_point, open_regular_nofollow,
+    strip_extended_win_path, to_extended_win_path,
+};
 use dirstat_scan::tree::{NodeId, ScanTree};
 use dirstat_scan::volumes::lexical_clean;
 
 const PARTIAL_CHUNK_BYTES: usize = 4096;
 #[cfg(unix)]
 const XATTR_BLAKE3_KEY: &str = "user.syndirstat.blake3";
-const DB_BATCH_SIZE: usize = 500;
+const DB_BATCH_SIZE: usize = 250;
 
 #[derive(Debug, Clone)]
 pub(crate) struct FileEntry {
@@ -1105,6 +1109,21 @@ fn run_full_hash_batch(
     let bytes_counter = AtomicU64::new(0);
     let algo = params.hash_algo;
     let xattr_cache = params.xattr_cache;
+    // Periodically flush computed hashes to SQLite DURING batch reads so mid-run cancellation
+    // preserves already-hashed files instead of discarding the entire batch.
+    let live_db_buf: Mutex<Vec<CachedHashRow>> = Mutex::new(Vec::new());
+    let flush_live_buf = || {
+        if let Some(database) = db {
+            let batch = {
+                let mut g = live_db_buf.lock().unwrap_or_else(|e| e.into_inner());
+                if g.is_empty() {
+                    return;
+                }
+                std::mem::take(&mut *g)
+            };
+            let _ = database.put_cached_hashes(&batch);
+        }
+    };
 
     let outcomes = scheduler
         .execute_reads(sched_list, |item, buf| {
@@ -1122,6 +1141,27 @@ fn run_full_hash_batch(
                 }
                 if meta.size > 0 {
                     bytes_counter.fetch_add(meta.size, Ordering::Relaxed);
+                    if let Some(database) = db {
+                        let to_flush = {
+                            let mut g = live_db_buf.lock().unwrap_or_else(|e| e.into_inner());
+                            g.push(CachedHashRow {
+                                path: item.path.to_string_lossy().into_owned(),
+                                size: meta.size,
+                                mtime_sec: meta.mtime_sec,
+                                mtime_nsec: meta.mtime_nsec,
+                                algo: algo.as_str().to_string(),
+                                digest: digest.clone(),
+                            });
+                            if g.len() >= DB_BATCH_SIZE {
+                                Some(std::mem::take(&mut *g))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(batch) = to_flush {
+                            let _ = database.put_cached_hashes(&batch);
+                        }
+                    }
                 }
             }
             let done_now = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1147,6 +1187,8 @@ fn run_full_hash_batch(
             }
         })
         .map_err(|Cancelled| {
+            flush_live_buf();
+            flush_db_cache(db, pending_db_rows);
             emit_cancelled(
                 stage_name,
                 done_counter.load(Ordering::Relaxed) as u64,
@@ -1157,6 +1199,8 @@ fn run_full_hash_batch(
             );
             "deduplication cancelled".to_string()
         })?;
+
+    flush_live_buf();
 
     if check_cancelled(
         cancel,
@@ -1175,27 +1219,14 @@ fn run_full_hash_batch(
     for out in outcomes {
         match out.res {
             Ok(digest) => {
-                file_digests.insert(out.node_id, digest.clone());
+                file_digests.insert(out.node_id, digest);
                 if out.size > 0 {
                     hashed_nonzero_count += 1;
-                    if let Some(&idx) = scope.file_idx_by_id.get(&out.node_id) {
-                        let path_str = scope.files[idx].path.to_string_lossy().into_owned();
-                        pending_db_rows.push(CachedHashRow {
-                            path: path_str,
-                            size: out.size,
-                            mtime_sec: out.mtime_sec,
-                            mtime_nsec: out.mtime_nsec,
-                            algo: algo.as_str().to_string(),
-                            digest,
-                        });
-                        if pending_db_rows.len() >= DB_BATCH_SIZE {
-                            flush_db_cache(db, pending_db_rows);
-                        }
-                    }
                 }
-                let _ = (out.dev, out.ino);
+                let _ = (out.dev, out.ino, out.mtime_sec, out.mtime_nsec);
             }
             Err(ReadFailure::Cancelled) => {
+                flush_db_cache(db, pending_db_rows);
                 emit_cancelled(
                     stage_name,
                     done_counter.load(Ordering::Relaxed) as u64,
@@ -1322,7 +1353,8 @@ where
                 ) {
                     continue;
                 }
-                let c_recycle = in_recycle || cnode.is_recycle() || cname_bytes == b"#recycle";
+                let c_recycle =
+                    in_recycle || cnode.is_recycle() || is_recycle_dir_bytes(cname_bytes);
                 subdirs.push((cid, cpath, c_recycle));
             } else {
                 if is_volume_root_entry_in_dir(cname_bytes, &dir_path) {
@@ -1370,14 +1402,76 @@ fn is_volume_root_entry_in_dir(name: &[u8], parent_dir: &Path) -> bool {
     false
 }
 
+fn paths_eq_platform(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let sa = strip_extended_win_path(a)
+            .to_string_lossy()
+            .replace('/', "\\");
+        let sb = strip_extended_win_path(b)
+            .to_string_lossy()
+            .replace('/', "\\");
+        sa.trim_end_matches('\\')
+            .eq_ignore_ascii_case(sb.trim_end_matches('\\'))
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn strip_prefix_platform(target: &Path, root: &Path) -> Option<PathBuf> {
+    if let Ok(rel) = target.strip_prefix(root) {
+        return Some(rel.to_path_buf());
+    }
+    #[cfg(windows)]
+    {
+        let t_clean = strip_extended_win_path(target);
+        let r_clean = strip_extended_win_path(root);
+        let t_comps: Vec<Component<'_>> = t_clean.components().collect();
+        let r_comps: Vec<Component<'_>> = r_clean.components().collect();
+        if t_comps.len() < r_comps.len() {
+            return None;
+        }
+        for (tc, rc) in t_comps.iter().zip(r_comps.iter()) {
+            let ts = tc.as_os_str().to_string_lossy();
+            let rs = rc.as_os_str().to_string_lossy();
+            if !ts.eq_ignore_ascii_case(&rs) {
+                return None;
+            }
+        }
+        let mut rel = PathBuf::new();
+        for c in &t_comps[r_comps.len()..] {
+            rel.push(c.as_os_str());
+        }
+        Some(rel)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+fn name_bytes_eq_platform(tree_bytes: &[u8], target_bytes: &[u8]) -> bool {
+    #[cfg(windows)]
+    {
+        tree_bytes.eq_ignore_ascii_case(target_bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        tree_bytes == target_bytes
+    }
+}
+
 fn resolve_scope(
     tree: &ScanTree,
     scan_root: &Path,
     params: &ExactDedupeParams,
 ) -> Option<(NodeId, PathBuf, bool)> {
+    let scan_root_clean = strip_extended_win_path(scan_root);
     let target_path = match params.scope_path.as_deref().map(str::trim) {
-        Some(s) if !s.is_empty() => lexical_clean(Path::new(s)),
-        _ => scan_root.to_path_buf(),
+        Some(s) if !s.is_empty() => strip_extended_win_path(&lexical_clean(Path::new(s))),
+        _ => scan_root_clean.clone(),
     };
 
     if is_path_excluded_by_dsm(&target_path, params.ignore_eadir, params.include_recycle) {
@@ -1386,17 +1480,17 @@ fn resolve_scope(
 
     let in_recycle_prefix = path_has_recycle_component(&target_path);
 
-    if target_path == scan_root {
+    if paths_eq_platform(&target_path, &scan_root_clean) {
         let root_id = tree.root_id();
         if !tree.node(root_id).is_dir() {
             return None;
         }
-        return Some((root_id, target_path, in_recycle_prefix));
+        return Some((root_id, scan_root_clean, in_recycle_prefix));
     }
 
-    let rel = target_path.strip_prefix(scan_root).ok()?;
+    let rel = strip_prefix_platform(&target_path, &scan_root_clean)?;
     let mut cur_id = tree.root_id();
-    let mut cur_path = scan_root.to_path_buf();
+    let mut cur_path = scan_root_clean;
     let mut cur_recycle = in_recycle_prefix || tree.node(cur_id).is_recycle();
 
     for comp in rel.components() {
@@ -1406,7 +1500,7 @@ fn resolve_scope(
         let target_bytes = os_str_bytes(os_name);
         let mut found = None;
         for &cid in tree.children(cur_id) {
-            if tree.name_bytes(cid) == target_bytes.as_slice() {
+            if name_bytes_eq_platform(tree.name_bytes(cid), &target_bytes) {
                 found = Some(cid);
                 break;
             }
@@ -1416,7 +1510,7 @@ fn resolve_scope(
         if !cnode.is_dir() {
             return None;
         }
-        cur_path.push(os_name);
+        push_name_bytes(&mut cur_path, tree.name_bytes(cid));
         if is_excluded_dsm_dir(
             tree.name_bytes(cid),
             &cur_path,
@@ -1425,7 +1519,7 @@ fn resolve_scope(
         ) {
             return None;
         }
-        cur_recycle |= cnode.is_recycle() || tree.name_bytes(cid) == b"#recycle";
+        cur_recycle |= cnode.is_recycle() || is_recycle_dir_bytes(tree.name_bytes(cid));
         cur_id = cid;
     }
 
@@ -1495,7 +1589,7 @@ fn collect_scope_tree(
                         continue;
                     }
                     let c_recycle =
-                        frame.in_recycle || cnode.is_recycle() || cname_bytes == b"#recycle";
+                        frame.in_recycle || cnode.is_recycle() || is_recycle_dir_bytes(cname_bytes);
                     subdirs.push(Frame {
                         id: cid,
                         parent_dir: Some(frame.id),
@@ -1746,33 +1840,28 @@ fn collect_dir_relative_files(
     file_idx_by_id: &HashMap<NodeId, usize>,
     out: &mut Vec<(String, NodeId)>,
 ) {
-    let d = &dirs[dir_idx];
-    for &fid in &d.direct_files {
-        let f = &files[file_idx_by_id[&fid]];
-        let rel = if prefix.is_empty() {
-            f.name.clone()
-        } else {
-            format!("{prefix}/{}", f.name)
-        };
-        out.push((rel, fid));
-    }
-    for &cid in &d.direct_dirs {
-        let c_idx = dir_idx_by_id[&cid];
-        let cd = &dirs[c_idx];
-        let sub_prefix = if prefix.is_empty() {
-            cd.name.clone()
-        } else {
-            format!("{prefix}/{}", cd.name)
-        };
-        collect_dir_relative_files(
-            c_idx,
-            &sub_prefix,
-            dirs,
-            dir_idx_by_id,
-            files,
-            file_idx_by_id,
-            out,
-        );
+    let mut stack: Vec<(usize, String)> = vec![(dir_idx, prefix.to_string())];
+    while let Some((cur_idx, cur_prefix)) = stack.pop() {
+        let d = &dirs[cur_idx];
+        for &fid in &d.direct_files {
+            let f = &files[file_idx_by_id[&fid]];
+            let rel = if cur_prefix.is_empty() {
+                f.name.clone()
+            } else {
+                format!("{cur_prefix}/{}", f.name)
+            };
+            out.push((rel, fid));
+        }
+        for &cid in d.direct_dirs.iter().rev() {
+            let c_idx = dir_idx_by_id[&cid];
+            let cd = &dirs[c_idx];
+            let sub_prefix = if cur_prefix.is_empty() {
+                cd.name.clone()
+            } else {
+                format!("{cur_prefix}/{}", cd.name)
+            };
+            stack.push((c_idx, sub_prefix));
+        }
     }
 }
 
@@ -1797,10 +1886,10 @@ pub(crate) fn verify_file_lstat(entry: &mut FileEntry) -> bool {
     if dirstat_scan::platform::is_cloud_placeholder(&entry.path) {
         return false;
     }
-    let Ok(meta) = fs::symlink_metadata(&entry.path) else {
+    let Ok(meta) = fs::symlink_metadata(to_extended_win_path(&entry.path)) else {
         return false;
     };
-    if !meta.file_type().is_file() {
+    if !meta.file_type().is_file() || is_windows_link_reparse_point(&entry.path, &meta) {
         return false;
     }
     if meta.len() != entry.scan_size {
@@ -1843,7 +1932,8 @@ pub(crate) fn partial_hash_file(
     if dirstat_scan::platform::is_cloud_placeholder(&item.path) {
         return Err(ReadFailure::IoError);
     }
-    let mut f = File::open(&item.path).map_err(|_| ReadFailure::IoError)?;
+    let (mut f, _meta) =
+        open_regular_nofollow(&item.path, false).map_err(|_| ReadFailure::IoError)?;
     if !fstat_matches(&f, expected) {
         return Err(ReadFailure::Mutated);
     }
@@ -1886,7 +1976,8 @@ pub(crate) fn full_hash_file(
     if dirstat_scan::platform::is_cloud_placeholder(&item.path) {
         return Err(ReadFailure::IoError);
     }
-    let mut f = File::open(&item.path).map_err(|_| ReadFailure::IoError)?;
+    let (mut f, _meta) =
+        open_regular_nofollow(&item.path, false).map_err(|_| ReadFailure::IoError)?;
     if !fstat_matches(&f, expected) {
         return Err(ReadFailure::Mutated);
     }
@@ -2133,6 +2224,12 @@ fn is_eadir_name(name: &[u8]) -> bool {
     name == b"@eaDir" || name == b"@syno_ea"
 }
 
+fn is_recycle_dir_bytes(name: &[u8]) -> bool {
+    name == b"#recycle"
+        || name.eq_ignore_ascii_case(b"$Recycle.Bin")
+        || name.eq_ignore_ascii_case(b"RECYCLER")
+}
+
 fn is_dsm_always_excluded_name(name: &[u8]) -> bool {
     matches!(
         name,
@@ -2145,7 +2242,7 @@ fn is_dsm_always_excluded_name(name: &[u8]) -> bool {
             | b"@database"
             | b"@ActiveBackup"
             | b"@iSCSI"
-    )
+    ) || name.eq_ignore_ascii_case(b"System Volume Information")
 }
 
 fn is_volume_dir_name(name: &[u8]) -> bool {
@@ -2190,7 +2287,7 @@ fn is_excluded_dsm_dir(
     if ignore_eadir && is_eadir_name(dir_name) {
         return true;
     }
-    if !include_recycle && dir_name == b"#recycle" {
+    if !include_recycle && is_recycle_dir_bytes(dir_name) {
         return true;
     }
     is_volume_root_at_entry(dir_name, full_path)
@@ -2228,7 +2325,7 @@ fn is_path_excluded_by_dsm(path: &Path, ignore_eadir: bool, include_recycle: boo
 
 fn path_has_recycle_component(path: &Path) -> bool {
     path.components()
-        .any(|c| matches!(c, Component::Normal(n) if os_str_bytes(n) == b"#recycle"))
+        .any(|c| matches!(c, Component::Normal(n) if is_recycle_dir_bytes(&os_str_bytes(n))))
 }
 
 fn push_name_bytes(path: &mut PathBuf, name: &[u8]) {
@@ -2265,13 +2362,11 @@ pub(crate) fn meta_mtime(meta: &fs::Metadata) -> (i64, u32) {
 #[cfg(not(unix))]
 pub(crate) fn meta_mtime(meta: &fs::Metadata) -> (i64, u32) {
     use std::time::UNIX_EPOCH;
-    let secs = meta
-        .modified()
+    meta.modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    (secs, 0)
+        .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
+        .unwrap_or((0, 0))
 }
 
 #[cfg(test)]
@@ -2958,5 +3053,103 @@ mod tests {
         assert_eq!(report.reclaimable_bytes, parent_size + child_size);
         assert_eq!(report.physical_reclaimable_bytes, parent_size + child_size);
         assert_eq!(report.duplicate_files_count, 3);
+    }
+
+    #[test]
+    fn skips_windows_recycle_and_system_volume_info_when_include_recycle_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload = deterministic_bytes(80 * 1024, 55);
+
+        write_bytes(&dir.path().join("$Recycle.Bin/dup.bin"), &payload);
+        write_bytes(&dir.path().join("RECYCLER/dup.bin"), &payload);
+        write_bytes(
+            &dir.path().join("System Volume Information/dup.bin"),
+            &payload,
+        );
+        write_bytes(&dir.path().join("work/a.bin"), &payload);
+        write_bytes(&dir.path().join("work/b.bin"), &payload);
+
+        let platform = Arc::new(MockPlatform::default());
+        let snap = scan_dir(dir.path(), platform.clone());
+        let cancel = AtomicBool::new(false);
+
+        let report = find_exact_duplicates(
+            &cancel,
+            &snap,
+            &ExactDedupeParams {
+                include_recycle: false,
+                ..Default::default()
+            },
+            None,
+            platform.as_ref(),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(report.groups.len(), 1);
+        assert_eq!(report.groups[0].items.len(), 2);
+        for item in &report.groups[0].items {
+            assert!(!item.path.contains("$Recycle.Bin"));
+            assert!(!item.path.contains("RECYCLER"));
+            assert!(!item.path.contains("System Volume Information"));
+        }
+    }
+
+    #[test]
+    fn mid_batch_cancel_flushes_already_computed_hashes_to_sqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_dir = tempfile::tempdir().unwrap();
+        let db = Database::new_unchecked_for_test(db_dir.path()).unwrap();
+
+        // Write 6 identical files so Stage 3b hashes them sequentially on a rotational pool.
+        let payload = deterministic_bytes(70 * 1024, 99);
+        for i in 0..6 {
+            write_bytes(&dir.path().join(format!("f_{i}.bin")), &payload);
+        }
+
+        let dev = file_dev(&dir.path().join("f_0.bin"));
+        let platform = Arc::new(MockPlatform::default().with_rotational(dev, true));
+        let snap = scan_dir(dir.path(), platform.clone());
+        let cancel = AtomicBool::new(false);
+
+        // Cancel after full_hash starts — since we flush live_db_buf on cancel, any completed
+        // hashes are persisted in SQLite!
+        let saw_full = AtomicBool::new(false);
+        let res = find_exact_duplicates(
+            &cancel,
+            &snap,
+            &ExactDedupeParams::default(),
+            Some(&db),
+            platform.as_ref(),
+            |p| {
+                if p.stage == "full_hash" && p.files_done >= 1 {
+                    saw_full.store(true, Ordering::Relaxed);
+                    cancel.store(true, Ordering::Release);
+                }
+            },
+        );
+        // Even if all 6 finished before cancel fired or cancelled mid-way, DB must have cached hashes.
+        let mut cached_count = 0usize;
+        for i in 0..6 {
+            let p = dir.path().join(format!("f_{i}.bin"));
+            let m = fs::metadata(&p).unwrap();
+            let (sec, nsec) = meta_mtime(&m);
+            if db
+                .get_cached_hash(
+                    &p.to_string_lossy(),
+                    m.len(),
+                    sec,
+                    nsec,
+                    HashAlgo::Blake3.as_str(),
+                )
+                .unwrap()
+                .is_some()
+            {
+                cached_count += 1;
+            }
+        }
+        assert!(
+            cached_count > 0,
+            "expected computed hashes persisted in DB (res={res:?})"
+        );
     }
 }

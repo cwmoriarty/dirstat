@@ -52,6 +52,7 @@ pub struct IoScheduler<'a> {
     governor: LoadGovernor,
     cancel: &'a AtomicBool,
     dev_pool_cache: Mutex<HashMap<u64, PoolInfo>>,
+    pool_fiemap_supported: Mutex<HashMap<PoolId, bool>>,
     rayon_pool: OnceLock<Option<rayon::ThreadPool>>,
 }
 
@@ -62,6 +63,7 @@ impl<'a> IoScheduler<'a> {
             governor: LoadGovernor::new(),
             cancel,
             dev_pool_cache: Mutex::new(HashMap::new()),
+            pool_fiemap_supported: Mutex::new(HashMap::new()),
             rayon_pool: OnceLock::new(),
         }
     }
@@ -152,15 +154,19 @@ impl<'a> IoScheduler<'a> {
 
         let mut rotational_pools = Vec::new();
         let mut ssd_items = Vec::new();
-        for (_pool_id, (is_rotational, pool_items)) in pools {
+        for (pool_id, (is_rotational, pool_items)) in pools {
             if is_rotational {
-                rotational_pools.push(pool_items);
+                rotational_pools.push((pool_id, pool_items));
             } else {
                 ssd_items.extend(pool_items);
             }
         }
 
-        let total_len = rotational_pools.iter().map(Vec::len).sum::<usize>() + ssd_items.len();
+        let total_len = rotational_pools
+            .iter()
+            .map(|(_, items)| items.len())
+            .sum::<usize>()
+            + ssd_items.len();
         let mut all_results = Vec::with_capacity(total_len);
         let op_ref = &op;
 
@@ -172,11 +178,14 @@ impl<'a> IoScheduler<'a> {
 
         let mut rot_outcomes: Vec<Result<Vec<T>, Cancelled>> = Vec::new();
         let mut ssd_outcome: Result<Vec<T>, Cancelled> = Ok(Vec::new());
+        let mut worker_panic: Option<Box<dyn std::any::Any + Send>> = None;
 
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(rotational_pools.len());
-            for pool_items in rotational_pools {
-                handles.push(scope.spawn(move || self.run_rotational_pool(pool_items, op_ref)));
+            for (pool_id, pool_items) in rotational_pools {
+                handles.push(
+                    scope.spawn(move || self.run_rotational_pool(pool_id, pool_items, op_ref)),
+                );
             }
 
             if !ssd_items.is_empty() {
@@ -184,10 +193,20 @@ impl<'a> IoScheduler<'a> {
             }
 
             for handle in handles {
-                let res = handle.join().unwrap_or_else(|_| Err(Cancelled));
-                rot_outcomes.push(res);
+                match handle.join() {
+                    Ok(res) => rot_outcomes.push(res),
+                    Err(payload) => {
+                        if worker_panic.is_none() {
+                            worker_panic = Some(payload);
+                        }
+                    }
+                }
             }
         });
+
+        if let Some(payload) = worker_panic {
+            std::panic::resume_unwind(payload);
+        }
 
         for outcome in rot_outcomes {
             all_results.append(&mut outcome?);
@@ -202,6 +221,7 @@ impl<'a> IoScheduler<'a> {
 
     fn run_rotational_pool<T, F>(
         &self,
+        pool_id: PoolId,
         mut pool_items: Vec<ScheduledFile>,
         op: &F,
     ) -> Result<Vec<T>, Cancelled>
@@ -213,20 +233,63 @@ impl<'a> IoScheduler<'a> {
         // Pre-sort by inode/path before querying extents so inode metadata lookups are sequential on HDD.
         pool_items.sort_by(|a, b| a.ino.cmp(&b.ino).then_with(|| a.path.cmp(&b.path)));
 
+        // Probe FIEMAP once per pool; skip redundant `first_lba` syscalls if unsupported.
+        let cached_support = self
+            .pool_fiemap_supported
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&pool_id)
+            .copied();
+
+        let (fiemap_supported, probed_idx_lba) = match cached_support {
+            Some(supported) => (supported, None),
+            None => {
+                let probe_idx = pool_items
+                    .iter()
+                    .position(|it| it.size > 4096)
+                    .or_else(|| pool_items.iter().position(|it| it.size > 0));
+                if let Some(idx) = probe_idx {
+                    if self.cancel.load(Ordering::Acquire) {
+                        return Err(Cancelled);
+                    }
+                    let item = &pool_items[idx];
+                    let lba = self.platform.first_lba(&item.path, item.size).unwrap_or(0);
+                    let supported = lba > 0;
+                    self.pool_fiemap_supported
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(pool_id, supported);
+                    (supported, Some((idx, lba)))
+                } else {
+                    (false, None)
+                }
+            }
+        };
+
         let mut with_lba = Vec::with_capacity(pool_items.len());
-        for item in pool_items {
+        for (idx, item) in pool_items.into_iter().enumerate() {
             if self.cancel.load(Ordering::Acquire) {
                 return Err(Cancelled);
             }
-            let first_lba = self.platform.first_lba(&item.path, item.size).unwrap_or(0);
+            let first_lba = if !fiemap_supported {
+                0
+            } else if let Some((p_idx, p_lba)) = probed_idx_lba
+                && idx == p_idx
+            {
+                p_lba
+            } else {
+                self.platform.first_lba(&item.path, item.size).unwrap_or(0)
+            };
             with_lba.push((first_lba, item));
         }
 
-        with_lba.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| a.1.ino.cmp(&b.1.ino))
-                .then_with(|| a.1.path.cmp(&b.1.path))
-        });
+        if fiemap_supported {
+            with_lba.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.ino.cmp(&b.1.ino))
+                    .then_with(|| a.1.path.cmp(&b.1.path))
+            });
+        }
 
         let mut buf = vec![0u8; READ_BUFFER_BYTES];
         let mut out = Vec::with_capacity(with_lba.len());
@@ -520,5 +583,75 @@ mod tests {
                 PathBuf::from("/volume1/sub1/late.bin"),
             ]
         );
+    }
+
+    #[test]
+    fn rotational_pool_probes_fiemap_once_when_unsupported_and_propagates_worker_panics() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingUnsupportedFiemap {
+            calls: AtomicUsize,
+        }
+
+        impl PlatformOps for CountingUnsupportedFiemap {
+            fn pool_for_dev(&self, dev: u64, path: &Path) -> PoolInfo {
+                PoolInfo {
+                    id: dev,
+                    mount_path: path.to_string_lossy().into_owned(),
+                    fs_type: "exfat".to_string(),
+                    is_rotational: true,
+                }
+            }
+            fn inspect_extents(
+                &self,
+                _path: &Path,
+                logical_size: u64,
+            ) -> std::io::Result<ExtentSummary> {
+                Ok(ExtentSummary {
+                    first_lba: 0,
+                    physical_non_shared: logical_size,
+                    shared_bytes: 0,
+                    extent_digest: None,
+                })
+            }
+            fn first_lba(&self, _path: &Path, _logical_size: u64) -> std::io::Result<u64> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                Ok(0)
+            }
+            fn dedupe_extents(&self, _k: &Path, _t: &Path, _len: u64) -> std::io::Result<u64> {
+                Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "mock"))
+            }
+            fn mount_points(&self) -> HashSet<PathBuf> {
+                HashSet::new()
+            }
+        }
+
+        let platform = CountingUnsupportedFiemap {
+            calls: AtomicUsize::new(0),
+        };
+        let cancel = AtomicBool::new(false);
+        let sched = IoScheduler::new(&platform, &cancel);
+        let items: Vec<_> = (0..10)
+            .map(|i| ScheduledFile {
+                path: PathBuf::from(format!("/usb/file_{i}.bin")),
+                dev: 77,
+                ino: i + 1,
+                size: 8192,
+            })
+            .collect();
+
+        let res = sched.execute_reads(items.clone(), |it, _| it.ino).unwrap();
+        assert_eq!(res.len(), 10);
+        // Second batch on same pool should also skip first_lba!
+        let _ = sched.execute_reads(items.clone(), |it, _| it.ino).unwrap();
+        assert_eq!(platform.calls.load(Ordering::Relaxed), 1);
+
+        // Worker panic must propagate as a panic rather than Err(Cancelled).
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = sched.execute_reads(items, |_, _| -> usize {
+                panic!("boom");
+            });
+        }));
+        assert!(panicked.is_err());
     }
 }

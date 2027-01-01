@@ -1,5 +1,6 @@
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -11,6 +12,7 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use dirstat_scan::db::{Database, DbError};
 use dirstat_scan::models::{ScanOptions, ScanSnapshot, SnapshotSummary};
+use dirstat_scan::platform::{strip_extended_win_path, to_extended_win_path};
 use dirstat_scan::product::ProductKind;
 use dirstat_scan::scanner::{ScanError, Scanner};
 use dirstat_scan::tree_json::{
@@ -22,7 +24,6 @@ use futures_util::stream;
 use serde::Deserialize;
 use serde_json::json;
 use tokio_stream::StreamExt as _;
-use tokio_stream::wrappers::BroadcastStream;
 
 use crate::alerts;
 use crate::media;
@@ -31,13 +32,31 @@ use crate::watcher::FsWatcher;
 use super::middleware::api_error;
 use super::{AppState, MAX_BODY_LIMIT};
 
+pub(super) struct ScanLaunchGuard(Arc<AtomicBool>);
+
+impl ScanLaunchGuard {
+    pub(super) fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(Arc::clone(flag)))
+    }
+}
+
+impl Drop for ScanLaunchGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_scan_task(
     db: Arc<Database>,
     scanner: Arc<Scanner>,
     watcher: Option<Arc<FsWatcher>>,
     active_scan_root: Arc<Mutex<Option<PathBuf>>>,
+    last_scan_save_error: Arc<Mutex<Option<String>>>,
     allowed_media_roots: Arc<RwLock<media::AllowedMediaRootsCache>>,
+    launch_guard: ScanLaunchGuard,
     target_path: PathBuf,
     opts_override: Option<ScanOptions>,
     scheduled: bool,
@@ -53,15 +72,16 @@ pub(super) async fn execute_scan_task(
             *self
                 .active_scan_root
                 .lock()
-                .expect("active_scan_root mutex poisoned") = None;
+                .unwrap_or_else(|e| e.into_inner()) = None;
             media::invalidate_allowed_media_roots_cache(&self.allowed_media_roots);
         }
     }
-    *active_scan_root
+    *last_scan_save_error
         .lock()
-        .expect("active_scan_root mutex poisoned") = Some(target_path.clone());
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    *active_scan_root.lock().unwrap_or_else(|e| e.into_inner()) = Some(target_path.clone());
     media::invalidate_allowed_media_roots_cache(&allowed_media_roots);
-    let _active_root_guard = ActiveRootGuard {
+    let active_root_guard = ActiveRootGuard {
         active_scan_root,
         allowed_media_roots: Arc::clone(&allowed_media_roots),
     };
@@ -108,24 +128,49 @@ pub(super) async fn execute_scan_task(
     let db_hook = Arc::clone(&db);
     let sc_clone = Arc::clone(&scanner);
     let path_clone = target_path.clone();
+    let save_err_hook = Arc::clone(&last_scan_save_error);
 
     let res = tokio::task::spawn_blocking(move || {
         sc_clone.scan_path_with_hook(&path_clone, opts, |snapshot| {
-            if let Ok(saved_id) = db_hook.save_snapshot(snapshot) {
-                snapshot.id = saved_id;
-            }
-            if retention_days > 0 || max_snapshots > 0 {
-                let _ = db_hook.prune_retention(retention_days, max_snapshots);
+            match db_hook.save_snapshot(snapshot) {
+                Ok(saved_id) => {
+                    snapshot.id = saved_id;
+                    if (retention_days > 0 || max_snapshots > 0)
+                        && let Err(err) = db_hook.prune_retention(retention_days, max_snapshots)
+                    {
+                        eprintln!("[Scan] Warning: snapshot retention prune failed: {err}");
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("Failed to save scan snapshot: {err}");
+                    eprintln!("[Scan] ERROR: {msg}");
+                    *save_err_hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+                }
             }
         })
     })
     .await
     .map_err(|e| e.to_string())?;
 
+    // Release active scan guards immediately now that scanner.latest_result and DB are updated.
+    drop(active_root_guard);
+    drop(launch_guard);
+
     match res {
         Ok(snapshot) => {
-            if let Some(ref w) = watcher {
-                w.watch_path(Path::new(&snapshot.root_path));
+            if let Some(save_err) = last_scan_save_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
+                return Err(save_err);
+            }
+            if let Some(w) = watcher {
+                let watch_root = PathBuf::from(&snapshot.root_path);
+                let total_dirs = snapshot.total_dirs;
+                tokio::task::spawn_blocking(move || {
+                    w.watch_path_if_within_limit(&watch_root, total_dirs);
+                });
             }
             if scheduled && !alert_cfg.webhook_url.trim().is_empty() {
                 let alert_snapshot = snapshot.clone();
@@ -184,7 +229,8 @@ pub(super) fn validate_scan_root_containment(
     }
     let canon_bases: Vec<PathBuf> = base_scan_roots
         .iter()
-        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .filter_map(|p| std::fs::canonicalize(to_extended_win_path(p)).ok())
+        .map(|p| strip_extended_win_path(&p))
         .collect();
     if canon_bases.is_empty() {
         return Err((
@@ -193,8 +239,9 @@ pub(super) fn validate_scan_root_containment(
         ));
     }
 
-    match std::fs::canonicalize(path) {
+    match std::fs::canonicalize(to_extended_win_path(path)) {
         Ok(canon) => {
+            let canon = strip_extended_win_path(&canon);
             if canon_bases.iter().any(|b| canon.starts_with(b)) {
                 Ok(())
             } else {
@@ -205,11 +252,11 @@ pub(super) fn validate_scan_root_containment(
             }
         }
         Err(err) if allow_missing_inside_base && err.kind() == std::io::ErrorKind::NotFound => {
-            let lex = lexical_clean(path);
+            let lex = strip_extended_win_path(&lexical_clean(path));
             let lex_bases: Vec<PathBuf> = base_scan_roots
                 .iter()
                 .filter(|p| p.is_absolute())
-                .map(|p| lexical_clean(p))
+                .map(|p| strip_extended_win_path(&lexical_clean(p)))
                 .collect();
             let lex_inside = canon_bases
                 .iter()
@@ -222,17 +269,37 @@ pub(super) fn validate_scan_root_containment(
                 ));
             }
             // Also check for any symlink ancestor escaping base_scan_roots.
+            // Combine Windows drive `Prefix` + `RootDir` before calling `symlink_metadata`.
             let mut prefix = PathBuf::new();
             for comp in path.components() {
-                prefix.push(comp.as_os_str());
-                match std::fs::symlink_metadata(&prefix) {
+                match comp {
+                    Component::Prefix(p) => {
+                        prefix.push(p.as_os_str());
+                        continue;
+                    }
+                    Component::RootDir => {
+                        prefix.push(comp.as_os_str());
+                        continue;
+                    }
+                    Component::CurDir => continue,
+                    Component::ParentDir => {
+                        prefix.pop();
+                        continue;
+                    }
+                    Component::Normal(seg) => {
+                        prefix.push(seg);
+                    }
+                }
+                match std::fs::symlink_metadata(to_extended_win_path(&prefix)) {
                     Ok(meta) if meta.file_type().is_symlink() => {
-                        let Ok(canon_prefix) = std::fs::canonicalize(&prefix) else {
+                        let Ok(canon_prefix) = std::fs::canonicalize(to_extended_win_path(&prefix))
+                        else {
                             return Err((
                                 StatusCode::FORBIDDEN,
                                 "Path is outside allowed scan roots".to_string(),
                             ));
                         };
+                        let canon_prefix = strip_extended_win_path(&canon_prefix);
                         if !canon_bases.iter().any(|b| canon_prefix.starts_with(b)) {
                             return Err((
                                 StatusCode::FORBIDDEN,
@@ -309,6 +376,9 @@ pub(super) async fn handle_scan(State(state): State<Arc<AppState>>, body: Bytes)
     if state.scanner.is_active() {
         return api_error(StatusCode::CONFLICT, "A scan is already in progress");
     }
+    let Some(launch_guard) = ScanLaunchGuard::try_acquire(&state.scan_launch_active) else {
+        return api_error(StatusCode::CONFLICT, "A scan is already in progress");
+    };
 
     let opts_override = if req.skip_snapshots.is_some()
         || req.one_filesystem.is_some()
@@ -341,6 +411,7 @@ pub(super) async fn handle_scan(State(state): State<Arc<AppState>>, body: Bytes)
     let scanner = Arc::clone(&state.scanner);
     let watcher = state.watcher.clone();
     let active_scan_root = Arc::clone(&state.active_scan_root);
+    let last_scan_save_error = Arc::clone(&state.last_scan_save_error);
     let allowed_media_roots = Arc::clone(&state.allowed_media_roots);
     let allow_local_webhooks = state.allow_local_webhooks;
     let product = state.product;
@@ -350,7 +421,9 @@ pub(super) async fn handle_scan(State(state): State<Arc<AppState>>, body: Bytes)
             scanner,
             watcher,
             active_scan_root,
+            last_scan_save_error,
             allowed_media_roots,
+            launch_guard,
             clean_path,
             opts_override,
             false,
@@ -378,22 +451,87 @@ pub(super) async fn handle_scan_cancel(State(state): State<Arc<AppState>>) -> Re
 }
 
 pub(super) async fn handle_scan_status(State(state): State<Arc<AppState>>) -> Response {
-    axum::Json(state.scanner.status()).into_response()
+    let mut status = state.scanner.status();
+    if state.scan_launch_active.load(Ordering::Acquire) {
+        status.active = true;
+    } else if !status.active
+        && status.error.is_empty()
+        && let Some(save_err) = state
+            .last_scan_save_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    {
+        status.error = save_err;
+    }
+    axum::Json(status).into_response()
 }
 
 pub(super) async fn handle_scan_events(
     State(state): State<Arc<AppState>>,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, std::convert::Infallible>>> {
-    let initial_status = state.scanner.status();
+    let mut initial_status = state.scanner.status();
+    if !initial_status.active
+        && initial_status.error.is_empty()
+        && let Some(save_err) = state
+            .last_scan_save_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    {
+        initial_status.error = save_err;
+    }
     let rx = state.scanner.subscribe();
+    let shutdown_rx = state.shutdown_rx.clone();
+    let save_err_slot = Arc::clone(&state.last_scan_save_error);
 
-    let initial = stream::once(async move { Ok(sse_json_event(&initial_status)) });
-    let updates = BroadcastStream::new(rx).filter_map(|item| match item {
-        Ok(progress) => Some(Ok(sse_json_event(&progress))),
-        Err(_) => None,
-    });
+    let events = stream::unfold(
+        (Some(initial_status), rx, shutdown_rx, save_err_slot),
+        |(mut initial, mut rx, mut shutdown, save_err_slot)| async move {
+            if *shutdown.borrow() {
+                return None;
+            }
+            if let Some(first) = initial.take() {
+                return Some((
+                    Ok(sse_json_event(&first)),
+                    (None, rx, shutdown, save_err_slot),
+                ));
+            }
+            loop {
+                tokio::select! {
+                    biased;
+                    res = shutdown.changed() => {
+                        if res.is_err() || *shutdown.borrow() {
+                            return None;
+                        }
+                    }
+                    item = rx.recv() => {
+                        match item {
+                            Ok(mut progress) => {
+                                if !progress.active
+                                    && progress.error.is_empty()
+                                    && let Some(save_err) = save_err_slot
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .clone()
+                                {
+                                    progress.error = save_err;
+                                }
+                                return Some((
+                                    Ok(sse_json_event(&progress)),
+                                    (None, rx, shutdown, save_err_slot),
+                                ));
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                        }
+                    }
+                }
+            }
+        },
+    );
 
-    Sse::new(initial.chain(updates)).keep_alive(
+    Sse::new(events).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(25))
             .text("keepalive"),
@@ -419,11 +557,19 @@ pub(super) fn resolve_max_children(q: &TreeQuery) -> usize {
     }
 }
 
-pub(super) fn snapshot_etag(id: &str, max_children: usize) -> String {
-    format!("W/\"{id}-{max_children}\"")
+pub(super) fn snapshot_etag(id: &str, max_children: usize, max_depth: Option<usize>) -> String {
+    match max_depth {
+        Some(depth) => format!("W/\"{id}-{max_children}-{depth}\""),
+        None => format!("W/\"{id}-{max_children}-auto\""),
+    }
 }
 
-pub(super) fn matches_etag(headers: &HeaderMap, id: &str, max_children: usize) -> bool {
+pub(super) fn matches_etag(
+    headers: &HeaderMap,
+    id: &str,
+    max_children: usize,
+    max_depth: Option<usize>,
+) -> bool {
     if id.is_empty() {
         return false;
     }
@@ -433,13 +579,20 @@ pub(super) fn matches_etag(headers: &HeaderMap, id: &str, max_children: usize) -
     else {
         return false;
     };
-    let needle = format!("\"{id}-{max_children}\"");
+    let needle = match max_depth {
+        Some(depth) => format!("\"{id}-{max_children}-{depth}\""),
+        None => format!("\"{id}-{max_children}-auto\""),
+    };
     raw.trim() == "*" || raw.contains(&needle)
 }
 
-pub(super) fn not_modified_response(id: &str, max_children: usize) -> Response {
+pub(super) fn not_modified_response(
+    id: &str,
+    max_children: usize,
+    max_depth: Option<usize>,
+) -> Response {
     let mut resp = StatusCode::NOT_MODIFIED.into_response();
-    if let Ok(val) = HeaderValue::from_str(&snapshot_etag(id, max_children)) {
+    if let Ok(val) = HeaderValue::from_str(&snapshot_etag(id, max_children, max_depth)) {
         resp.headers_mut().insert(header::ETAG, val);
     }
     resp.headers_mut()
@@ -531,6 +684,47 @@ where
     resp
 }
 
+pub(super) async fn stream_optional_blocking_writer<F>(
+    content_type: &'static str,
+    not_found_msg: &'static str,
+    writer_fn: F,
+) -> Response
+where
+    F: FnOnce(&mut BlockingChannelWriter) -> std::io::Result<bool> + Send + 'static,
+{
+    let (tx, mut rx) =
+        tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(STREAM_CHANNEL_CAPACITY);
+    tokio::task::spawn_blocking(move || {
+        let mut writer = BlockingChannelWriter::new(tx.clone());
+        let res = match writer_fn(&mut writer) {
+            Ok(true) => writer.flush(),
+            Ok(false) => Ok(()),
+            Err(err) => Err(err),
+        };
+        if let Err(err) = res
+            && err.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            let _ = tx.blocking_send(Err(err));
+        }
+    });
+
+    match rx.recv().await {
+        Some(Ok(first_chunk)) => {
+            let tail = stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|item| (item, rx))
+            });
+            let body_stream = stream::once(async move { Ok(first_chunk) }).chain(tail);
+            let mut resp = Response::new(Body::from_stream(body_stream));
+            *resp.status_mut() = StatusCode::OK;
+            resp.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            resp
+        }
+        Some(Err(err)) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        None => api_error(StatusCode::NOT_FOUND, not_found_msg),
+    }
+}
+
 pub(super) fn write_snapshot_response(
     snap: ScanSnapshot,
     max_children: usize,
@@ -538,7 +732,8 @@ pub(super) fn write_snapshot_response(
 ) -> Response {
     let mut extra_headers = Vec::new();
     if !snap.id.is_empty()
-        && let Ok(val) = HeaderValue::from_str(&snapshot_etag(&snap.id, max_children))
+        && let Ok(val) =
+            HeaderValue::from_str(&snapshot_etag(&snap.id, max_children, requested_depth))
     {
         extra_headers.push((header::ETAG, val));
         extra_headers.push((header::CACHE_CONTROL, HeaderValue::from_static("no-cache")));
@@ -596,8 +791,8 @@ pub(super) async fn handle_scan_latest(
     let max_children = resolve_max_children(&q);
 
     if let Some(snap) = state.scanner.latest_result() {
-        if matches_etag(&headers, &snap.id, max_children) {
-            return not_modified_response(&snap.id, max_children);
+        if matches_etag(&headers, &snap.id, max_children, q.max_depth) {
+            return not_modified_response(&snap.id, max_children, q.max_depth);
         }
         return write_snapshot_response(snap, max_children, q.max_depth);
     }
@@ -616,8 +811,8 @@ pub(super) async fn handle_scan_latest(
         return api_error(StatusCode::NOT_FOUND, "No scan result available yet");
     };
 
-    if matches_etag(&headers, &id, max_children) {
-        return not_modified_response(&id, max_children);
+    if matches_etag(&headers, &id, max_children, q.max_depth) {
+        return not_modified_response(&id, max_children, q.max_depth);
     }
 
     let db = Arc::clone(&state.db);
@@ -666,8 +861,8 @@ pub(super) async fn handle_history_item_get(
         return api_error(StatusCode::BAD_REQUEST, "Invalid snapshot ID");
     }
     let max_children = resolve_max_children(&q);
-    if matches_etag(&headers, &id, max_children) {
-        return not_modified_response(&id, max_children);
+    if matches_etag(&headers, &id, max_children, q.max_depth) {
+        return not_modified_response(&id, max_children, q.max_depth);
     }
 
     if let Some(snap) = state.scanner.latest_result().filter(|s| s.id == id) {

@@ -9,14 +9,15 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::broadcast;
 
-use crate::bloat::{BloatAccumulator, is_dsm_system_or_bloat_dir};
+use crate::bloat::{BloatAccumulator, is_dsm_system_or_bloat_dir, is_known_dsm_internal_dir};
 use crate::models::{
     AccessError, BloatCategory, ExtensionStat, ScanOptions, ScanProgress, ScanSnapshot,
     new_uuid_v4, now_rfc3339, now_unix_secs,
 };
 use crate::platform::PlatformOps;
+use crate::product::ProductKind;
 use crate::tree::{
-    ArenaNode, DirCounts, NodeId, ScanTree, ScanTreeBuilder, extract_extension, join_unix_path,
+    ArenaNode, DirCounts, NodeId, ScanTree, ScanTreeBuilder, extract_extension, join_display_path,
 };
 use crate::volumes::{extract_volume_root, get_volume_capacity, inspect_btrfs, lexical_clean};
 
@@ -53,7 +54,7 @@ impl From<io::Error> for ScanError {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct ScannerState {
     active: bool,
     start_time: Option<Instant>,
@@ -63,6 +64,7 @@ struct ScannerState {
     estimated_bytes: u64,
     current_path: String,
     cancel_flag: Option<Arc<AtomicBool>>,
+    work_queue: Option<Arc<WorkQueue>>,
 }
 
 pub struct Scanner {
@@ -92,16 +94,19 @@ impl Scanner {
     }
 
     pub fn cancel(&self) {
-        let flag = {
+        let (flag, queue) = {
             let guard = self.state.lock().expect("scanner lock poisoned");
             if guard.active {
-                guard.cancel_flag.clone()
+                (guard.cancel_flag.clone(), guard.work_queue.clone())
             } else {
-                None
+                (None, None)
             }
         };
         if let Some(flag) = flag {
             flag.store(true, Ordering::Release);
+        }
+        if let Some(queue) = queue {
+            queue.wake_all();
         }
     }
 
@@ -190,9 +195,27 @@ impl Scanner {
         F: FnOnce(&mut ScanSnapshot),
     {
         let abs_path = clean_abs_path(root)?;
-        let root_meta = match fs::metadata(&abs_path) {
+        if is_virtual_system_root(&abs_path) {
+            return Err(ScanError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to scan virtual system filesystem: {}",
+                    abs_path.display()
+                ),
+            )));
+        }
+        let root_meta = match fs::metadata(crate::platform::to_extended_win_path(&abs_path)) {
             Ok(m) => m,
-            Err(_) => return Err(ScanError::PathNotFound(abs_path)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(ScanError::PathNotFound(abs_path));
+            }
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                return Err(ScanError::Io(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("permission denied accessing {}: {e}", abs_path.display()),
+                )));
+            }
+            Err(e) => return Err(ScanError::Io(e)),
         };
         if !root_meta.is_dir() {
             return Err(ScanError::NotADirectory(abs_path));
@@ -212,6 +235,7 @@ impl Scanner {
             guard.estimated_bytes = opts.estimated_bytes;
             guard.current_path = abs_path.to_string_lossy().into_owned();
             guard.cancel_flag = Some(Arc::clone(&cancel_flag));
+            guard.work_queue = None;
         }
         self.scanned_files.store(0, Ordering::Relaxed);
         self.scanned_dirs.store(0, Ordering::Relaxed);
@@ -244,16 +268,19 @@ impl Scanner {
         let mut worker_arenas: Vec<WorkerArena> =
             (0..num_workers).map(|_| WorkerArena::default()).collect();
 
-        // Seed worker 0 node 0 with the root directory.
+        // Seed worker 0 node 0 with the root directory (preserving "C:\" on Windows drives).
         let root_name_str = abs_path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "/".to_string());
-        let root_name_bytes = abs_path
-            .file_name()
-            .map(os_str_bytes)
-            .unwrap_or_else(|| b"/".to_vec());
-        let root_is_recycle = root_name_str == "#recycle";
+            .unwrap_or_else(|| {
+                let s = abs_path.to_string_lossy().into_owned();
+                if s.is_empty() { "/".to_string() } else { s }
+            });
+        let root_name_bytes = abs_path.file_name().map(os_str_bytes).unwrap_or_else(|| {
+            let raw = os_str_bytes(abs_path.as_os_str());
+            if raw.is_empty() { b"/".to_vec() } else { raw }
+        });
+        let root_is_recycle = is_recycle_dir_name(&root_name_str);
         let root_is_syno_meta = root_name_str == "@eaDir" || root_name_str == "@syno_ea";
         let root_in_dsm = is_dsm_system_or_bloat_dir(&root_name_str);
 
@@ -276,15 +303,26 @@ impl Scanner {
             has_error: false,
         });
 
-        let work_queue = WorkQueue::new(WorkItem {
+        let work_queue = Arc::new(WorkQueue::new(WorkItem {
             path: abs_path.clone(),
             worker_id: 0,
             local_idx: 0,
             in_dsm_or_bloat: root_in_dsm,
-        });
+        }));
+        {
+            let mut guard = self.state.lock().expect("scanner lock poisoned");
+            guard.work_queue = Some(Arc::clone(&work_queue));
+        }
 
         let seen_inodes: [Mutex<HashSet<(u64, u64)>>; 16] =
             std::array::from_fn(|_| Mutex::new(HashSet::new()));
+        let visited_dirs = Mutex::new({
+            let mut set = HashSet::new();
+            if root_ino != 0 {
+                set.insert((root_dev, root_ino));
+            }
+            set
+        });
         let hardlink_saved_bytes = AtomicU64::new(0);
         let stale_cutoff = if opts.stale_access_days > 0 {
             Some(now_unix_secs().saturating_sub(i64::from(opts.stale_access_days) * 86_400))
@@ -292,20 +330,26 @@ impl Scanner {
             None
         };
 
+        let root_is_slash = abs_path == Path::new("/");
+        let root_is_macos_data = abs_path == Path::new("/System/Volumes/Data");
+
         let ticker_stop = TickerStop::new();
         let ctx = TraverseCtx {
             opts: &opts,
             root_dev,
+            root_is_slash,
+            root_is_macos_data,
             mounts: &mounts,
             excluder: &excluder,
             cancel_flag: &cancel_flag,
             seen_inodes: &seen_inodes,
+            visited_dirs: &visited_dirs,
             hardlink_saved_bytes: &hardlink_saved_bytes,
             stale_cutoff,
             scanner: self,
         };
 
-        std::thread::scope(|scope| {
+        let scan_result: Result<ScanSnapshot, ScanError> = std::thread::scope(|scope| {
             let stop_ref = &ticker_stop;
             let cancel_ref = &cancel_flag;
             scope.spawn(move || {
@@ -316,134 +360,156 @@ impl Scanner {
                     let _ = self.tx.send(self.status());
                 }
             });
+            let _ticker_guard = TickerStopGuard(&ticker_stop);
 
-            let mut handles = Vec::with_capacity(num_workers);
-            for (worker_idx, arena) in worker_arenas.iter_mut().enumerate() {
-                let q = &work_queue;
-                let c = &ctx;
-                handles.push(scope.spawn(move || {
-                    run_worker(worker_idx as u16, arena, q, c);
-                }));
-            }
-            for h in handles {
-                let _ = h.join();
-            }
-            ticker_stop.signal();
-        });
+            std::thread::scope(|worker_scope| {
+                let mut handles = Vec::with_capacity(num_workers);
+                for (worker_idx, arena) in worker_arenas.iter_mut().enumerate() {
+                    let q = work_queue.as_ref();
+                    let c = &ctx;
+                    handles.push(worker_scope.spawn(move || {
+                        run_worker(worker_idx as u16, arena, q, c);
+                    }));
+                }
+                for h in handles {
+                    let _ = h.join();
+                }
+            });
 
-        if cancel_flag.load(Ordering::Acquire) {
-            active_guard.disarm();
-            self.finish_failed(ScanError::Cancelled.to_string());
-            return Err(ScanError::Cancelled);
-        }
-
-        self.set_current_path("Saving snapshot");
-
-        let mut stale_bytes = 0u64;
-        let mut stale_files = 0u64;
-        let mut cloud_only_files = 0u64;
-        let mut cloud_only_bytes = 0u64;
-        let mut snapshot_bloat_roots = Vec::new();
-        for arena in &mut worker_arenas {
-            stale_bytes = stale_bytes.saturating_add(arena.stale_bytes);
-            stale_files = stale_files.saturating_add(arena.stale_files);
-            cloud_only_files = cloud_only_files.saturating_add(arena.cloud_only_files);
-            cloud_only_bytes = cloud_only_bytes.saturating_add(arena.cloud_only_bytes);
-            snapshot_bloat_roots.append(&mut arena.snapshot_roots);
-        }
-
-        let (mut tree, inaccessible_dirs, access_errors) = merge_worker_arenas(worker_arenas);
-
-        let root_path_str = abs_path.to_string_lossy().into_owned();
-        let (ext_stats, mut bloat_acc, recycle_bytes, syno_meta_bytes) = aggregate_and_sort(
-            &mut tree,
-            &root_path_str,
-            opts.scan_dsm_internals,
-            opts.product,
-        );
-
-        if opts.skip_snapshots && opts.scan_dsm_internals && !snapshot_bloat_roots.is_empty() {
-            collect_snapshot_bloat(
-                &snapshot_bloat_roots,
-                self.platform.as_ref(),
-                &opts,
-                &mounts,
-                root_dev,
-                &cancel_flag,
-                &mut bloat_acc,
-            );
             if cancel_flag.load(Ordering::Acquire) {
-                active_guard.disarm();
-                self.finish_failed(ScanError::Cancelled.to_string());
                 return Err(ScanError::Cancelled);
             }
-        }
 
-        let bloat_report = bloat_acc.finish(stale_bytes, stale_files, opts.stale_access_days);
+            self.set_current_path("Saving snapshot");
 
-        let root_node = tree.node(tree.root_id());
-        let root_counts = tree.dir_counts(tree.root_id());
-        let total_bytes = root_node.size;
-        let total_allocated = root_node.allocated;
-        let total_files = root_counts.files;
-        let total_dirs = root_counts.dirs;
+            let mut stale_bytes = 0u64;
+            let mut stale_files = 0u64;
+            let mut cloud_only_files = 0u64;
+            let mut cloud_only_bytes = 0u64;
+            let mut snapshot_bloat_roots = Vec::new();
+            for arena in &mut worker_arenas {
+                stale_bytes = stale_bytes.saturating_add(arena.stale_bytes);
+                stale_files = stale_files.saturating_add(arena.stale_files);
+                cloud_only_files = cloud_only_files.saturating_add(arena.cloud_only_files);
+                cloud_only_bytes = cloud_only_bytes.saturating_add(arena.cloud_only_bytes);
+                snapshot_bloat_roots.append(&mut arena.snapshot_roots);
+            }
 
-        let mut extensions: Vec<ExtensionStat> = ext_stats
-            .into_iter()
-            .map(|(ext, mut st)| {
-                if total_bytes > 0 {
-                    st.percentage = (st.size as f64 / total_bytes as f64) * 100.0;
+            let Some((mut tree, inaccessible_dirs, access_errors)) =
+                merge_worker_arenas(worker_arenas, &cancel_flag)
+            else {
+                return Err(ScanError::Cancelled);
+            };
+
+            let root_path_str = abs_path.to_string_lossy().into_owned();
+            let Some((ext_stats, mut bloat_acc, recycle_bytes, syno_meta_bytes)) =
+                aggregate_and_sort(
+                    &mut tree,
+                    &root_path_str,
+                    opts.scan_dsm_internals,
+                    opts.product,
+                    &cancel_flag,
+                )
+            else {
+                return Err(ScanError::Cancelled);
+            };
+
+            if opts.product == ProductKind::SynDirStat
+                && opts.skip_snapshots
+                && opts.scan_dsm_internals
+                && !snapshot_bloat_roots.is_empty()
+            {
+                collect_snapshot_bloat(
+                    &snapshot_bloat_roots,
+                    self.platform.as_ref(),
+                    &opts,
+                    &mounts,
+                    root_dev,
+                    &cancel_flag,
+                    &mut bloat_acc,
+                );
+                if cancel_flag.load(Ordering::Acquire) {
+                    return Err(ScanError::Cancelled);
                 }
-                ExtensionStat { ext, ..st }
-            })
-            .collect();
-        extensions.sort_by(|a, b| {
-            b.size
-                .cmp(&a.size)
-                .then_with(|| b.count.cmp(&a.count))
-                .then_with(|| a.ext.cmp(&b.ext))
+            }
+
+            let bloat_report = bloat_acc.finish(stale_bytes, stale_files, opts.stale_access_days);
+
+            let root_node = tree.node(tree.root_id());
+            let root_counts = tree.dir_counts(tree.root_id());
+            let total_bytes = root_node.size;
+            let total_allocated = root_node.allocated;
+            let total_files = root_counts.files;
+            let total_dirs = root_counts.dirs;
+
+            let mut extensions: Vec<ExtensionStat> = ext_stats
+                .into_iter()
+                .map(|(ext, mut st)| {
+                    if total_bytes > 0 {
+                        st.percentage = (st.size as f64 / total_bytes as f64) * 100.0;
+                    }
+                    ExtensionStat { ext, ..st }
+                })
+                .collect();
+            extensions.sort_by(|a, b| {
+                b.size
+                    .cmp(&a.size)
+                    .then_with(|| b.count.cmp(&a.count))
+                    .then_with(|| a.ext.cmp(&b.ext))
+            });
+
+            let vol_info = get_volume_capacity(&abs_path, self.platform.as_ref());
+            let btrfs_info = inspect_btrfs(
+                &abs_path,
+                Some(&vol_info),
+                total_allocated,
+                self.platform.as_ref(),
+            );
+            let duration_secs = start_time.elapsed().as_secs_f64();
+
+            let mut snapshot = ScanSnapshot {
+                id: new_uuid_v4(),
+                created_at: now_rfc3339(),
+                volume_path: extract_volume_root(&abs_path),
+                root_path: root_path_str,
+                total_bytes,
+                total_allocated,
+                total_files,
+                total_dirs,
+                duration_secs,
+                recycle_bytes,
+                syno_meta_bytes,
+                hardlink_saved_bytes: hardlink_saved_bytes.load(Ordering::Relaxed),
+                cloud_only_files,
+                cloud_only_bytes,
+                inaccessible_dirs,
+                access_errors,
+                extensions,
+                volume_info: Some(vol_info),
+                btrfs_info: Some(btrfs_info),
+                bloat_report,
+                tree: Arc::new(tree),
+            };
+
+            on_complete(&mut snapshot);
+            Ok(snapshot)
         });
 
-        let vol_info = get_volume_capacity(&abs_path, self.platform.as_ref());
-        let btrfs_info = inspect_btrfs(
-            &abs_path,
-            Some(&vol_info),
-            total_allocated,
-            self.platform.as_ref(),
-        );
-        let duration_secs = start_time.elapsed().as_secs_f64();
-
-        let mut snapshot = ScanSnapshot {
-            id: new_uuid_v4(),
-            created_at: now_rfc3339(),
-            volume_path: extract_volume_root(&abs_path),
-            root_path: root_path_str,
-            total_bytes,
-            total_allocated,
-            total_files,
-            total_dirs,
-            duration_secs,
-            recycle_bytes,
-            syno_meta_bytes,
-            hardlink_saved_bytes: hardlink_saved_bytes.load(Ordering::Relaxed),
-            cloud_only_files,
-            cloud_only_bytes,
-            inaccessible_dirs,
-            access_errors,
-            extensions,
-            volume_info: Some(vol_info),
-            btrfs_info: Some(btrfs_info),
-            bloat_report,
-            tree: Arc::new(tree),
+        let snapshot = match scan_result {
+            Ok(snap) => snap,
+            Err(err) => {
+                active_guard.disarm();
+                self.finish_failed(err.to_string());
+                return Err(err);
+            }
         };
-
-        on_complete(&mut snapshot);
 
         {
             let mut guard = self.state.lock().expect("scanner lock poisoned");
             guard.active = false;
-            guard.elapsed_seconds = duration_secs;
+            guard.elapsed_seconds = snapshot.duration_secs;
             guard.cancel_flag = None;
+            guard.work_queue = None;
             guard.latest_result = Some(snapshot.clone());
         }
         let _ = self.tx.send(self.status());
@@ -468,6 +534,7 @@ impl Scanner {
                 .map(|t| t.elapsed().as_secs_f64())
                 .unwrap_or(0.0);
             guard.cancel_flag = None;
+            guard.work_queue = None;
             guard.last_error = err_msg;
         }
         let _ = self.tx.send(self.status());
@@ -525,6 +592,42 @@ impl TickerStop {
     }
 }
 
+struct TickerStopGuard<'a>(&'a TickerStop);
+
+impl Drop for TickerStopGuard<'_> {
+    fn drop(&mut self) {
+        self.0.signal();
+    }
+}
+
+struct WorkItemGuard<'a> {
+    queue: &'a WorkQueue,
+    completed: bool,
+}
+
+impl<'a> WorkItemGuard<'a> {
+    fn new(queue: &'a WorkQueue) -> Self {
+        Self {
+            queue,
+            completed: false,
+        }
+    }
+
+    fn complete(mut self) {
+        self.completed = true;
+        self.queue.complete_one();
+    }
+}
+
+impl Drop for WorkItemGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.queue.complete_one();
+            self.queue.wake_all();
+        }
+    }
+}
+
 struct WorkItem {
     path: PathBuf,
     worker_id: u16,
@@ -556,9 +659,9 @@ impl WorkQueue {
     }
 
     fn pop(&self, cancel: &AtomicBool) -> Option<WorkItem> {
-        let mut guard = self.state.lock().expect("queue lock poisoned");
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.load(Ordering::Acquire) {
                 return None;
             }
             if let Some(item) = guard.items.pop_back() {
@@ -567,7 +670,7 @@ impl WorkQueue {
             if guard.in_flight == 0 {
                 return None;
             }
-            guard = self.cvar.wait(guard).expect("queue lock poisoned");
+            guard = self.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
     }
 
@@ -575,7 +678,7 @@ impl WorkQueue {
         if batch.is_empty() {
             return;
         }
-        let mut guard = self.state.lock().expect("queue lock poisoned");
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.in_flight += batch.len();
         for item in batch {
             guard.items.push_back(item);
@@ -584,7 +687,7 @@ impl WorkQueue {
     }
 
     fn complete_one(&self) {
-        let mut guard = self.state.lock().expect("queue lock poisoned");
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.in_flight = guard.in_flight.saturating_sub(1);
         if guard.in_flight == 0 {
             self.cvar.notify_all();
@@ -592,6 +695,7 @@ impl WorkQueue {
     }
 
     fn wake_all(&self) {
+        let _guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.cvar.notify_all();
     }
 }
@@ -639,13 +743,36 @@ impl WorkerArena {
 struct TraverseCtx<'a> {
     opts: &'a ScanOptions,
     root_dev: u64,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    root_is_slash: bool,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    root_is_macos_data: bool,
     mounts: &'a HashSet<PathBuf>,
     excluder: &'a ExcludeMatcher,
     cancel_flag: &'a AtomicBool,
     seen_inodes: &'a [Mutex<HashSet<(u64, u64)>>; 16],
+    visited_dirs: &'a Mutex<HashSet<(u64, u64)>>,
     hardlink_saved_bytes: &'a AtomicU64,
     stale_cutoff: Option<i64>,
     scanner: &'a Scanner,
+}
+
+impl TraverseCtx<'_> {
+    fn mark_dir_visited(&self, dev: u64, ino: u64) -> bool {
+        if ino == 0 {
+            return true;
+        }
+        self.visited_dirs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((dev, ino))
+    }
+}
+
+fn is_recycle_dir_name(name: &str) -> bool {
+    name == "#recycle"
+        || name.eq_ignore_ascii_case("$Recycle.Bin")
+        || name.eq_ignore_ascii_case("RECYCLER")
 }
 
 fn is_snapshot_dir_name(name: &str) -> bool {
@@ -657,7 +784,8 @@ fn is_snapshot_dir_name(name: &str) -> bool {
             | "timeshift"
             | ".MobileBackups"
             | ".MobileBackups.trash"
-    )
+            | ".timemachine"
+    ) || name.eq_ignore_ascii_case("System Volume Information")
 }
 
 fn run_worker(worker_id: u16, arena: &mut WorkerArena, queue: &WorkQueue, ctx: &TraverseCtx<'_>) {
@@ -666,8 +794,9 @@ fn run_worker(worker_id: u16, arena: &mut WorkerArena, queue: &WorkQueue, ctx: &
     let mut dir_counter = 0u32;
 
     while let Some(item) = queue.pop(ctx.cancel_flag) {
+        let work_guard = WorkItemGuard::new(queue);
         if ctx.cancel_flag.load(Ordering::Relaxed) {
-            queue.complete_one();
+            work_guard.complete();
             queue.wake_all();
             break;
         }
@@ -683,7 +812,7 @@ fn run_worker(worker_id: u16, arena: &mut WorkerArena, queue: &WorkQueue, ctx: &
             match scan_dir_macos_bulk(worker_id, &item, arena, ctx, &mut bulk_buf) {
                 MacosBulkOutcome::Done(pending_subdirs) => {
                     queue.push_batch(pending_subdirs);
-                    queue.complete_one();
+                    work_guard.complete();
                     continue;
                 }
                 MacosBulkOutcome::AccessError(err_msg) => {
@@ -694,7 +823,7 @@ fn run_worker(worker_id: u16, arena: &mut WorkerArena, queue: &WorkQueue, ctx: &
                         err_msg,
                     ));
                     arena.skipped_dirs.push((item.worker_id, item.local_idx));
-                    queue.complete_one();
+                    work_guard.complete();
                     continue;
                 }
                 MacosBulkOutcome::Fallback => {}
@@ -712,7 +841,7 @@ fn run_worker(worker_id: u16, arena: &mut WorkerArena, queue: &WorkQueue, ctx: &
                     err.to_string(),
                 ));
                 arena.skipped_dirs.push((item.worker_id, item.local_idx));
-                queue.complete_one();
+                work_guard.complete();
                 continue;
             }
         };
@@ -755,19 +884,26 @@ fn run_worker(worker_id: u16, arena: &mut WorkerArena, queue: &WorkQueue, ctx: &
             match resolved {
                 ResolvedEntry::Skip => continue,
                 ResolvedEntry::Dir(cached_meta) => {
-                    let entry_path = entry.path();
+                    let entry_path = item.path.join(&os_name);
                     if is_virtual_system_dir(&entry_path) {
                         continue;
                     }
 
+                    #[cfg(target_os = "macos")]
+                    if ctx.root_is_slash && entry_path == Path::new("/System/Volumes/Data") {
+                        continue;
+                    }
+
                     if ctx.opts.skip_snapshots && is_snapshot_dir_name(&name_lossy) {
-                        if ctx.opts.scan_dsm_internals {
+                        if ctx.opts.product == ProductKind::SynDirStat
+                            && ctx.opts.scan_dsm_internals
+                        {
                             arena.snapshot_roots.push(entry_path);
                         }
                         continue;
                     }
 
-                    if !ctx.opts.scan_dsm_internals && name_lossy.starts_with('@') {
+                    if !ctx.opts.scan_dsm_internals && is_known_dsm_internal_dir(&name_lossy) {
                         continue;
                     }
 
@@ -788,9 +924,18 @@ fn run_worker(worker_id: u16, arena: &mut WorkerArena, queue: &WorkQueue, ctx: &
                     };
                     if meta.file_type().is_symlink()
                         || !meta.is_dir()
-                        || is_windows_reparse_point(&meta)
+                        || crate::platform::is_windows_link_reparse_point(&entry_path, &meta)
                     {
                         continue;
+                    }
+
+                    #[cfg(target_os = "macos")]
+                    {
+                        use std::os::macos::fs::MetadataExt;
+                        const SF_FIRMLINK: u32 = 0x0080_0000;
+                        if ctx.root_is_macos_data && (meta.st_flags() & SF_FIRMLINK) != 0 {
+                            continue;
+                        }
                     }
 
                     let dev = meta_dev(&meta);
@@ -802,9 +947,12 @@ fn run_worker(worker_id: u16, arena: &mut WorkerArena, queue: &WorkQueue, ctx: &
 
                     let (mtime, mtime_nsec) = meta_mtime(&meta);
                     let ino = meta_ino(&meta);
+                    if !ctx.mark_dir_visited(dev, ino) {
+                        continue;
+                    }
                     let (name_off, name_len) = push_os_name(arena, &os_name);
                     let child_local = arena.nodes.len() as u32;
-                    let is_recycle = name_lossy == "#recycle";
+                    let is_recycle = is_recycle_dir_name(&name_lossy);
                     let is_syno_meta = name_lossy == "@eaDir" || name_lossy == "@syno_ea";
                     let child_in_dsm =
                         item.in_dsm_or_bloat || is_dsm_system_or_bloat_dir(&name_lossy);
@@ -835,12 +983,10 @@ fn run_worker(worker_id: u16, arena: &mut WorkerArena, queue: &WorkQueue, ctx: &
                     });
                 }
                 ResolvedEntry::File(cached_meta) => {
-                    if !ctx.excluder.is_empty() {
-                        let entry_path = entry.path();
-                        if ctx.excluder.matches(&entry_path, &name_lossy) {
-                            arena.skipped_dirs.push((item.worker_id, item.local_idx));
-                            continue;
-                        }
+                    let entry_path = item.path.join(&os_name);
+                    if !ctx.excluder.is_empty() && ctx.excluder.matches(&entry_path, &name_lossy) {
+                        arena.skipped_dirs.push((item.worker_id, item.local_idx));
+                        continue;
                     }
 
                     let meta = match cached_meta {
@@ -853,7 +999,9 @@ fn run_worker(worker_id: u16, arena: &mut WorkerArena, queue: &WorkQueue, ctx: &
                             }
                         },
                     };
-                    if !meta.file_type().is_file() || is_windows_reparse_point(&meta) {
+                    if !meta.file_type().is_file()
+                        || crate::platform::is_windows_link_reparse_point(&entry_path, &meta)
+                    {
                         continue;
                     }
 
@@ -866,7 +1014,7 @@ fn run_worker(worker_id: u16, arena: &mut WorkerArena, queue: &WorkQueue, ctx: &
                     } else {
                         #[cfg(windows)]
                         {
-                            windows_file_identity_and_alloc(&entry.path(), &meta, logical_size)
+                            windows_file_alloc(&entry_path, &meta, logical_size)
                         }
                         #[cfg(not(windows))]
                         {
@@ -941,12 +1089,15 @@ fn run_worker(worker_id: u16, arena: &mut WorkerArena, queue: &WorkQueue, ctx: &
         }
 
         queue.push_batch(pending_subdirs);
-        queue.complete_one();
+        work_guard.complete();
     }
     queue.wake_all();
 }
 
-fn merge_worker_arenas(mut arenas: Vec<WorkerArena>) -> (ScanTree, u64, Vec<AccessError>) {
+fn merge_worker_arenas(
+    arenas: Vec<WorkerArena>,
+    cancel_flag: &AtomicBool,
+) -> Option<(ScanTree, u64, Vec<AccessError>)> {
     let mut node_offsets = Vec::with_capacity(arenas.len());
     let mut name_offsets = Vec::with_capacity(arenas.len());
     let mut total_nodes = 0usize;
@@ -963,11 +1114,20 @@ fn merge_worker_arenas(mut arenas: Vec<WorkerArena>) -> (ScanTree, u64, Vec<Acce
     builder.nodes.reserve(total_nodes);
     builder.names.reserve(total_name_bytes);
 
-    for (w_idx, arena) in arenas.iter_mut().enumerate() {
+    let mut all_skipped_dirs: Vec<(u16, u32)> = Vec::new();
+    let mut all_dir_errors: Vec<(u16, u32, String, String)> = Vec::new();
+
+    for (w_idx, mut arena) in arenas.into_iter().enumerate() {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return None;
+        }
         let name_base = name_offsets[w_idx];
         builder.names.append(&mut arena.names);
 
-        for raw in &arena.nodes {
+        for (i, raw) in arena.nodes.into_iter().enumerate() {
+            if (i & 4095) == 0 && cancel_flag.load(Ordering::Relaxed) {
+                return None;
+            }
             let parent = if raw.parent_worker == u16::MAX {
                 NodeId::NONE
             } else {
@@ -991,50 +1151,58 @@ fn merge_worker_arenas(mut arenas: Vec<WorkerArena>) -> (ScanTree, u64, Vec<Acce
                 raw.has_error,
             ));
         }
+
+        all_skipped_dirs.append(&mut arena.skipped_dirs);
+        all_dir_errors.append(&mut arena.dir_errors);
+        // `arena` (and its `nodes` + `names` buffers) drops here before moving to the next worker
+        // and before `builder.finish()` allocates `children_ids`, cutting peak RAM.
+    }
+
+    if cancel_flag.load(Ordering::Relaxed) {
+        return None;
     }
 
     let mut inaccessible_dirs = 0u64;
     let mut access_errors = Vec::new();
-    for arena in &arenas {
-        for &(w, local) in &arena.skipped_dirs {
-            let global = (node_offsets[w as usize] + local) as usize;
-            if let Some(n) = builder.nodes.get_mut(global) {
-                n.set_has_skipped_children(true);
-            }
+    for (w, local) in all_skipped_dirs {
+        let global = (node_offsets[w as usize] + local) as usize;
+        if let Some(n) = builder.nodes.get_mut(global) {
+            n.set_has_skipped_children(true);
         }
-        for (w, local, path, err_msg) in &arena.dir_errors {
-            let global = node_offsets[*w as usize] + *local;
-            if let Some(n) = builder.nodes.get_mut(global as usize) {
-                n.set_has_error(true);
-                n.set_has_skipped_children(true);
-            }
-            builder.errors.insert(global, err_msg.clone());
-            inaccessible_dirs += 1;
-            if access_errors.len() < MAX_ACCESS_ERRORS {
-                access_errors.push(AccessError {
-                    path: path.clone(),
-                    error: err_msg.clone(),
-                });
-            }
+    }
+    for (w, local, path, err_msg) in all_dir_errors {
+        let global = node_offsets[w as usize] + local;
+        if let Some(n) = builder.nodes.get_mut(global as usize) {
+            n.set_has_error(true);
+            n.set_has_skipped_children(true);
+        }
+        builder.errors.insert(global, err_msg.clone());
+        inaccessible_dirs += 1;
+        if access_errors.len() < MAX_ACCESS_ERRORS {
+            access_errors.push(AccessError {
+                path,
+                error: err_msg,
+            });
         }
     }
 
-    (builder.finish(), inaccessible_dirs, access_errors)
+    Some((builder.finish(), inaccessible_dirs, access_errors))
 }
 
 fn aggregate_and_sort(
     tree: &mut ScanTree,
     root_path: &str,
     scan_dsm_internals: bool,
-    product: crate::product::ProductKind,
-) -> (HashMap<String, ExtensionStat>, BloatAccumulator, u64, u64) {
+    product: ProductKind,
+    cancel_flag: &AtomicBool,
+) -> Option<(HashMap<String, ExtensionStat>, BloatAccumulator, u64, u64)> {
     let mut ext_stats: HashMap<String, ExtensionStat> = HashMap::new();
     let mut bloat_acc = BloatAccumulator::default();
     let mut recycle_bytes = 0u64;
     let mut syno_meta_bytes = 0u64;
 
     if tree.is_empty() {
-        return (ext_stats, bloat_acc, recycle_bytes, syno_meta_bytes);
+        return Some((ext_stats, bloat_acc, recycle_bytes, syno_meta_bytes));
     }
 
     struct Frame {
@@ -1058,7 +1226,7 @@ fn aggregate_and_sort(
     let mut stack = vec![Frame {
         id: root_id,
         expanded: false,
-        in_recycle: tree.node(root_id).is_recycle() || root_name == "#recycle",
+        in_recycle: tree.node(root_id).is_recycle() || is_recycle_dir_name(&root_name),
         in_syno_meta: tree.node(root_id).is_syno_meta()
             || root_name == "@eaDir"
             || root_name == "@syno_ea",
@@ -1067,7 +1235,13 @@ fn aggregate_and_sort(
         path: root_path.to_string(),
     }];
 
+    let mut step_counter = 0u32;
     while let Some(frame) = stack.pop() {
+        if (step_counter & 1023) == 0 && cancel_flag.load(Ordering::Relaxed) {
+            return None;
+        }
+        step_counter = step_counter.wrapping_add(1);
+
         let node = tree.node(frame.id);
         if !node.is_dir() {
             continue;
@@ -1094,12 +1268,13 @@ fn aggregate_and_sort(
                     continue;
                 }
                 let cname = tree.name_lossy(cid);
-                let c_recycle = frame.in_recycle || cnode.is_recycle() || cname == "#recycle";
+                let c_recycle =
+                    frame.in_recycle || cnode.is_recycle() || is_recycle_dir_name(&cname);
                 let c_syno = frame.in_syno_meta
                     || cnode.is_syno_meta()
                     || cname == "@eaDir"
                     || cname == "@syno_ea";
-                let c_path = join_unix_path(&frame.path, &cname);
+                let c_path = join_display_path(&frame.path, &cname);
                 let own_bloat = if scan_dsm_internals && frame.bloat_cat.is_none() {
                     crate::bloat::classify_space_category(product, &cname, Path::new(&c_path))
                 } else {
@@ -1204,7 +1379,7 @@ fn aggregate_and_sort(
         });
     }
 
-    (ext_stats, bloat_acc, recycle_bytes, syno_meta_bytes)
+    Some((ext_stats, bloat_acc, recycle_bytes, syno_meta_bytes))
 }
 
 fn collect_snapshot_bloat(
@@ -1217,6 +1392,7 @@ fn collect_snapshot_bloat(
     bloat_acc: &mut BloatAccumulator,
 ) {
     let mut seen_inodes = HashSet::new();
+    let mut visited_dirs = HashSet::new();
     let mut files_seen = 0usize;
     let mut fiemap_calls = 0usize;
 
@@ -1224,20 +1400,21 @@ fn collect_snapshot_bloat(
         if cancel_flag.load(Ordering::Relaxed) || files_seen >= MAX_SNAPSHOT_BLOAT_FILES {
             break;
         }
-        let Ok(root_rd) = fs::read_dir(snap_root) else {
-            continue;
-        };
-
         let mut logical_sum = 0u64;
         let mut alloc_sum = 0u64;
         let mut file_count = 0u64;
-        let mut stack: Vec<fs::ReadDir> = vec![root_rd];
+        // Store directory paths instead of open `ReadDir` handles so at most one FD is open at any depth.
+        let mut dir_stack: Vec<PathBuf> = vec![snap_root.clone()];
 
-        while let Some(mut rd) = stack.pop() {
+        while let Some(dir) = dir_stack.pop() {
             if cancel_flag.load(Ordering::Relaxed) || files_seen >= MAX_SNAPSHOT_BLOAT_FILES {
                 break;
             }
-            while let Some(entry_res) = rd.next() {
+            let Ok(rd) = fs::read_dir(crate::platform::to_extended_win_path(&dir)) else {
+                continue;
+            };
+            let mut pending_subdirs = Vec::new();
+            for entry_res in rd {
                 if cancel_flag.load(Ordering::Relaxed) || files_seen >= MAX_SNAPSHOT_BLOAT_FILES {
                     break;
                 }
@@ -1251,7 +1428,7 @@ fn collect_snapshot_bloat(
                 else {
                     continue;
                 };
-                let path = entry.path();
+                let path = dir.join(entry.file_name());
                 let meta = match resolved {
                     ResolvedEntry::Skip => continue,
                     ResolvedEntry::Dir(cached_meta) => {
@@ -1264,20 +1441,16 @@ fn collect_snapshot_bloat(
                                 m
                             }
                         };
+                        let dev = meta_dev(&meta);
+                        let ino = meta_ino(&meta);
                         if !meta.file_type().is_symlink()
                             && meta.is_dir()
+                            && !crate::platform::is_windows_link_reparse_point(&path, &meta)
                             && (!opts.one_filesystem
-                                || !should_skip_mount_boundary(
-                                    &path,
-                                    meta_dev(&meta),
-                                    root_dev,
-                                    mounts,
-                                ))
-                            && let Ok(sub_rd) = fs::read_dir(&path)
+                                || !should_skip_mount_boundary(&path, dev, root_dev, mounts))
+                            && (ino == 0 || visited_dirs.insert((dev, ino)))
                         {
-                            stack.push(rd);
-                            stack.push(sub_rd);
-                            break;
+                            pending_subdirs.push(path);
                         }
                         continue;
                     }
@@ -1291,7 +1464,9 @@ fn collect_snapshot_bloat(
                                 m
                             }
                         };
-                        if !meta.file_type().is_file() {
+                        if !meta.file_type().is_file()
+                            || crate::platform::is_windows_link_reparse_point(&path, &meta)
+                        {
                             continue;
                         }
                         meta
@@ -1321,6 +1496,10 @@ fn collect_snapshot_bloat(
                     }
                 }
                 alloc_sum = alloc_sum.saturating_add(allocated);
+            }
+            // `rd` drops before descending into `pending_subdirs`.
+            for sub in pending_subdirs.into_iter().rev() {
+                dir_stack.push(sub);
             }
         }
 
@@ -1359,6 +1538,18 @@ fn is_virtual_system_dir(path: &Path) -> bool {
     matches!(path.to_str(), Some("/proc" | "/sys" | "/dev" | "/run"))
 }
 
+fn is_virtual_system_root(path: &Path) -> bool {
+    let Some(s) = path.to_str() else {
+        return false;
+    };
+    for root in ["/proc", "/sys", "/dev", "/run"] {
+        if s == root || (s.starts_with(root) && s.as_bytes().get(root.len()) == Some(&b'/')) {
+            return true;
+        }
+    }
+    false
+}
+
 fn clean_abs_path(path: &Path) -> io::Result<PathBuf> {
     let abs = if path.is_relative() {
         std::env::current_dir()?.join(path)
@@ -1368,9 +1559,29 @@ fn clean_abs_path(path: &Path) -> io::Result<PathBuf> {
     Ok(lexical_clean(&abs))
 }
 
+fn is_abs_exclude_pattern(p: &str) -> bool {
+    let b = p.as_bytes();
+    p.starts_with('/')
+        || p.starts_with('\\')
+        || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+}
+
+fn normalize_exclude_path(raw: &str) -> String {
+    let stripped = crate::platform::strip_extended_win_path_str(raw);
+    let mut norm = stripped.replace('\\', "/");
+    while norm.len() > 1 && norm.ends_with('/') {
+        let b = norm.as_bytes();
+        if norm.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            break;
+        }
+        norm.pop();
+    }
+    norm
+}
+
 #[derive(Debug, Default)]
 struct ExcludeMatcher {
-    abs_prefixes: Vec<String>,
+    abs_prefixes: Vec<(String, bool)>,
     name_globs: Vec<String>,
 }
 
@@ -1382,11 +1593,22 @@ impl ExcludeMatcher {
             if p.is_empty() {
                 continue;
             }
-            if p.starts_with('/') {
-                let clean = lexical_clean(Path::new(p));
-                let clean_str = clean.to_string_lossy().into_owned();
-                if clean_str != "/" {
-                    m.abs_prefixes.push(clean_str);
+            if is_abs_exclude_pattern(p) {
+                let norm = normalize_exclude_path(p);
+                let win_style = cfg!(windows)
+                    || (norm.len() >= 2
+                        && norm.as_bytes()[0].is_ascii_alphabetic()
+                        && norm.as_bytes()[1] == b':')
+                    || norm.starts_with("//");
+                let cleaned = if win_style {
+                    norm.to_ascii_lowercase()
+                } else {
+                    lexical_clean(Path::new(&norm))
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                if cleaned != "/" && !cleaned.is_empty() {
+                    m.abs_prefixes.push((cleaned, win_style));
                 }
             } else {
                 m.name_globs.push(p.to_string());
@@ -1404,18 +1626,31 @@ impl ExcludeMatcher {
             return false;
         }
         if !self.abs_prefixes.is_empty() {
-            let full_str = full_path.to_string_lossy();
-            for prefix in &self.abs_prefixes {
-                if full_str == *prefix
-                    || (full_str.starts_with(prefix.as_str())
-                        && full_str.as_bytes().get(prefix.len()) == Some(&b'/'))
+            let full_norm = normalize_exclude_path(&full_path.to_string_lossy());
+            let mut full_lower: Option<String> = None;
+            for (prefix, case_insensitive) in &self.abs_prefixes {
+                let hay = if *case_insensitive {
+                    full_lower
+                        .get_or_insert_with(|| full_norm.to_ascii_lowercase())
+                        .as_str()
+                } else {
+                    full_norm.as_str()
+                };
+                if hay == prefix.as_str()
+                    || (hay.starts_with(prefix.as_str())
+                        && (prefix.ends_with('/')
+                            || hay.as_bytes().get(prefix.len()) == Some(&b'/')))
                 {
                     return true;
                 }
             }
         }
         for glob in &self.name_globs {
-            if glob_match(glob, base_name) {
+            #[cfg(windows)]
+            let matched = glob_match(&glob.to_ascii_lowercase(), &base_name.to_ascii_lowercase());
+            #[cfg(not(windows))]
+            let matched = glob_match(glob, base_name);
+            if matched {
                 return true;
             }
         }
@@ -1641,13 +1876,11 @@ fn meta_mtime(meta: &fs::Metadata) -> (i64, u32) {
 #[cfg(not(unix))]
 fn meta_mtime(meta: &fs::Metadata) -> (i64, u32) {
     use std::time::UNIX_EPOCH;
-    let secs = meta
-        .modified()
+    meta.modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    (secs, 0)
+        .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
+        .unwrap_or((0, 0))
 }
 
 #[cfg(unix)]
@@ -1705,42 +1938,20 @@ fn is_cloud_placeholder_meta(meta: &fs::Metadata) -> bool {
     }
 }
 
-fn is_windows_reparse_point(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = meta;
-        false
-    }
-}
-
 #[cfg(windows)]
-fn windows_file_identity_and_alloc(
-    path: &Path,
-    meta: &fs::Metadata,
-    logical_size: u64,
-) -> (u64, u64, u64, u64) {
+fn windows_file_alloc(path: &Path, meta: &fs::Metadata, logical_size: u64) -> (u64, u64, u64, u64) {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::MetadataExt;
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_COMPRESSED,
-        FILE_ATTRIBUTE_SPARSE_FILE, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, GetCompressedFileSizeW, GetFileInformationByHandle, INVALID_FILE_SIZE,
-        OPEN_EXISTING,
+        FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_SPARSE_FILE, GetCompressedFileSizeW,
+        INVALID_FILE_SIZE,
     };
 
     let attrs = meta.file_attributes();
-    let ext_path = crate::platform::to_extended_win_path(path);
-    let mut wide: Vec<u16> = ext_path.as_os_str().encode_wide().collect();
-    wide.push(0);
-
     let raw_alloc = if (attrs & (FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_COMPRESSED)) != 0 {
+        let ext_path = crate::platform::to_extended_win_path(path);
+        let mut wide: Vec<u16> = ext_path.as_os_str().encode_wide().collect();
+        wide.push(0);
         let mut high: u32 = 0;
         // SAFETY: `wide` is NUL-terminated UTF-16 and `high` is valid writable storage.
         let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) };
@@ -1753,40 +1964,7 @@ fn windows_file_identity_and_alloc(
         logical_size
     };
 
-    // Open with 0 desired access (metadata-only, never triggers cloud download or write locks)
-    // to read NTFS volume serial, file index, and link count for hardlink deduplication.
-    // SAFETY: `wide` is valid NUL-terminated UTF-16.
-    let handle = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
-            std::ptr::null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return (0, 0, 1, raw_alloc);
-    }
-
-    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
-    // SAFETY: `handle` is valid and `info` is valid writable storage.
-    let ok = unsafe { GetFileInformationByHandle(handle, info.as_mut_ptr()) };
-    // SAFETY: closing owned handle returned by CreateFileW.
-    unsafe {
-        CloseHandle(handle);
-    }
-    if ok == 0 {
-        return (0, 0, 1, raw_alloc);
-    }
-    // SAFETY: GetFileInformationByHandle succeeded.
-    let info = unsafe { info.assume_init() };
-    let dev = u64::from(info.dwVolumeSerialNumber);
-    let ino = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-    let nlink = u64::from(info.nNumberOfLinks.max(1));
-    (dev, ino, nlink, raw_alloc)
+    (0, 0, 1, raw_alloc)
 }
 
 fn compute_allocated_raw(
@@ -1847,7 +2025,12 @@ fn scan_dir_macos_bulk(
     const ATTR_CMN_FILEID: u32 = 0x0200_0000;
     const ATTR_CMN_ERROR: u32 = 0x2000_0000;
     const ATTR_CMN_RETURNED_ATTRS: u32 = 0x8000_0000;
+    const SF_FIRMLINK: u32 = 0x0080_0000;
     const SF_DATALESS: u32 = 0x4000_0000;
+
+    const ATTR_DIR_MOUNTSTATUS: u32 = 0x0000_0004;
+    const DIR_MNTSTATUS_MNTPOINT: u32 = 0x0000_0001;
+    const DIR_MNTSTATUS_TRIGGER: u32 = 0x0000_0002;
 
     const ATTR_FILE_LINKCOUNT: u32 = 0x0000_0001;
     const ATTR_FILE_ALLOCSIZE: u32 = 0x0000_0004;
@@ -1923,7 +2106,7 @@ fn scan_dir_macos_bulk(
             | ATTR_CMN_FILEID
             | ATTR_CMN_ERROR,
         volattr: 0,
-        dirattr: 0,
+        dirattr: ATTR_DIR_MOUNTSTATUS,
         fileattr: ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE | ATTR_FILE_DATALENGTH,
         forkattr: 0,
     };
@@ -2013,7 +2196,7 @@ fn scan_dir_macos_bulk(
             }
             let entry_end = entry_start + entry_len;
 
-            let (Some(ret_cmn), Some(_ret_vol), Some(_ret_dir), Some(ret_file), Some(_ret_fork)) = (
+            let (Some(ret_cmn), Some(_ret_vol), Some(ret_dir), Some(ret_file), Some(_ret_fork)) = (
                 read_u32(buf, &mut cursor, entry_end),
                 read_u32(buf, &mut cursor, entry_end),
                 read_u32(buf, &mut cursor, entry_end),
@@ -2022,6 +2205,14 @@ fn scan_dir_macos_bulk(
             ) else {
                 cursor = entry_end;
                 continue;
+            };
+
+            // Per Apple `man 2 getattrlistbulk`: ATTR_CMN_ERROR is always packed IMMEDIATELY
+            // after ATTR_CMN_RETURNED_ATTRS (before ATTR_CMN_NAME).
+            let entry_err = if (ret_cmn & ATTR_CMN_ERROR) != 0 {
+                read_u32(buf, &mut cursor, entry_end).unwrap_or(0)
+            } else {
+                0
             };
 
             let mut name_slice: &[u8] = &[];
@@ -2081,7 +2272,8 @@ fn scan_dir_macos_bulk(
             } else {
                 0
             };
-            let entry_err = if (ret_cmn & ATTR_CMN_ERROR) != 0 {
+
+            let dir_mountstatus = if (ret_dir & ATTR_DIR_MOUNTSTATUS) != 0 {
                 read_u32(buf, &mut cursor, entry_end).unwrap_or(0)
             } else {
                 0
@@ -2120,13 +2312,19 @@ fn scan_dir_macos_bulk(
                 if is_virtual_system_dir(&entry_path) {
                     continue;
                 }
+                if ctx.root_is_slash && entry_path == Path::new("/System/Volumes/Data") {
+                    continue;
+                }
+                if ctx.root_is_macos_data && (flags & SF_FIRMLINK) != 0 {
+                    continue;
+                }
                 if ctx.opts.skip_snapshots && is_snapshot_dir_name(&name_lossy) {
-                    if ctx.opts.scan_dsm_internals {
+                    if ctx.opts.product == ProductKind::SynDirStat && ctx.opts.scan_dsm_internals {
                         arena.snapshot_roots.push(entry_path);
                     }
                     continue;
                 }
-                if !ctx.opts.scan_dsm_internals && name_lossy.starts_with('@') {
+                if !ctx.opts.scan_dsm_internals && is_known_dsm_internal_dir(&name_lossy) {
                     continue;
                 }
                 if ctx.excluder.matches(&entry_path, &name_lossy) {
@@ -2134,14 +2332,18 @@ fn scan_dir_macos_bulk(
                     continue;
                 }
                 if ctx.opts.one_filesystem
-                    && should_skip_mount_boundary(&entry_path, dev, ctx.root_dev, ctx.mounts)
+                    && ((dir_mountstatus & (DIR_MNTSTATUS_MNTPOINT | DIR_MNTSTATUS_TRIGGER)) != 0
+                        || should_skip_mount_boundary(&entry_path, dev, ctx.root_dev, ctx.mounts))
                 {
+                    continue;
+                }
+                if !ctx.mark_dir_visited(dev, ino) {
                     continue;
                 }
 
                 let (name_off, name_len) = arena.push_name(name_slice);
                 let child_local = arena.nodes.len() as u32;
-                let is_recycle = name_lossy == "#recycle";
+                let is_recycle = is_recycle_dir_name(&name_lossy);
                 let is_syno_meta = name_lossy == "@eaDir" || name_lossy == "@syno_ea";
                 let child_in_dsm = item.in_dsm_or_bloat || is_dsm_system_or_bloat_dir(&name_lossy);
 
@@ -2852,5 +3054,95 @@ mod tests {
             Err(io::Error::from(io::ErrorKind::PermissionDenied))
         });
         assert!(err_res.is_err());
+    }
+
+    #[test]
+    fn exclude_matcher_supports_windows_prefixes_and_scan_dsm_internals_preserves_at_types() {
+        let m = ExcludeMatcher::compile(&[r"C:\Users\Alice\AppData".to_string()]);
+        assert!(m.matches(Path::new(r"c:/users/alice/appdata/local/tmp"), "tmp"));
+        assert!(m.matches(Path::new(r"C:\USERS\ALICE\APPDATA"), "APPDATA"));
+        assert!(!m.matches(Path::new(r"C:\Users\Alice\AppData2\x"), "x"));
+
+        // scan_dsm_internals=false skips @docker but keeps node_modules/@types!
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("node_modules/@types")).unwrap();
+        fs::create_dir_all(dir.path().join("@docker")).unwrap();
+        fs::create_dir_all(dir.path().join("$Recycle.Bin")).unwrap();
+        fs::write(
+            dir.path().join("node_modules/@types/index.d.ts"),
+            vec![1u8; 400],
+        )
+        .unwrap();
+        fs::write(dir.path().join("@docker/layer.bin"), vec![2u8; 600]).unwrap();
+        fs::write(dir.path().join("$Recycle.Bin/old.bin"), vec![3u8; 250]).unwrap();
+
+        let scanner = Scanner::new(Arc::new(RealPlatform));
+        let snap = scanner
+            .scan_path(
+                dir.path(),
+                ScanOptions {
+                    scan_dsm_internals: false,
+                    product: ProductKind::DirStat,
+                    ..ScanOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(snap.total_bytes, 400 + 250);
+        assert_eq!(snap.recycle_bytes, 250);
+
+        // Snapshot directory names include System Volume Information and .timemachine.
+        assert!(is_snapshot_dir_name("System Volume Information"));
+        assert!(is_snapshot_dir_name("system volume information"));
+        assert!(is_snapshot_dir_name(".timemachine"));
+        assert!(is_virtual_system_root(Path::new("/proc")));
+        assert!(is_virtual_system_root(Path::new("/proc/123")));
+        assert!(is_virtual_system_root(Path::new("/sys/kernel")));
+        assert!(!is_virtual_system_root(Path::new("/proc_backup")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_permission_denied_is_not_reported_as_path_not_found() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // SAFETY: `geteuid()` has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let locked_parent = dir.path().join("locked");
+        let child = locked_parent.join("target");
+        fs::create_dir_all(&child).unwrap();
+        fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let scanner = Scanner::new(Arc::new(RealPlatform));
+        let err = scanner
+            .scan_path(&child, ScanOptions::default())
+            .unwrap_err();
+        let _ = fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o755));
+
+        assert!(
+            matches!(err, ScanError::Io(ref ioe) if ioe.kind() == io::ErrorKind::PermissionDenied),
+            "expected PermissionDenied Io error, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn work_item_guard_completes_on_panic_preventing_condvar_deadlock() {
+        let q = WorkQueue::new(WorkItem {
+            path: PathBuf::from("/tmp"),
+            worker_id: 0,
+            local_idx: 0,
+            in_dsm_or_bloat: false,
+        });
+        let cancel = AtomicBool::new(false);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(_item) = q.pop(&cancel) {
+                let _guard = WorkItemGuard::new(&q);
+                panic!("simulated worker panic");
+            }
+        }));
+        // Queue must cleanly return None rather than deadlocking forever.
+        assert!(q.pop(&cancel).is_none());
     }
 }

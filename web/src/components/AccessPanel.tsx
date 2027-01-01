@@ -1,8 +1,10 @@
 import React, { useState } from 'react';
 import { LogOut, ShieldCheck, ShieldOff } from 'lucide-react';
+import type { ProductProfile } from '../types';
 import { logout, setAccessPassword } from '../api/client';
 
 interface AccessPanelProps {
+  product: ProductProfile;
   enabled: boolean;
   onChanged: (enabled: boolean) => void;
   onSignedOut: () => void;
@@ -10,7 +12,7 @@ interface AccessPanelProps {
 
 type Mode = 'idle' | 'enable' | 'change' | 'disable';
 
-export const AccessPanel: React.FC<AccessPanelProps> = ({ enabled, onChanged, onSignedOut }) => {
+export const AccessPanel: React.FC<AccessPanelProps> = ({ product, enabled, onChanged, onSignedOut }) => {
   const [mode, setMode] = useState<Mode>('idle');
   const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
@@ -74,7 +76,9 @@ export const AccessPanel: React.FC<AccessPanelProps> = ({ enabled, onChanged, on
             <div className="setting-desc">
               {enabled
                 ? 'Folder and file names are only visible after signing in. Sessions last 30 days.'
-                : 'Anyone who can reach this NAS on port 8742 can browse folder and file names.'}
+                : product.platform === 'synology'
+                  ? `Anyone who can reach this NAS on port ${product.default_port} can browse folder and file names.`
+                  : `Anyone who can reach this server on port ${product.default_port} can browse folder and file names.`}
             </div>
           </div>
         </div>

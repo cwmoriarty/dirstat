@@ -15,12 +15,14 @@ use dirstat_scan::product::ProductKind;
 struct Cli {
     #[arg(
         long,
+        conflicts_with = "browser",
         help = "Run in HTTP server mode without opening a desktop window"
     )]
     serve: bool,
 
     #[arg(
         long,
+        conflicts_with = "serve",
         help = "Run in HTTP server mode and open the UI in the default browser"
     )]
     browser: bool,
@@ -59,6 +61,9 @@ struct Cli {
         help = "Clear any stored web access password and exit"
     )]
     reset_password: bool,
+
+    #[arg(value_name = "PATH", help = "Optional folder path to scan on startup")]
+    path: Option<PathBuf>,
 }
 
 fn resolve_data_dir(
@@ -81,7 +86,26 @@ fn resolve_data_dir(
     PathBuf::from(".dirstat")
 }
 
+#[cfg(windows)]
+fn attach_parent_console_if_cli() {
+    let has_cli_args = std::env::args_os().skip(1).any(|arg| {
+        let s = arg.to_string_lossy();
+        s.starts_with('-')
+    });
+    if has_cli_args {
+        // SAFETY: Best-effort attachment to the parent terminal console (no-op if launched from Explorer).
+        unsafe {
+            windows_sys::Win32::System::Console::AttachConsole(
+                windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
+            );
+        }
+    }
+}
+
 fn main() {
+    #[cfg(windows)]
+    attach_parent_console_if_cli();
+
     let cli = Cli::parse();
     let exe_dir = std::env::current_exe()
         .ok()
@@ -92,6 +116,7 @@ fn main() {
         exe_dir,
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
     );
+    let initial_path = dirstat_desktop::resolve_initial_path(cli.path);
 
     if let Err(err) = run_app(
         ProductKind::DirStat,
@@ -102,6 +127,7 @@ fn main() {
             port: cli.port,
             data_dir,
             web_dir: cli.web_dir,
+            initial_path,
             reset_password: cli.reset_password,
         },
     ) {
@@ -143,5 +169,12 @@ mod tests {
             ),
             PathBuf::from("C:/Users/a/AppData/Local/DirStat")
         );
+    }
+
+    #[test]
+    fn cli_accepts_positional_path_and_rejects_serve_plus_browser() {
+        let cli = Cli::parse_from(["dirstat", r"C:\Users\alice\Downloads"]);
+        assert_eq!(cli.path, Some(PathBuf::from(r"C:\Users\alice\Downloads")));
+        assert!(Cli::try_parse_from(["dirstat", "--serve", "--browser"]).is_err());
     }
 }

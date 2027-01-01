@@ -54,11 +54,22 @@ pub(super) async fn default_scan_root(state: &AppState) -> String {
     if let Some(snap) = load_latest_snapshot(state).await {
         return snap.root_path;
     }
-    state
+    if let Some(root) = state
         .latest_dedupe
         .lock()
-        .expect("latest dedupe lock poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .as_ref()
+        .map(|r| r.root_path.clone())
+        .filter(|s| !s.is_empty())
+    {
+        return root;
+    }
+    state
+        .latest_dedupe_by_mode
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .find(|r| !r.root_path.is_empty())
         .map(|r| r.root_path.clone())
         .unwrap_or_default()
 }
@@ -228,6 +239,7 @@ pub(super) async fn handle_remediate_execute(
     }
 
     let action = req.action;
+    let mode = req.mode;
     let db = Arc::clone(&state.db);
     let outcome = tokio::task::spawn_blocking(move || {
         let outcome = execute_remediation(&req, &RealPlatform, Some(&db))?;
@@ -248,12 +260,45 @@ pub(super) async fn handle_remediate_execute(
     match outcome {
         Ok(Ok(out)) => {
             if !out.dry_run && out.succeeded > 0 {
-                let mut guard = state
-                    .latest_dedupe
-                    .lock()
-                    .expect("latest dedupe lock poisoned");
-                if let Some(ref mut report) = *guard {
-                    apply_remediation_outcome_to_report(report, action, &out);
+                let affected_groups: HashSet<&str> = out
+                    .results
+                    .iter()
+                    .filter(|r| r.succeeded)
+                    .map(|r| r.group_id.as_str())
+                    .collect();
+                {
+                    let mut by_mode = state
+                        .latest_dedupe_by_mode
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(report) = by_mode.get_mut(&mode) {
+                        apply_remediation_outcome_to_report(report, action, &out);
+                    } else {
+                        for report in by_mode.values_mut() {
+                            if report
+                                .groups
+                                .iter()
+                                .any(|g| affected_groups.contains(g.id.as_str()))
+                            {
+                                apply_remediation_outcome_to_report(report, action, &out);
+                            }
+                        }
+                    }
+                }
+                {
+                    let mut guard = state
+                        .latest_dedupe
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(ref mut report) = *guard
+                        && (report.mode == mode
+                            || report
+                                .groups
+                                .iter()
+                                .any(|g| affected_groups.contains(g.id.as_str())))
+                    {
+                        apply_remediation_outcome_to_report(report, action, &out);
+                    }
                 }
             }
             axum::Json(out).into_response()

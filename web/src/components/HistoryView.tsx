@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { ArrowRight, CalendarClock, History, Play, Plus, Trash2 } from 'lucide-react';
 import { SnapshotSummary, ComparisonResult, ScanSchedule, DedupeMode, ProductProfile } from '../types';
 import {
@@ -46,6 +46,9 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
   const [trendMode, setTrendMode] = useState<'total' | 'shares'>('total');
+  const [selectedTrendRoot, setSelectedTrendRoot] = useState<string>('');
+  const chartWrapRef = useRef<HTMLDivElement | null>(null);
+  const [chartWidth, setChartWidth] = useState<number>(800);
 
   // New schedule form state
   const [schedPath, setSchedPath] = useState(defaultPath || '');
@@ -174,16 +177,55 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
     }
   };
 
-  // Build chronological trend series for the most recently scanned root path
+  // Collect all root paths that have >= 2 snapshots so one-off subfolder scans never hide drive history
+  const trendRoots = useMemo(() => {
+    const counts = new Map<string, number>();
+    const order: string[] = [];
+    for (const s of snapshots) {
+      if (!counts.has(s.root_path)) {
+        order.push(s.root_path);
+      }
+      counts.set(s.root_path, (counts.get(s.root_path) || 0) + 1);
+    }
+    return order.filter((r) => (counts.get(r) || 0) >= 2);
+  }, [snapshots]);
+
+  const effectiveTrendRoot = useMemo(() => {
+    if (selectedTrendRoot && trendRoots.includes(selectedTrendRoot)) {
+      return selectedTrendRoot;
+    }
+    return trendRoots[0] || '';
+  }, [selectedTrendRoot, trendRoots]);
+
+  // Build chronological trend series for the selected root path
   const trendData = useMemo(() => {
-    if (snapshots.length < 2) return { rootPath: '', points: [] as SnapshotSummary[] };
-    const focusRoot = snapshots[0].root_path;
+    if (!effectiveTrendRoot) return { rootPath: '', points: [] as SnapshotSummary[] };
     const pts = snapshots
-      .filter((s) => s.root_path === focusRoot)
+      .filter((s) => s.root_path === effectiveTrendRoot)
       .slice(0, 30)
       .reverse();
-    return { rootPath: focusRoot, points: pts };
-  }, [snapshots]);
+    return { rootPath: effectiveTrendRoot, points: pts };
+  }, [snapshots, effectiveTrendRoot]);
+
+  useEffect(() => {
+    setHoveredIdx(null);
+  }, [effectiveTrendRoot]);
+
+  // Measure trend chart container width so SVG coordinates match CSS pixels 1:1 (no text stretching)
+  useEffect(() => {
+    const el = chartWrapRef.current;
+    if (!el) return;
+    const measure = () => {
+      const w = Math.floor(el.clientWidth);
+      if (w > 0) {
+        setChartWidth((prev) => (prev === w ? prev : w));
+      }
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [trendData.points.length]);
 
   const baseSnap = snapshots.find((s) => s.id === baseId);
   const targetSnap = snapshots.find((s) => s.id === targetId);
@@ -229,9 +271,9 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
     const hasShares = shareNames.length > 0;
     const activeMode = trendMode === 'shares' && hasShares ? 'shares' : 'total';
 
-    const W = 800;
-    const H = 200;
-    const padL = 72;
+    const W = Math.max(360, chartWidth);
+    const H = 220;
+    const padL = 76;
     const padR = 20;
     const padT = 16;
     const padB = 28;
@@ -278,9 +320,27 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
     return (
       <div className="panel-box">
         <div className="panel-head-row">
-          <h3 style={{ margin: 0 }}>
-            Storage trend · <span className="mono text-secondary" style={{ fontSize: '13px' }}>{trendData.rootPath}</span>
-          </h3>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+            <h3 style={{ margin: 0 }}>Storage trend</h3>
+            {trendRoots.length > 1 ? (
+              <select
+                className="dsm-select dsm-select-sm mono"
+                aria-label="Trend root path"
+                value={effectiveTrendRoot}
+                onChange={(e) => setSelectedTrendRoot(e.target.value)}
+              >
+                {trendRoots.map((r) => (
+                  <option key={r} value={r}>
+                    {r}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <span className="mono text-secondary" style={{ fontSize: '13px' }}>
+                {trendData.rootPath}
+              </span>
+            )}
+          </div>
           {hasShares && (
             <div className="seg-control" role="group" aria-label="Trend view">
               <button
@@ -300,11 +360,12 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
             </div>
           )}
         </div>
-        <div className="trend-chart-wrap">
+        <div className="trend-chart-wrap" ref={chartWrapRef}>
           <svg
             className="trend-svg"
             viewBox={`0 0 ${W} ${H}`}
-            preserveAspectRatio="none"
+            width={W}
+            height={H}
             onMouseLeave={() => setHoveredIdx(null)}
           >
             {gridTicks.map((gt, idx) => (

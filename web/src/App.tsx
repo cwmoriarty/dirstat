@@ -5,6 +5,7 @@ import {
   CollectedItem,
   CollectorAction,
   ProductProfile,
+  SizeMetric,
   ViewTab,
   VolumeInfo,
   ScanSnapshot,
@@ -28,8 +29,10 @@ import {
 } from './api/client';
 import {
   findNodeByPath,
+  mergeCollectedItems,
   mergeSubtreeAtPath,
   prunePathsFromSnapshot,
+  toggleCollectedItem,
 } from './utils/treeOps';
 import { Navigation } from './components/Navigation';
 import { Overview } from './components/Overview';
@@ -45,9 +48,9 @@ import { LoginScreen } from './components/LoginScreen';
 import { CollectorTray } from './components/CollectorTray';
 
 const DEFAULT_PRODUCT: ProductProfile = {
-  id: 'syndirstat',
+  id: 'dirstat',
   name: 'DirStat',
-  platform: 'synology',
+  platform: 'linux',
   version: '4.0.0',
   radar_title: 'Space Radar',
   trash_label: 'Trash',
@@ -118,6 +121,7 @@ export const App: React.FC = () => {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [collectorNotice, setCollectorNotice] = useState<string | null>(null);
   const [collectedItems, setCollectedItems] = useState<CollectedItem[]>([]);
+  const [sizeMetric, setSizeMetric] = useState<SizeMetric>('logical');
 
   const collectedPaths = useMemo(
     () => new Set(collectedItems.map((i) => i.path)),
@@ -125,12 +129,15 @@ export const App: React.FC = () => {
   );
 
   // Cross-tab navigation handoffs
+  const [sunburstFocusPath, setSunburstFocusPath] = useState<string | null>(null);
   const [treemapFocusPath, setTreemapFocusPath] = useState<string | null>(null);
   const [activeFolderPath, setActiveFolderPath] = useState<string | null>(null);
   const [dirFilter, setDirFilter] = useState<string | undefined>(undefined);
   const [fileExtFilter, setFileExtFilter] = useState<string | undefined>(undefined);
   const [dedupeScopePath, setDedupeScopePath] = useState<string | undefined>(undefined);
   const hydratingPathsRef = useRef<Set<string>>(new Set());
+  const [hydratingPaths, setHydratingPaths] = useState<Set<string>>(() => new Set());
+  const initialPathScannedRef = useRef(false);
 
   const activeFolderNode = useMemo(
     () => findNodeByPath(snapshot?.root, activeFolderPath),
@@ -173,11 +180,23 @@ export const App: React.FC = () => {
     return () => window.removeEventListener(AUTH_REQUIRED_EVENT, onAuthRequired);
   }, []);
 
-  // Global keyboard shortcuts: 1-8 switch tabs, / focuses the current view's filter input
+  // Global keyboard shortcuts: Cmd/Ctrl+F or / focuses current view's filter input, 1-9 switch tabs
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (document.querySelector('dialog[open]')) return;
-      if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing || e.keyCode === 229) return;
+      if (e.isComposing || e.keyCode === 229) return;
+
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f') {
+        const searchEl = document.querySelector<HTMLInputElement>('[data-view-search]');
+        if (searchEl) {
+          e.preventDefault();
+          searchEl.focus();
+          searchEl.select();
+        }
+        return;
+      }
+
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
       const tag = document.activeElement?.tagName;
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
       if (e.key === '/') {
@@ -206,6 +225,40 @@ export const App: React.FC = () => {
       .catch(() => {});
   }, []);
 
+  const runScan = useCallback(async (path: string) => {
+    if (!path.trim()) return;
+    setErrorMsg(null);
+    try {
+      await startScan(path, {
+        skip_snapshots: settingsRef.current.skip_snapshots,
+        one_filesystem: settingsRef.current.one_filesystem,
+      });
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to start scan');
+    }
+  }, []);
+
+  const handleScanPath = useCallback(
+    (path: string) => {
+      setSelectedPath(path);
+      runScan(path);
+    },
+    [runScan],
+  );
+
+  // Desktop drag-and-drop folder scan event emitted by dirstat-desktop
+  useEffect(() => {
+    const onDropPath = (e: Event) => {
+      const detail = (e as CustomEvent<string | { path?: string }>).detail;
+      const dropped = typeof detail === 'string' ? detail : detail?.path;
+      if (dropped && dropped.trim()) {
+        handleScanPath(dropped.trim());
+      }
+    };
+    window.addEventListener('dirstat:drop-path', onDropPath);
+    return () => window.removeEventListener('dirstat:drop-path', onDropPath);
+  }, [handleScanPath]);
+
   // Data bootstrap and live scan events; restarts after a successful sign-in.
   useEffect(() => {
     if (authState !== 'ready') return;
@@ -223,7 +276,15 @@ export const App: React.FC = () => {
         setVolumes(vols);
         settingsRef.current = serverSettings;
         setSettings(serverSettings);
-        setSelectedPath((prev) => prev || vols[0]?.mount_path || '');
+
+        const initialPath = prod.initial_path?.trim();
+        if (initialPath && !initialPathScannedRef.current) {
+          initialPathScannedRef.current = true;
+          setSelectedPath(initialPath);
+          runScan(initialPath);
+        } else {
+          setSelectedPath((prev) => prev || vols[0]?.mount_path || '');
+        }
 
         const recent = await fetchHistory(1).catch(() => []);
         if (mounted && recent.length > 0) {
@@ -259,6 +320,7 @@ export const App: React.FC = () => {
         fetchLatestSnapshot()
           .then((snap) => {
             loadedSnapshotIdRef.current = snap.id;
+            setSunburstFocusPath(null);
             setTreemapFocusPath(null);
             setSnapshot(snap);
           })
@@ -270,42 +332,22 @@ export const App: React.FC = () => {
       mounted = false;
       unsub();
     };
-  }, [authState, sessionKey, refreshVolumes]);
+  }, [authState, sessionKey, refreshVolumes, runScan]);
 
-  const runScan = useCallback(async (path: string) => {
-    if (!path.trim()) return;
-    setErrorMsg(null);
-    try {
-      await startScan(path, {
-        skip_snapshots: settingsRef.current.skip_snapshots,
-        one_filesystem: settingsRef.current.one_filesystem,
-      });
-    } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to start scan');
-    }
-  }, []);
-
-  const handleScanPath = useCallback(
-    (path: string) => {
-      setSelectedPath(path);
-      runScan(path);
-    },
-    [runScan],
-  );
-
-  const handleCancelScan = async () => {
+  const handleCancelScan = useCallback(async () => {
     try {
       await cancelScan();
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to stop scan');
     }
-  };
+  }, []);
 
   const handleLoadSnapshot = useCallback(async (id: string) => {
     setErrorMsg(null);
     try {
       const snap = await fetchSnapshotById(id);
       loadedSnapshotIdRef.current = snap.id;
+      setSunburstFocusPath(null);
       setTreemapFocusPath(null);
       setSnapshot(snap);
       setCurrentTab('treemap');
@@ -335,6 +377,11 @@ export const App: React.FC = () => {
     setCurrentTab('directories');
   }, []);
 
+  const handleOpenInSunburst = useCallback((path: string) => {
+    setSunburstFocusPath(path);
+    setCurrentTab('sunburst');
+  }, []);
+
   const handleOpenInTreemap = useCallback((path: string) => {
     setTreemapFocusPath(path);
     setCurrentTab('treemap');
@@ -346,19 +393,11 @@ export const App: React.FC = () => {
   }, []);
 
   const handleToggleCollect = useCallback((item: CollectedItem) => {
-    setCollectedItems((prev) =>
-      prev.some((existing) => existing.path === item.path)
-        ? prev.filter((existing) => existing.path !== item.path)
-        : [...prev, item],
-    );
+    setCollectedItems((prev) => toggleCollectedItem(prev, item));
   }, []);
 
   const handleStageItems = useCallback((incoming: CollectedItem[]) => {
-    setCollectedItems((prev) => {
-      const existing = new Set(prev.map((i) => i.path));
-      const added = incoming.filter((i) => !existing.has(i.path));
-      return added.length > 0 ? [...prev, ...added] : prev;
-    });
+    setCollectedItems((prev) => mergeCollectedItems(prev, incoming));
   }, []);
 
   const handleRemoveCollected = useCallback((path: string) => {
@@ -374,6 +413,7 @@ export const App: React.FC = () => {
       const snapId = snapshot?.id;
       if (!snapId || hydratingPathsRef.current.has(path)) return;
       hydratingPathsRef.current.add(path);
+      setHydratingPaths(new Set(hydratingPathsRef.current));
       try {
         const subtree = await fetchSubtree(path, snapId);
         setSnapshot((prev) => {
@@ -381,10 +421,11 @@ export const App: React.FC = () => {
           const merged = mergeSubtreeAtPath(prev.root, path, subtree);
           return merged ? { ...prev, root: merged } : prev;
         });
-      } catch {
-        // Keep stub visible if subtree fetch fails
+      } catch (err: unknown) {
+        setErrorMsg(err instanceof Error ? err.message : 'Failed to load folder subtree');
       } finally {
         hydratingPathsRef.current.delete(path);
+        setHydratingPaths(new Set(hydratingPathsRef.current));
       }
     },
     [snapshot?.id],
@@ -441,6 +482,7 @@ export const App: React.FC = () => {
         onPathChange={setSelectedPath}
         onStartScan={() => runScan(selectedPath)}
         onCancelScan={handleCancelScan}
+        onError={setErrorMsg}
         progress={progress}
         theme={settings.theme}
         onToggleTheme={() => handleUpdateSettings({ theme: settings.theme === 'dark' ? 'light' : 'dark' })}
@@ -494,8 +536,11 @@ export const App: React.FC = () => {
             onInspectExtension={handleInspectExtension}
             onInspectDirectoriesFilter={handleInspectDirectoriesFilter}
             onScanPath={handleScanPath}
+            onCancelScan={handleCancelScan}
             onStageItems={handleStageItems}
+            onError={setErrorMsg}
             scanActive={progress.active}
+            progress={progress}
           />
         )}
 
@@ -504,11 +549,16 @@ export const App: React.FC = () => {
             rootNode={snapshot?.root || null}
             product={product}
             theme={settings.theme}
+            focusPath={sunburstFocusPath}
+            sizeMetric={sizeMetric}
+            onSizeMetricChange={setSizeMetric}
             collectedPaths={collectedPaths}
             onToggleCollect={handleToggleCollect}
+            onOpenInTreemap={handleOpenInTreemap}
             onFindDuplicates={handleFindDuplicatesAt}
             onActiveFolderChange={setActiveFolderPath}
             onExpandTruncated={handleExpandTruncated}
+            hydratingPaths={hydratingPaths}
           />
         )}
 
@@ -520,11 +570,15 @@ export const App: React.FC = () => {
             shadingMode={settings.treemap_shading}
             colorBy={settings.treemap_color_by}
             minRectSize={settings.min_rect_size}
+            sizeMetric={sizeMetric}
+            onSizeMetricChange={setSizeMetric}
             onShadingChange={(mode) => handleUpdateSettings({ treemap_shading: mode })}
             onColorByChange={(mode) => handleUpdateSettings({ treemap_color_by: mode })}
+            onOpenInSunburst={handleOpenInSunburst}
             onFindDuplicates={handleFindDuplicatesAt}
             onActiveFolderChange={setActiveFolderPath}
             onExpandTruncated={handleExpandTruncated}
+            hydratingPaths={hydratingPaths}
             collectedPaths={collectedPaths}
             onToggleCollect={handleToggleCollect}
           />
@@ -533,10 +587,14 @@ export const App: React.FC = () => {
         {currentTab === 'directories' && (
           <DirectoryTree
             rootNode={snapshot?.root || null}
+            snapshotId={snapshot?.id}
             product={product}
             initialFilter={dirFilter}
+            onOpenInSunburst={handleOpenInSunburst}
             onOpenInTreemap={handleOpenInTreemap}
+            onFindDuplicates={handleFindDuplicatesAt}
             onExpandTruncated={handleExpandTruncated}
+            hydratingPaths={hydratingPaths}
             collectedPaths={collectedPaths}
             onToggleCollect={handleToggleCollect}
           />
@@ -547,6 +605,8 @@ export const App: React.FC = () => {
             rootNode={snapshot?.root || null}
             product={product}
             initialExt={fileExtFilter}
+            onOpenInSunburst={handleOpenInSunburst}
+            onOpenInTreemap={handleOpenInTreemap}
             collectedPaths={collectedPaths}
             onToggleCollect={handleToggleCollect}
           />

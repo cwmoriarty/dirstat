@@ -498,7 +498,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
 
         {product.daemon_features && (
-          <AccessPanel enabled={authEnabled} onChanged={onAuthChanged} onSignedOut={onSignedOut} />
+          <AccessPanel product={product} enabled={authEnabled} onChanged={onAuthChanged} onSignedOut={onSignedOut} />
         )}
 
         {isSynology && (

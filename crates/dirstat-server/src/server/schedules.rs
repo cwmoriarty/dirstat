@@ -15,7 +15,7 @@ use serde_json::json;
 
 use crate::alerts;
 use crate::media;
-use crate::scheduler::compute_next_run;
+use crate::scheduler::{TriggerError, compute_next_run};
 
 use super::middleware::api_error;
 use super::scan::validate_scan_root_containment;
@@ -222,8 +222,11 @@ pub(super) async fn handle_schedules_run(
     if id.is_empty() {
         return api_error(StatusCode::BAD_REQUEST, "Invalid schedule ID");
     }
-    if state.scanner.is_active() {
-        return api_error(StatusCode::CONFLICT, "A scan is already in progress");
+    if state.scanner.is_active() || state.scheduler.is_running() {
+        return api_error(
+            StatusCode::CONFLICT,
+            "A scan or scheduled job is already in progress",
+        );
     }
     match state.scheduler.trigger_now(&id).await {
         Ok(()) => axum::Json(json!({
@@ -231,7 +234,12 @@ pub(super) async fn handle_schedules_run(
             "message": "Scheduled scan triggered",
         }))
         .into_response(),
-        Err(e) => api_error(StatusCode::NOT_FOUND, e),
+        Err(TriggerError::AlreadyRunning) => api_error(
+            StatusCode::CONFLICT,
+            "A scan or scheduled job is already in progress",
+        ),
+        Err(TriggerError::NotFound(e)) => api_error(StatusCode::NOT_FOUND, e),
+        Err(TriggerError::Internal(e)) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 

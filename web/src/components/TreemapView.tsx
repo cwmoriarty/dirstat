@@ -1,9 +1,11 @@
 import React, { useRef, useEffect, useState, useMemo, useCallback, useDeferredValue } from 'react';
-import { ArrowUp, Check, ChevronRight, Copy, ExternalLink, Folder, Grid2x2, Plus, Search } from 'lucide-react';
-import { CollectedItem, FileNode, ProductProfile, TreemapColorBy } from '../types';
+import { ArrowUp, Check, ChevronRight, Copy, Disc, ExternalLink, Folder, Grid2x2, Plus, Search } from 'lucide-react';
+import { CollectedItem, FileNode, ProductProfile, SizeMetric, TreemapColorBy } from '../types';
 import { formatBytes, getExtensionColor, getFileClass, getFileClassColor, revealPath } from '../api/client';
 import { computeSquarifiedTreemap, type TreemapBranchBox } from './treemapLayout';
+import { nodeSizeForMetric } from './sunburstLayout';
 import { findNodeByPath } from '../utils/treeOps';
+import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './ContextMenu';
 
 interface TreemapViewProps {
   rootNode: FileNode | null;
@@ -12,11 +14,15 @@ interface TreemapViewProps {
   shadingMode: 'cushion' | 'flat';
   colorBy: TreemapColorBy;
   minRectSize: number;
+  sizeMetric?: SizeMetric;
+  onSizeMetricChange?: (metric: SizeMetric) => void;
   onShadingChange: (mode: 'cushion' | 'flat') => void;
   onColorByChange: (mode: TreemapColorBy) => void;
+  onOpenInSunburst?: (path: string) => void;
   onFindDuplicates?: (scopePath: string) => void;
   onActiveFolderChange?: (path: string) => void;
   onExpandTruncated?: (path: string) => Promise<void> | void;
+  hydratingPaths?: Set<string>;
   collectedPaths?: Set<string>;
   onToggleCollect?: (item: CollectedItem) => void;
 }
@@ -41,6 +47,13 @@ type BranchBox = TreemapBranchBox;
 
 const GRID_DIM = 32;
 
+function aggregateParentPath(aggPath: string): string {
+  const stripped = aggPath.replace(/[\\/]\u2026$|\u2026$/, '');
+  if (!stripped) return '/';
+  if (/^[a-zA-Z]:$/.test(stripped)) return `${stripped}\\`;
+  return stripped;
+}
+
 export const TreemapView: React.FC<TreemapViewProps> = ({
   rootNode,
   product,
@@ -48,17 +61,22 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
   shadingMode,
   colorBy,
   minRectSize,
+  sizeMetric = 'logical',
+  onSizeMetricChange,
   onShadingChange,
   onColorByChange,
+  onOpenInSunburst,
   onFindDuplicates,
   onActiveFolderChange,
   onExpandTruncated,
+  hydratingPaths,
   collectedPaths,
   onToggleCollect,
 }) => {
   const baseCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const tooltipRef = useRef<HTMLDivElement | null>(null);
   const ttNameRef = useRef<HTMLDivElement | null>(null);
   const ttPathLabelRef = useRef<HTMLSpanElement | null>(null);
@@ -79,6 +97,7 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
   const [selectedRect, setSelectedRect] = useState<RenderRect | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [copiedPath, setCopiedPath] = useState(false);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
 
   const currentZoomNode = useMemo(() => {
     if (!rootNode) return null;
@@ -166,6 +185,7 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
       canvasSize.width,
       canvasSize.height,
       Math.max(1, minRectSize),
+      sizeMetric,
     );
 
     const leaves: RenderRect[] = [];
@@ -221,7 +241,32 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
     }
 
     return { rects: leaves, branchBoxes: branches, spatialGrid: grid };
-  }, [currentZoomNode, canvasSize, colorBy, minRectSize, branchHue]);
+  }, [currentZoomNode, canvasSize, colorBy, minRectSize, sizeMetric, branchHue]);
+
+  const hitTestClientPoint = useCallback(
+    (clientX: number, clientY: number): RenderRect | null => {
+      const canvas = overlayCanvasRef.current;
+      if (!canvas || canvasSize.width <= 0 || canvasSize.height <= 0 || spatialGrid.length === 0) {
+        return null;
+      }
+      const rect = canvas.getBoundingClientRect();
+      const x = clientX - rect.left;
+      const y = clientY - rect.top;
+      if (x < 0 || y < 0 || x > canvasSize.width || y > canvasSize.height) return null;
+
+      const gx = Math.max(0, Math.min(GRID_DIM - 1, Math.floor((x / canvasSize.width) * GRID_DIM)));
+      const gy = Math.max(0, Math.min(GRID_DIM - 1, Math.floor((y / canvasSize.height) * GRID_DIM)));
+      const bucket = spatialGrid[gy * GRID_DIM + gx];
+      for (let i = 0; i < bucket.length; i++) {
+        const r = bucket[i];
+        if (x >= r.x0 && x <= r.x1 && y >= r.y0 && y <= r.y1) {
+          return r;
+        }
+      }
+      return null;
+    },
+    [canvasSize, spatialGrid],
+  );
 
   const normalizedQuery = searchQuery.trim().toLowerCase();
   const deferredQuery = useDeferredValue(normalizedQuery);
@@ -240,8 +285,7 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
 
   const matchCount = matchingRects ? matchingRects.length : 0;
 
-  // Base Canvas Layer: authentic vintage WinDirStat 2-axis parabolic pillow cushion shading.
-  // Never repaints during search typing or hover!
+  // Base Canvas Layer: 2-axis parabolic pillow cushion shading.
   useEffect(() => {
     const canvas = baseCanvasRef.current;
     if (!canvas || canvasSize.width <= 0 || canvasSize.height <= 0) return;
@@ -267,9 +311,6 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
       ctx.fillStyle = r.color;
       ctx.fillRect(r.x0, r.y0, r.w, r.h);
 
-      // True 2-axis parabolic pillow bevel. Gradients are skipped for tiny tiles: they are
-      // the vast majority of tiles, cost two gradient objects each, and the shading is not
-      // perceptible below ~7px.
       if (isCushion && r.w > 7 && r.h > 7) {
         const vGrad = ctx.createLinearGradient(r.x0, r.y0, r.x0, r.y1);
         vGrad.addColorStop(0, 'rgba(255, 255, 255, 0.34)');
@@ -306,11 +347,12 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
         ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
         ctx.fillText(r.node.name, r.x0 + 5, r.y0 + 5);
         if (r.h >= 38 && r.w >= 88) {
+          const tileBytes = formatBytes(nodeSizeForMetric(r.node, sizeMetric));
           ctx.font = '400 10px ui-monospace, SFMono-Regular, Menlo, monospace';
           ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
-          ctx.fillText(formatBytes(r.node.size), r.x0 + 6, r.y0 + 21);
+          ctx.fillText(tileBytes, r.x0 + 6, r.y0 + 21);
           ctx.fillStyle = 'rgba(255, 255, 255, 0.84)';
-          ctx.fillText(formatBytes(r.node.size), r.x0 + 5, r.y0 + 20);
+          ctx.fillText(tileBytes, r.x0 + 5, r.y0 + 20);
         }
         ctx.restore();
       }
@@ -321,9 +363,8 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
     for (const b of branchBoxes) {
       ctx.strokeRect(b.x0 + 0.5, b.y0 + 0.5, b.w - 1, b.h - 1);
     }
-  }, [rects, branchBoxes, canvasSize, shadingMode]);
+  }, [rects, branchBoxes, canvasSize, shadingMode, sizeMetric]);
 
-  // Imperative Overlay Canvas Renderer: <0.2ms search spotlight + hover + selection with ZERO React rerenders on hover
   const drawOverlay = useCallback(
     (hovered: RenderRect | null) => {
       const canvas = overlayCanvasRef.current;
@@ -345,8 +386,6 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
       ctx.scale(dpr, dpr);
       ctx.clearRect(0, 0, width, height);
 
-      // Search spotlight layer: dims non-matching regions via single fill + clearRect punch-outs
-      // so typing in search never repaints cushion gradients on the base canvas!
       if (matchingRects) {
         ctx.fillStyle = 'rgba(10, 10, 12, 0.78)';
         ctx.fillRect(0, 0, width, height);
@@ -406,7 +445,7 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
       }
       if (ttPathValRef.current) {
         ttPathValRef.current.textContent = hit.node.is_aggregate
-          ? hit.node.path.slice(0, -2) || '/'
+          ? aggregateParentPath(hit.node.path)
           : hit.node.path;
       }
       if (ttSizeRef.current) ttSizeRef.current.textContent = formatBytes(hit.node.size);
@@ -449,25 +488,8 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
     [colorBy],
   );
 
-  // O(1) Spatial Grid hit-testing + 0-React-rerender overlay draw & DOM tooltip updates
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    const canvas = overlayCanvasRef.current;
-    if (!canvas || canvasSize.width <= 0 || canvasSize.height <= 0 || spatialGrid.length === 0) return;
-    const rect = canvas.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
-
-    const gx = Math.max(0, Math.min(GRID_DIM - 1, Math.floor((x / canvasSize.width) * GRID_DIM)));
-    const gy = Math.max(0, Math.min(GRID_DIM - 1, Math.floor((y / canvasSize.height) * GRID_DIM)));
-    const bucket = spatialGrid[gy * GRID_DIM + gx];
-    let hit: RenderRect | null = null;
-    for (let i = 0; i < bucket.length; i++) {
-      const r = bucket[i];
-      if (x >= r.x0 && x <= r.x1 && y >= r.y0 && y <= r.y1) {
-        hit = r;
-        break;
-      }
-    }
+    const hit = hitTestClientPoint(e.clientX, e.clientY);
 
     if (hit !== hoveredRef.current) {
       hoveredRef.current = hit;
@@ -478,9 +500,19 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
     }
 
     if (tooltipRef.current) {
-      if (hit) {
-        const tx = Math.max(8, Math.min(window.innerWidth - 416, e.clientX + 14));
-        const ty = Math.max(8, Math.min(window.innerHeight - 176, e.clientY + 14));
+      if (hit && !contextMenu) {
+        const ttW = tooltipRef.current.offsetWidth || 380;
+        const ttH = tooltipRef.current.offsetHeight || 160;
+        const rawX = e.clientX + 14;
+        const rawY = e.clientY + 14;
+        const tx =
+          rawX + ttW > window.innerWidth - 8
+            ? Math.max(8, e.clientX - ttW - 14)
+            : Math.max(8, rawX);
+        const ty =
+          rawY + ttH > window.innerHeight - 8
+            ? Math.max(8, e.clientY - ttH - 14)
+            : Math.max(8, rawY);
         tooltipRef.current.style.transform = `translate3d(${tx}px, ${ty}px, 0)`;
         tooltipRef.current.style.opacity = '1';
       } else {
@@ -499,9 +531,10 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
     }
   };
 
-  const handleClick = () => {
-    if (hoveredRef.current) {
-      setSelectedRect(hoveredRef.current);
+  const handleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const hit = hitTestClientPoint(e.clientX, e.clientY);
+    if (hit) {
+      setSelectedRect(hit);
       setCopiedPath(false);
     }
   };
@@ -523,7 +556,7 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
   );
 
   const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    const hit = hoveredRef.current;
+    const hit = hitTestClientPoint(e.clientX, e.clientY);
     if (!hit) return;
     const nextTarget = e.shiftKey ? hit.parentDir : hit.drillTarget;
     if (nextTarget && nextTarget !== currentZoomNode) {
@@ -531,7 +564,86 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
     }
   };
 
-  // Path-guided descent: O(depth x siblings) instead of a DFS over the whole tree per zoom.
+  const handleContextMenu = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const hit = hitTestClientPoint(e.clientX, e.clientY);
+    if (!hit || hit.node.is_aggregate) return;
+    e.preventDefault();
+    setSelectedRect(hit);
+    if (tooltipRef.current) tooltipRef.current.style.opacity = '0';
+
+    const node = hit.node;
+    const items: ContextMenuItem[] = [];
+    const zoomTarget = node.is_dir ? node : hit.parentDir;
+
+    if (zoomTarget && zoomTarget !== currentZoomNode) {
+      items.push({
+        id: 'zoom-in',
+        label: node.is_dir ? 'Zoom In' : 'Zoom to Folder',
+        icon: <Folder size={13} strokeWidth={1.6} />,
+        onSelect: () => zoomToNode(zoomTarget),
+      });
+    }
+    if (onOpenInSunburst) {
+      const sunburstTarget = node.is_dir ? node.path : hit.parentDir?.path || currentZoomNode?.path;
+      if (sunburstTarget) {
+        items.push({
+          id: 'open-sunburst',
+          label: 'Open in Sunburst',
+          icon: <Disc size={13} strokeWidth={1.6} />,
+          onSelect: () => onOpenInSunburst(sunburstTarget),
+        });
+      }
+    }
+    if (product?.can_reveal_in_os) {
+      items.push({
+        id: 'reveal',
+        label: product.reveal_label,
+        icon: <ExternalLink size={13} strokeWidth={1.6} />,
+        separatorBefore: items.length > 0,
+        onSelect: () => revealPath(node.path).catch(() => {}),
+      });
+    }
+    items.push({
+      id: 'copy-path',
+      label: 'Copy Path',
+      icon: <Copy size={13} strokeWidth={1.6} />,
+      separatorBefore: !product?.can_reveal_in_os && items.length > 0,
+      onSelect: () => {
+        navigator.clipboard?.writeText(node.path);
+      },
+    });
+    if (onToggleCollect) {
+      const isCollected = Boolean(collectedPaths?.has(node.path));
+      items.push({
+        id: 'collect',
+        label: isCollected ? 'Unstage from Collector' : 'Stage in Collector',
+        icon: isCollected ? <Check size={13} strokeWidth={1.75} /> : <Plus size={13} strokeWidth={1.75} />,
+        separatorBefore: true,
+        onSelect: () =>
+          onToggleCollect({
+            path: node.path,
+            name: node.name,
+            size: node.size,
+            is_dir: node.is_dir,
+          }),
+      });
+    }
+    if (onFindDuplicates) {
+      const scope = node.is_dir ? node.path : hit.parentDir?.path || currentZoomNode?.path;
+      if (scope) {
+        items.push({
+          id: 'find-dupes',
+          label: 'Find Duplicates Here',
+          icon: <Search size={13} strokeWidth={1.6} />,
+          onSelect: () => onFindDuplicates(scope),
+        });
+      }
+    }
+
+    setContextMenu({ x: e.clientX, y: e.clientY, title: node.name, items });
+  };
+
+  // Path-guided descent: O(depth x siblings)
   const breadcrumbs = useMemo(() => {
     if (!rootNode || !currentZoomNode) return [];
     const chain: FileNode[] = [rootNode];
@@ -561,12 +673,16 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (document.querySelector('dialog[open]')) return;
-      if (document.activeElement?.tagName === 'INPUT' || document.activeElement?.tagName === 'SELECT') {
+      if (contextMenu || document.querySelector('dialog[open]')) return;
+      if (document.activeElement === searchInputRef.current) {
         if (e.key === 'Escape') {
           setSearchQuery('');
-          (document.activeElement as HTMLElement).blur();
+          searchInputRef.current?.blur();
         }
+        return;
+      }
+      const tag = document.activeElement?.tagName;
+      if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') {
         return;
       }
       if (e.key === 'Backspace' || (e.altKey && e.key === 'ArrowUp')) {
@@ -579,7 +695,7 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [navigateParent]);
+  }, [contextMenu, navigateParent]);
 
   const handleCopySelected = () => {
     if (!selectedRect) return;
@@ -600,6 +716,8 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
       </div>
     );
   }
+
+  const isHydratingCurrent = Boolean(currentZoomNode && hydratingPaths?.has(currentZoomNode.path));
 
   return (
     <div className="treemap-view-wrapper">
@@ -624,7 +742,12 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
           ))}
           {currentZoomNode && (
             <span className="zoom-meta tabular">
-              · {formatBytes(currentZoomNode.size)} · {(currentZoomNode.files || 0).toLocaleString()} files
+              · {formatBytes(nodeSizeForMetric(currentZoomNode, sizeMetric))} · {(currentZoomNode.files || 0).toLocaleString()} files
+            </span>
+          )}
+          {isHydratingCurrent && (
+            <span className="hydrating-pill" role="status">
+              Loading folder…
             </span>
           )}
         </div>
@@ -636,6 +759,7 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
             </span>
           )}
           <input
+            ref={searchInputRef}
             type="search"
             data-view-search
             className="dsm-input dsm-search-sm"
@@ -644,6 +768,27 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
             onChange={(e) => setSearchQuery(e.target.value)}
             aria-label="Highlight matching files in treemap"
           />
+
+          {onSizeMetricChange && (
+            <div className="seg-control" role="group" aria-label="Size metric">
+              <button
+                type="button"
+                className={`seg-btn ${sizeMetric === 'logical' ? 'active' : ''}`}
+                aria-pressed={sizeMetric === 'logical'}
+                onClick={() => onSizeMetricChange('logical')}
+              >
+                Logical
+              </button>
+              <button
+                type="button"
+                className={`seg-btn ${sizeMetric === 'allocated' ? 'active' : ''}`}
+                aria-pressed={sizeMetric === 'allocated'}
+                onClick={() => onSizeMetricChange('allocated')}
+              >
+                On disk
+              </button>
+            </div>
+          )}
 
           <div className="seg-control" role="group" aria-label="Shading mode">
             <button
@@ -663,8 +808,7 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
           </div>
 
           <select
-            className="dsm-select"
-            style={{ height: '28px', fontSize: '12px' }}
+            className="dsm-select dsm-select-sm"
             value={colorBy}
             onChange={(e) => onColorByChange(e.target.value as TreemapColorBy)}
             aria-label="Color treemap by"
@@ -696,6 +840,7 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
           onMouseLeave={handleMouseLeave}
           onClick={handleClick}
           onDoubleClick={handleDoubleClick}
+          onContextMenu={handleContextMenu}
         />
 
         <div
@@ -737,7 +882,9 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
             <span className="treemap-footer-path">
               <strong className="mono">{selectedRect.node.path}</strong>
               {' · '}
-              <span className="tabular">{formatBytes(selectedRect.node.size)}</span>
+              <span className="tabular">
+                {formatBytes(nodeSizeForMetric(selectedRect.node, sizeMetric))}
+              </span>
             </span>
             <div style={{ display: 'flex', gap: '6px', flexShrink: 0 }}>
               {onToggleCollect && !selectedRect.node.is_aggregate && (
@@ -803,11 +950,15 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
             </div>
           </>
         ) : (
-          <span>
-            Click block to inspect · Double-click to step into folder · <span className="keycap">Backspace</span> parent · <span className="keycap">/</span> filter
+          <span className="treemap-footer-path">
+            <span className="mono">{currentZoomNode?.path}</span>
+            {' · '}
+            <span className="tabular">{rects.length.toLocaleString()} tiles</span>
           </span>
         )}
       </div>
+
+      <ContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
     </div>
   );
 };

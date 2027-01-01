@@ -310,21 +310,72 @@ impl Database {
         Self::open_internal(data_dir, false)
     }
 
+    fn is_corruption_error(err: &DbError) -> bool {
+        match err {
+            DbError::Sqlite(rusqlite::Error::SqliteFailure(code, _)) => matches!(
+                code.code,
+                rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+            ),
+            DbError::Sqlite(rusqlite::Error::InvalidQuery) => false,
+            _ => false,
+        }
+    }
+
+    fn open_and_init_conn(db_path: &Path) -> Result<Connection, DbError> {
+        let conn = Connection::open(db_path)?;
+        conn.execute_batch(
+            "PRAGMA auto_vacuum = INCREMENTAL;
+             PRAGMA journal_mode = WAL;
+             PRAGMA journal_size_limit = 67108864;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;",
+        )?;
+        let quick_check: String = conn.query_row("PRAGMA quick_check(1);", [], |r| r.get(0))?;
+        if !quick_check.eq_ignore_ascii_case("ok") {
+            return Err(DbError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error {
+                    code: rusqlite::ErrorCode::DatabaseCorrupt,
+                    extended_code: rusqlite::ffi::SQLITE_CORRUPT,
+                },
+                Some(format!("PRAGMA quick_check failed: {quick_check}")),
+            )));
+        }
+        Self::migrate(&conn)?;
+        Ok(conn)
+    }
+
+    fn quarantine_corrupt_db(db_path: &Path) {
+        let ts = now_unix_secs();
+        let base_str = db_path.to_string_lossy();
+        for suffix in ["", "-wal", "-shm"] {
+            let src = PathBuf::from(format!("{base_str}{suffix}"));
+            if src.exists() {
+                let dst = PathBuf::from(format!("{base_str}{suffix}.corrupt.{ts}"));
+                let _ = std::fs::rename(&src, &dst);
+            }
+        }
+    }
+
     fn open_internal(data_dir: &Path, check_local_fs: bool) -> Result<Self, DbError> {
         if check_local_fs {
             ensure_local_db_dir(data_dir).map_err(DbError::NetworkFilesystem)?;
         }
         std::fs::create_dir_all(data_dir)?;
         let db_path = data_dir.join("syndirstat.db");
-        let conn = Connection::open(&db_path)?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA temp_store = MEMORY;
-             PRAGMA foreign_keys = ON;
-             PRAGMA busy_timeout = 5000;",
-        )?;
-        Self::migrate(&conn)?;
+        let conn = match Self::open_and_init_conn(&db_path) {
+            Ok(c) => c,
+            Err(err) if Self::is_corruption_error(&err) => {
+                eprintln!(
+                    "warning: corrupt SQLite database at {} ({err}); quarantining and recreating fresh database",
+                    db_path.display()
+                );
+                Self::quarantine_corrupt_db(&db_path);
+                Self::open_and_init_conn(&db_path)?
+            }
+            Err(err) => return Err(err),
+        };
         Ok(Self {
             db_path,
             conn: Mutex::new(conn),
@@ -333,6 +384,7 @@ impl Database {
 
     fn migrate(conn: &Connection) -> Result<(), DbError> {
         conn.execute_batch(SCHEMA_SQL)?;
+        conn.execute_batch("DROP TABLE IF EXISTS archive_entries;")?;
 
         let snapshot_cols = existing_table_columns(conn, "snapshots")?;
         for (col, ty) in [
@@ -557,25 +609,35 @@ impl Database {
         &self,
         root_path: &str,
     ) -> Result<Option<SnapshotSummary>, DbError> {
+        let stripped = crate::platform::strip_extended_win_path_str(root_path);
         let conn = self.conn.lock().expect("database mutex poisoned");
+        #[cfg(windows)]
+        let sql = "SELECT id, created_at, volume_path, root_path, total_bytes, total_allocated,
+                          total_files, total_dirs, duration_secs, COALESCE(meta_json, '')
+                   FROM snapshots
+                   WHERE root_path = ?1 COLLATE NOCASE
+                   ORDER BY created_at DESC, rowid DESC
+                   LIMIT 1";
+        #[cfg(not(windows))]
+        let sql = "SELECT id, created_at, volume_path, root_path, total_bytes, total_allocated,
+                          total_files, total_dirs, duration_secs, COALESCE(meta_json, '')
+                   FROM snapshots
+                   WHERE root_path = ?1
+                   ORDER BY created_at DESC, rowid DESC
+                   LIMIT 1";
         let summary = conn
-            .query_row(
-                "SELECT id, created_at, volume_path, root_path, total_bytes, total_allocated,
-                        total_files, total_dirs, duration_secs, COALESCE(meta_json, '')
-                 FROM snapshots
-                 WHERE root_path = ?1
-                 ORDER BY created_at DESC, rowid DESC
-                 LIMIT 1",
-                [root_path],
-                map_summary_row,
-            )
+            .query_row(sql, [stripped.as_ref()], map_summary_row)
             .optional()?;
         Ok(summary)
     }
 
     pub fn delete_snapshot(&self, id: &str) -> Result<(), DbError> {
         let conn = self.conn.lock().expect("database mutex poisoned");
-        conn.execute("DELETE FROM snapshots WHERE id = ?1", [id])?;
+        let deleted = conn.execute("DELETE FROM snapshots WHERE id = ?1", [id])?;
+        if deleted > 0 {
+            let _ = conn
+                .execute_batch("PRAGMA incremental_vacuum(2000); PRAGMA wal_checkpoint(TRUNCATE);");
+        }
         Ok(())
     }
 
@@ -600,6 +662,10 @@ impl Database {
         }
 
         tx.commit()?;
+        if deleted > 0 {
+            let _ = conn
+                .execute_batch("PRAGMA incremental_vacuum(2000); PRAGMA wal_checkpoint(TRUNCATE);");
+        }
         Ok(deleted)
     }
 
@@ -1137,33 +1203,75 @@ impl Database {
         let mut total_deleted = 0usize;
         {
             let mut del_hashes = tx.prepare_cached(
-                "DELETE FROM file_hashes WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
+                "DELETE FROM file_hashes
+                 WHERE path = ?1
+                    OR (path >= ?2 AND path < ?3)
+                    OR (path >= ?4 AND path < ?5)",
             )?;
             let mut del_media = tx.prepare_cached(
-                "DELETE FROM media_signatures WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
+                "DELETE FROM media_signatures
+                 WHERE path = ?1
+                    OR (path >= ?2 AND path < ?3)
+                    OR (path >= ?4 AND path < ?5)",
             )?;
             let mut del_storyboards = tx.prepare_cached(
-                "DELETE FROM video_storyboards WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
+                "DELETE FROM video_storyboards
+                 WHERE path = ?1
+                    OR (path >= ?2 AND path < ?3)
+                    OR (path >= ?4 AND path < ?5)",
             )?;
             for prefix in prefixes {
                 if prefix.is_empty() {
                     continue;
                 }
-                let clean = if prefix.bytes().all(|b| b == b'/') {
+                let stripped = crate::platform::strip_extended_win_path_str(prefix);
+                let clean = if stripped.bytes().all(|b| b == b'/') {
                     "/"
                 } else {
-                    prefix.trim_end_matches('/')
+                    stripped.trim_end_matches(['/', '\\'])
                 };
-                // Byte-range [clean + "/", clean + "0") covers children under clean without LIKE wildcard hazards
-                // because ASCII '/' (0x2F) immediately precedes '0' (0x30).
-                let (child_start, child_end) = if clean == "/" {
-                    ("/".to_string(), "0".to_string())
+                if clean.is_empty() {
+                    continue;
+                }
+                // Byte-ranges [clean + "/", clean + "0") and [clean + "\\", clean + "]") cover
+                // both Unix and Windows child paths without LIKE wildcard hazards because
+                // '/' (0x2F) precedes '0' (0x30) and '\\' (0x5C) precedes ']' (0x5D).
+                let (slash_start, slash_end, back_start, back_end) = if clean == "/" {
+                    (
+                        "/".to_string(),
+                        "0".to_string(),
+                        "/".to_string(),
+                        "/".to_string(),
+                    )
                 } else {
-                    (format!("{clean}/"), format!("{clean}0"))
+                    (
+                        format!("{clean}/"),
+                        format!("{clean}0"),
+                        format!("{clean}\\"),
+                        format!("{clean}]"),
+                    )
                 };
-                total_deleted += del_hashes.execute(params![clean, child_start, child_end])?;
-                total_deleted += del_media.execute(params![clean, child_start, child_end])?;
-                total_deleted += del_storyboards.execute(params![clean, child_start, child_end])?;
+                total_deleted += del_hashes.execute(params![
+                    clean,
+                    slash_start,
+                    slash_end,
+                    back_start,
+                    back_end
+                ])?;
+                total_deleted += del_media.execute(params![
+                    clean,
+                    slash_start,
+                    slash_end,
+                    back_start,
+                    back_end
+                ])?;
+                total_deleted += del_storyboards.execute(params![
+                    clean,
+                    slash_start,
+                    slash_end,
+                    back_start,
+                    back_end
+                ])?;
             }
         }
         tx.commit()?;
@@ -2234,5 +2342,122 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn invalidate_path_prefixes_handles_windows_backslashes_extended_prefix_and_drive_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::new_unchecked_for_test(dir.path()).unwrap();
+
+        db.put_cached_hashes(&[
+            CachedHashRow {
+                path: r"C:\Users\alice\docs\a.bin".into(),
+                size: 100,
+                mtime_sec: 10,
+                mtime_nsec: 0,
+                algo: "blake3".into(),
+                digest: "d1".into(),
+            },
+            CachedHashRow {
+                path: r"C:\Users\alice\docs".into(),
+                size: 100,
+                mtime_sec: 10,
+                mtime_nsec: 0,
+                algo: "blake3".into(),
+                digest: "d2".into(),
+            },
+            CachedHashRow {
+                path: r"C:\Users\alice\docs_backup\b.bin".into(),
+                size: 100,
+                mtime_sec: 10,
+                mtime_nsec: 0,
+                algo: "blake3".into(),
+                digest: "d3".into(),
+            },
+            CachedHashRow {
+                path: r"D:\other\c.bin".into(),
+                size: 100,
+                mtime_sec: 10,
+                mtime_nsec: 0,
+                algo: "blake3".into(),
+                digest: "d4".into(),
+            },
+        ])
+        .unwrap();
+
+        let cleared = db
+            .invalidate_path_prefix(r"\\?\C:\Users\alice\docs\")
+            .unwrap();
+        assert_eq!(cleared, 2);
+        assert!(
+            db.get_cached_hash(r"C:\Users\alice\docs\a.bin", 100, 10, 0, "blake3")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db.get_cached_hash(r"C:\Users\alice\docs", 100, 10, 0, "blake3")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            db.get_cached_hash(r"C:\Users\alice\docs_backup\b.bin", 100, 10, 0, "blake3")
+                .unwrap()
+                .as_deref(),
+            Some("d3")
+        );
+
+        let cleared_drive = db.invalidate_path_prefix(r"C:\").unwrap();
+        assert_eq!(cleared_drive, 1);
+        assert!(
+            db.get_cached_hash(r"C:\Users\alice\docs_backup\b.bin", 100, 10, 0, "blake3")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            db.get_cached_hash(r"D:\other\c.bin", 100, 10, 0, "blake3")
+                .unwrap()
+                .as_deref(),
+            Some("d4")
+        );
+    }
+
+    #[test]
+    fn corrupt_sqlite_db_is_quarantined_and_recreated_and_archive_entries_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("syndirstat.db");
+        std::fs::write(&db_path, b"not a valid sqlite database payload!!").unwrap();
+
+        let db = Database::new_unchecked_for_test(dir.path()).unwrap();
+        db.set_kv("health", "recovered").unwrap();
+        assert_eq!(db.get_kv("health").unwrap().as_deref(), Some("recovered"));
+
+        let has_corrupt_backup = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt."));
+        assert!(has_corrupt_backup, "expected .corrupt.<ts> backup file");
+
+        // Verify legacy archive_entries table is dropped on migration.
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute("CREATE TABLE archive_entries (id INTEGER PRIMARY KEY)", [])
+                .unwrap();
+        }
+        drop(db);
+
+        let reopened = Database::new_unchecked_for_test(dir.path()).unwrap();
+        let conn = reopened.conn.lock().unwrap();
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='archive_entries'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(exists, 0);
+        let auto_vacuum: i64 = conn
+            .query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(auto_vacuum, 2); // INCREMENTAL
     }
 }

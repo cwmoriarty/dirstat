@@ -986,17 +986,28 @@ pub(crate) fn find_video_duplicates_with_caps(
         error: String::new(),
     });
 
+    const MAX_REPORT_WARNINGS: usize = 200;
+    let mut omitted_warnings = 0usize;
     for pv in &processed {
         if pv.meta.corrupt && pv.sig.is_none() {
-            let reason = pv
-                .meta
-                .corrupt_reason
-                .as_deref()
-                .unwrap_or("unreadable corrupt video");
-            report
-                .warnings
-                .push(format!("{}: {reason}", pv.file.path.display()));
+            if report.warnings.len() < MAX_REPORT_WARNINGS {
+                let reason = pv
+                    .meta
+                    .corrupt_reason
+                    .as_deref()
+                    .unwrap_or("unreadable corrupt video");
+                report
+                    .warnings
+                    .push(format!("{}: {reason}", pv.file.path.display()));
+            } else {
+                omitted_warnings += 1;
+            }
         }
+    }
+    if omitted_warnings > 0
+        && let Some(last) = report.warnings.last_mut()
+    {
+        *last = format!("… and {} more warnings omitted", omitted_warnings + 1);
     }
 
     let hashable_indices: Vec<usize> = processed

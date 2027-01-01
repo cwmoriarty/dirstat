@@ -6,4 +6,6 @@ Icon=lindirstat
 Terminal=false
 Type=Application
 Categories=System;Utility;FileTools;
+MimeType=inode/directory;
+StartupWMClass=lindirstat
 StartupNotify=true

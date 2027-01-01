@@ -226,6 +226,7 @@ fn enforces_keeper_dsm_and_confirm_permanent_invariants() {
             target_paths: vec![format!("{}/./keeper.bin", tmp.path().display())],
         }],
         product: Default::default(),
+        mode: Default::default(),
     };
     assert!(plan_remediation(&self_target_req, &platform).is_err());
     assert!(execute_remediation(&self_target_req, &platform, None).is_err());
@@ -247,6 +248,7 @@ fn enforces_keeper_dsm_and_confirm_permanent_invariants() {
             target_paths: vec![target.to_string_lossy().into_owned()],
         }],
         product: Default::default(),
+        mode: Default::default(),
     };
     assert!(plan_remediation(&missing_keeper_req, &platform).is_err());
     assert!(execute_remediation(&missing_keeper_req, &platform, None).is_err());
@@ -270,6 +272,7 @@ fn enforces_keeper_dsm_and_confirm_permanent_invariants() {
                 target_paths: vec![forbidden.to_string()],
             }],
             product: Default::default(),
+            mode: Default::default(),
         };
         assert!(plan_remediation(&dsm_req, &platform).is_err());
         assert!(execute_remediation(&dsm_req, &platform, None).is_err());
@@ -288,6 +291,7 @@ fn enforces_keeper_dsm_and_confirm_permanent_invariants() {
             target_paths: vec![target.to_string_lossy().into_owned()],
         }],
         product: Default::default(),
+        mode: Default::default(),
     };
     let plan = plan_remediation(&unconfirmed_del, &platform).unwrap();
     assert!(!plan.warnings.is_empty());
@@ -328,6 +332,7 @@ fn dry_run_records_journal_entries_without_mutating_disk() {
             target_paths: vec![target.to_string_lossy().into_owned()],
         }],
         product: Default::default(),
+        mode: Default::default(),
     };
 
     let outcome = execute_remediation(&req, &platform, Some(&db)).unwrap();
@@ -379,6 +384,7 @@ fn recycle_collision_suffixes_preserve_all_files_within_same_second() {
             target_paths: vec![target1.to_string_lossy().into_owned()],
         }],
         product: Default::default(),
+        mode: Default::default(),
     };
     let out1 = execute_remediation(&req1, &platform, None).unwrap();
     assert_eq!(out1.succeeded, 1);
@@ -428,6 +434,7 @@ fn cross_device_exdev_skips_target_without_failing_valid_ops() {
             ],
         }],
         product: Default::default(),
+        mode: Default::default(),
     };
 
     let dev_fn = |p: &Path, _meta: &fs::Metadata| -> u64 { if p == cross_fs { 99 } else { 1 } };
@@ -484,6 +491,7 @@ fn folder_reflink_and_hardlink_preserve_trees_and_dedupe_per_file() {
             target_paths: vec![dir_b.to_string_lossy().into_owned()],
         }],
         product: Default::default(),
+        mode: Default::default(),
     };
     let reflink_out = execute_remediation(&reflink_req, &platform, None).unwrap();
     assert_eq!(reflink_out.succeeded, 1);
@@ -508,6 +516,7 @@ fn folder_reflink_and_hardlink_preserve_trees_and_dedupe_per_file() {
             target_paths: vec![dir_c.to_string_lossy().into_owned()],
         }],
         product: Default::default(),
+        mode: Default::default(),
     };
     let hl_out = execute_remediation(&hardlink_req, &platform, None).unwrap();
     assert_eq!(hl_out.succeeded, 1);
@@ -577,6 +586,7 @@ fn fiemap_pinned_bytes_and_already_reflinked_accounting() {
             ],
         }],
         product: Default::default(),
+        mode: Default::default(),
     };
 
     let plan = plan_remediation(&req, &platform).unwrap();
@@ -642,6 +652,7 @@ fn intact_item_outranks_missing_or_size_changed_item_and_blocks_corrupt_mutation
             target_paths: vec![modified_target.to_string_lossy().into_owned()],
         }],
         product: Default::default(),
+        mode: Default::default(),
     };
     let db = Database::new_unchecked_for_test(&tmp.path().join("db")).unwrap();
     let out = execute_remediation(&req, &MockPlatform::default(), Some(&db)).unwrap();
@@ -657,7 +668,7 @@ fn intact_item_outranks_missing_or_size_changed_item_and_blocks_corrupt_mutation
 }
 
 #[test]
-fn journal_write_failure_propagates_error_and_stops_further_mutations() {
+fn journal_write_failure_logs_warning_and_preserves_outcome() {
     let tmp = TempDir::new().unwrap();
     let db = Database::new_unchecked_for_test(&tmp.path().join("db")).unwrap();
     let conn = rusqlite::Connection::open(db.db_path()).unwrap();
@@ -683,10 +694,11 @@ fn journal_write_failure_propagates_error_and_stops_further_mutations() {
             keeper_path: keeper.to_string_lossy().into_owned(),
             target_paths: vec![target1.to_string_lossy().into_owned()],
         }],
-        product: Default::default(),
+        ..Default::default()
     };
-    let dry_err = execute_remediation(&dry_req, &platform, Some(&db)).unwrap_err();
-    assert!(dry_err.contains("remediation journal"));
+    let dry_out = execute_remediation(&dry_req, &platform, Some(&db)).unwrap();
+    assert_eq!(dry_out.succeeded, 1);
+    assert!(target1.exists());
 
     let live_req = RemediationRequest {
         action: RemediationAction::Delete,
@@ -702,14 +714,13 @@ fn journal_write_failure_propagates_error_and_stops_further_mutations() {
                 target2.to_string_lossy().into_owned(),
             ],
         }],
-        product: Default::default(),
+        ..Default::default()
     };
-    let live_err = execute_remediation(&live_req, &platform, Some(&db)).unwrap_err();
-    assert!(live_err.contains("remediation journal"));
-    assert!(
-        target2.exists(),
-        "journal write failure must abort batch before mutating target2"
-    );
+    let live_out = execute_remediation(&live_req, &platform, Some(&db)).unwrap();
+    assert_eq!(live_out.succeeded, 2);
+    assert_eq!(live_out.failed, 0);
+    assert!(!target1.exists());
+    assert!(!target2.exists());
 }
 
 #[test]
@@ -765,6 +776,7 @@ fn btrfs_subvolume_reflink_allowed_across_distinct_devs_on_same_pool_while_hardl
         scan_root: tmp.path().to_string_lossy().into_owned(),
         operations: vec![op.clone()],
         product: Default::default(),
+        mode: Default::default(),
     };
     let hl_plan = plan_remediation_with_dev(&hl_req, &platform, &dev_fn).unwrap();
     assert_eq!(hl_plan.eligible_count, 0);
@@ -785,6 +797,7 @@ fn btrfs_subvolume_reflink_allowed_across_distinct_devs_on_same_pool_while_hardl
         scan_root: tmp.path().to_string_lossy().into_owned(),
         operations: vec![op],
         product: Default::default(),
+        mode: Default::default(),
     };
     let rl_plan = plan_remediation_with_dev(&rl_req, &platform, &dev_fn).unwrap();
     assert_eq!(rl_plan.eligible_count, 1);
@@ -1311,4 +1324,229 @@ fn collector_remediation_rejects_overlaps_symlinks_roots_and_supports_dry_run_an
     assert_eq!(live.succeeded, 1);
     assert!(!file_a.exists());
     assert!(!db.list_journal(10).unwrap().is_empty());
+}
+
+#[test]
+fn perceptual_image_and_video_recycle_and_delete_allow_different_sizes_while_exact_rejects() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let keeper_img = root.join("keeper.png");
+    let target_img_rec = root.join("small_copy.jpg");
+    let target_img_del = root.join("tiny_copy.jpg");
+    let keeper_vid = root.join("master.mkv");
+    let target_vid_del = root.join("reencode.mp4");
+
+    fs::write(&keeper_img, vec![1u8; 8192]).unwrap();
+    fs::write(&target_img_rec, vec![2u8; 2048]).unwrap();
+    fs::write(&target_img_del, vec![3u8; 1024]).unwrap();
+    fs::write(&keeper_vid, vec![4u8; 16384]).unwrap();
+    fs::write(&target_vid_del, vec![5u8; 4096]).unwrap();
+
+    let platform = MockPlatform::default();
+
+    // Exact mode MUST still reject size mismatch.
+    let exact_req = RemediationRequest {
+        action: RemediationAction::Delete,
+        dry_run: false,
+        confirm_permanent: true,
+        scan_root: root.to_string_lossy().into_owned(),
+        mode: DedupeMode::Exact,
+        operations: vec![RemediationOp {
+            group_id: "g-exact".to_string(),
+            keeper_path: keeper_img.to_string_lossy().into_owned(),
+            target_paths: vec![target_img_del.to_string_lossy().into_owned()],
+        }],
+        ..Default::default()
+    };
+    let exact_plan = plan_remediation(&exact_req, &platform).unwrap();
+    assert!(!exact_plan.items[0].eligible);
+    assert!(
+        exact_plan.items[0]
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("size differs")
+    );
+
+    // Image mode Hardlink/Reflink MUST still reject size mismatch.
+    let img_hl_req = RemediationRequest {
+        action: RemediationAction::Hardlink,
+        dry_run: true,
+        scan_root: root.to_string_lossy().into_owned(),
+        mode: DedupeMode::Image,
+        operations: vec![RemediationOp {
+            group_id: "g-imghl".to_string(),
+            keeper_path: keeper_img.to_string_lossy().into_owned(),
+            target_paths: vec![target_img_del.to_string_lossy().into_owned()],
+        }],
+        ..Default::default()
+    };
+    let img_hl_plan = plan_remediation(&img_hl_req, &platform).unwrap();
+    assert!(!img_hl_plan.items[0].eligible);
+
+    // Image mode Recycle succeeds with different sizes!
+    let img_recycle_req = RemediationRequest {
+        action: RemediationAction::Recycle,
+        dry_run: false,
+        create_recycle_if_missing: true,
+        scan_root: root.to_string_lossy().into_owned(),
+        product: crate::product::ProductKind::SynDirStat,
+        mode: DedupeMode::Image,
+        operations: vec![RemediationOp {
+            group_id: "g-img-rec".to_string(),
+            keeper_path: keeper_img.to_string_lossy().into_owned(),
+            target_paths: vec![target_img_rec.to_string_lossy().into_owned()],
+        }],
+        ..Default::default()
+    };
+    let img_rec_out = execute_remediation(&img_recycle_req, &platform, None).unwrap();
+    assert_eq!(img_rec_out.succeeded, 1);
+    assert_eq!(img_rec_out.failed, 0);
+    assert!(!target_img_rec.exists());
+    assert!(keeper_img.exists());
+
+    // Image mode Delete succeeds with different sizes!
+    let img_del_req = RemediationRequest {
+        action: RemediationAction::Delete,
+        dry_run: false,
+        confirm_permanent: true,
+        scan_root: root.to_string_lossy().into_owned(),
+        mode: DedupeMode::Image,
+        operations: vec![RemediationOp {
+            group_id: "g-img-del".to_string(),
+            keeper_path: keeper_img.to_string_lossy().into_owned(),
+            target_paths: vec![target_img_del.to_string_lossy().into_owned()],
+        }],
+        ..Default::default()
+    };
+    let img_del_out = execute_remediation(&img_del_req, &platform, None).unwrap();
+    assert_eq!(img_del_out.succeeded, 1);
+    assert!(!target_img_del.exists());
+
+    // Video mode Delete succeeds with different sizes!
+    let vid_del_req = RemediationRequest {
+        action: RemediationAction::Delete,
+        dry_run: false,
+        confirm_permanent: true,
+        scan_root: root.to_string_lossy().into_owned(),
+        mode: DedupeMode::Video,
+        operations: vec![RemediationOp {
+            group_id: "g-vid-del".to_string(),
+            keeper_path: keeper_vid.to_string_lossy().into_owned(),
+            target_paths: vec![target_vid_del.to_string_lossy().into_owned()],
+        }],
+        ..Default::default()
+    };
+    let vid_del_out = execute_remediation(&vid_del_req, &platform, None).unwrap();
+    assert_eq!(vid_del_out.succeeded, 1);
+    assert!(!target_vid_del.exists());
+}
+
+#[test]
+fn protected_root_guards_block_os_home_windows_and_synology_paths_for_all_actions() {
+    for dangerous in [
+        "/",
+        "/System",
+        "/Library",
+        "/Applications",
+        "/Users",
+        "/Volumes",
+        "/private/var",
+        "/etc",
+        "/usr",
+        "/var",
+        "/home",
+        "/root",
+        "/System/Volumes/Data",
+        "/System/Volumes/Data/Users",
+        "/volume1",
+        "/volume1/media",
+        r"C:\",
+        r"D:\",
+        r"E:\Windows",
+        r"C:\Program Files",
+        r"C:\Program Files (x86)",
+        r"D:\ProgramData",
+        r"C:\Users",
+        r"D:\Users\alice",
+        r"C:\System Volume Information",
+    ] {
+        for verb in ["recycle", "delete", "hardlink", "reflink"] {
+            assert!(
+                check_protected_root_target(Path::new(dangerous), "", verb).is_err(),
+                "expected {dangerous} to be blocked for {verb}"
+            );
+        }
+    }
+
+    if let Some(home) = std::env::var_os("HOME") {
+        let home_path = PathBuf::from(home);
+        assert!(
+            check_protected_root_target(&home_path, "", "recycle").is_err(),
+            "user HOME must always be protected"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn ostree_symlink_above_scan_root_is_allowed_while_symlink_inside_scan_root_is_rejected() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    // Simulate OSTree /var/home + /home -> /var/home
+    let var_home = tmp.path().join("var_home/alice/photos");
+    fs::create_dir_all(&var_home).unwrap();
+    let home_link = tmp.path().join("home_link");
+    symlink(tmp.path().join("var_home"), &home_link).unwrap();
+
+    let scan_root_via_link = home_link.join("alice/photos");
+    let keeper = scan_root_via_link.join("keeper.jpg");
+    let target = scan_root_via_link.join("dup.jpg");
+    fs::write(&keeper, b"photo-bytes").unwrap();
+    fs::write(&target, b"photo-bytes").unwrap();
+
+    let platform = MockPlatform::default();
+    let req = RemediationRequest {
+        action: RemediationAction::Delete,
+        dry_run: false,
+        confirm_permanent: true,
+        scan_root: scan_root_via_link.to_string_lossy().into_owned(),
+        operations: vec![RemediationOp {
+            group_id: "g-ostree".to_string(),
+            keeper_path: keeper.to_string_lossy().into_owned(),
+            target_paths: vec![target.to_string_lossy().into_owned()],
+        }],
+        ..Default::default()
+    };
+    let out = execute_remediation(&req, &platform, None).unwrap();
+    assert_eq!(out.succeeded, 1);
+    assert!(!target.exists());
+    assert!(keeper.exists());
+
+    // Symlink INSIDE scan_root must still be rejected!
+    let real_sub = var_home.join("real_sub");
+    fs::create_dir_all(&real_sub).unwrap();
+    let inner_file = real_sub.join("f.jpg");
+    fs::write(&inner_file, b"photo-bytes").unwrap();
+    let sym_sub = var_home.join("sym_sub");
+    symlink(&real_sub, &sym_sub).unwrap();
+    let bad_req = RemediationRequest {
+        action: RemediationAction::Delete,
+        dry_run: true,
+        confirm_permanent: true,
+        scan_root: scan_root_via_link.to_string_lossy().into_owned(),
+        operations: vec![RemediationOp {
+            group_id: "g-inner-sym".to_string(),
+            keeper_path: keeper.to_string_lossy().into_owned(),
+            target_paths: vec![
+                scan_root_via_link
+                    .join("sym_sub/f.jpg")
+                    .to_string_lossy()
+                    .into_owned(),
+            ],
+        }],
+        ..Default::default()
+    };
+    assert!(plan_remediation(&bad_req, &platform).is_err());
 }

@@ -13,12 +13,14 @@ use dirstat_scan::product::ProductKind;
 struct Cli {
     #[arg(
         long,
+        conflicts_with = "browser",
         help = "Run in HTTP server mode without opening a desktop window"
     )]
     serve: bool,
 
     #[arg(
         long,
+        conflicts_with = "serve",
         help = "Run in HTTP server mode and open the UI in the default browser"
     )]
     browser: bool,
@@ -54,6 +56,9 @@ struct Cli {
         help = "Clear any stored web access password and exit"
     )]
     reset_password: bool,
+
+    #[arg(value_name = "PATH", help = "Optional folder path to scan on startup")]
+    path: Option<PathBuf>,
 }
 
 fn resolve_data_dir(explicit: Option<PathBuf>, home: Option<PathBuf>) -> PathBuf {
@@ -85,6 +90,8 @@ fn main() {
     let cli = Cli::parse_from(args);
     let data_dir = resolve_data_dir(cli.data_dir, std::env::var_os("HOME").map(PathBuf::from));
 
+    let initial_path = dirstat_desktop::resolve_initial_path(cli.path);
+
     if let Err(err) = run_app(
         ProductKind::FinderStat,
         DesktopCli {
@@ -94,6 +101,7 @@ fn main() {
             port: cli.port,
             data_dir,
             web_dir: cli.web_dir,
+            initial_path,
             reset_password: cli.reset_password,
         },
     ) {
@@ -113,6 +121,14 @@ mod tests {
         assert!(cli.serve);
         assert_eq!(cli.port, 9090);
         assert_eq!(cli.host, "127.0.0.1");
+        assert!(cli.path.is_none());
+    }
+
+    #[test]
+    fn cli_accepts_positional_path_and_rejects_serve_plus_browser() {
+        let cli = Cli::parse_from(["finderstat", "/Users/alice/Downloads"]);
+        assert_eq!(cli.path, Some(PathBuf::from("/Users/alice/Downloads")));
+        assert!(Cli::try_parse_from(["finderstat", "--serve", "--browser"]).is_err());
     }
 
     #[test]

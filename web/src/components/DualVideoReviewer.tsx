@@ -474,13 +474,22 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
     onClose();
   };
 
-  const handleDialogMouseDown = (e: React.MouseEvent<HTMLDialogElement>) => {
-    backdropMouseDownRef.current = e.target === dialogRef.current;
+  const handleDialogPointerDown = (e: React.PointerEvent<HTMLDialogElement>) => {
+    const dlg = dialogRef.current;
+    if (!dlg) return;
+    const r = dlg.getBoundingClientRect();
+    backdropMouseDownRef.current =
+      e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
   };
 
-  const handleDialogClick = (e: React.MouseEvent<HTMLDialogElement>) => {
-    if (backdropMouseDownRef.current && e.target === dialogRef.current) {
-      dialogRef.current?.close();
+  const handleDialogPointerUp = (e: React.PointerEvent<HTMLDialogElement>) => {
+    const dlg = dialogRef.current;
+    if (!dlg) return;
+    const r = dlg.getBoundingClientRect();
+    const outside =
+      e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    if (backdropMouseDownRef.current && outside && !('closedBy' in HTMLDialogElement.prototype)) {
+      dlg.close();
     }
     backdropMouseDownRef.current = false;
   };
@@ -490,9 +499,10 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
       ref={dialogRef}
       aria-labelledby={titleId}
       className="dsm-dialog dsm-dialog-wide"
+      {...({ closedby: 'any' } as Record<string, string>)}
       onClose={handleDialogClose}
-      onMouseDown={handleDialogMouseDown}
-      onClick={handleDialogClick}
+      onPointerDown={handleDialogPointerDown}
+      onPointerUp={handleDialogPointerUp}
     >
       <div className="dsm-dialog-head">
         <div className="media-dialog-title-wrap">

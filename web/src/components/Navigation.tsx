@@ -28,6 +28,7 @@ interface NavigationProps {
   onPathChange: (path: string) => void;
   onStartScan: () => void;
   onCancelScan: () => void;
+  onError?: (msg: string) => void;
   progress: ScanProgress;
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
@@ -42,6 +43,7 @@ export const Navigation: React.FC<NavigationProps> = ({
   onPathChange,
   onStartScan,
   onCancelScan,
+  onError,
   progress,
   theme,
   onToggleTheme,
@@ -51,9 +53,8 @@ export const Navigation: React.FC<NavigationProps> = ({
     v.mount_path,
     ...(v.shares ? v.shares.map((s) => s.path) : []),
   ]);
-  const selectValue = allOptions.includes(selectedPath)
-    ? selectedPath
-    : activeVol?.mount_path || '';
+  const isCustomPath = Boolean(selectedPath) && !allOptions.includes(selectedPath);
+  const selectValue = selectedPath || activeVol?.mount_path || '';
 
   const tabs: { id: ViewTab; label: string; Icon: LucideIcon }[] = [
     { id: 'overview', label: 'Overview', Icon: LayoutGrid },
@@ -97,8 +98,8 @@ export const Navigation: React.FC<NavigationProps> = ({
       if (picked) {
         onPathChange(picked);
       }
-    } catch {
-      // Ignore if picker is dismissed or unavailable in headless browser mode
+    } catch (err: unknown) {
+      onError?.(err instanceof Error ? err.message : 'Failed to open folder picker');
     }
   };
 
@@ -161,6 +162,9 @@ export const Navigation: React.FC<NavigationProps> = ({
             value={selectValue}
             onChange={(e) => onPathChange(e.target.value)}
           >
+            {isCustomPath && (
+              <option value={selectedPath}>Custom: {selectedPath}</option>
+            )}
             {volumes.map((v) => (
               <React.Fragment key={v.mount_path}>
                 <option value={v.mount_path}>
@@ -259,7 +263,7 @@ export const Navigation: React.FC<NavigationProps> = ({
               ) : null}
               <span>Files: <strong>{progress.scanned_files.toLocaleString()}</strong></span>
               <span>Size: <strong>{formatBytes(progress.scanned_bytes)}</strong></span>
-              <span>Rate: <strong>{progress.scan_rate.toLocaleString()}/s</strong></span>
+              <span>Rate: <strong>{Math.round(progress.scan_rate).toLocaleString()} files/s</strong></span>
               <span>Elapsed: <strong>{formatDuration(progress.elapsed_seconds)}</strong></span>
             </div>
             <div className="scan-progress-path" title={progress.current_path}>

@@ -703,8 +703,12 @@ dependencies = [
  "dirstat-scan",
  "dirstat-server",
  "muda",
+ "serde",
+ "serde_json",
  "tao",
+ "tempfile",
  "tokio",
+ "windows-sys 0.59.0",
  "wry",
 ]
 
@@ -760,6 +764,7 @@ dependencies = [
  "dirstat-desktop",
  "dirstat-scan",
  "embed-resource",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

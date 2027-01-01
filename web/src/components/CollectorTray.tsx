@@ -27,6 +27,7 @@ export const CollectorTray: React.FC<CollectorTrayProps> = ({
   const [error, setError] = useState<string | null>(null);
 
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const backdropDownRef = useRef(false);
   const titleId = useId();
 
   useEffect(() => {
@@ -150,7 +151,39 @@ export const CollectorTray: React.FC<CollectorTrayProps> = ({
         </div>
       </div>
 
-      <dialog ref={dialogRef} className="collector-dialog" aria-labelledby={titleId}>
+      <dialog
+        ref={dialogRef}
+        className="collector-dialog"
+        aria-labelledby={titleId}
+        {...({ closedby: busy ? 'none' : 'any' } as Record<string, string>)}
+        onCancel={(e) => {
+          if (busy) e.preventDefault();
+        }}
+        onPointerDown={(e) => {
+          const dlg = dialogRef.current;
+          if (!dlg || busy) {
+            backdropDownRef.current = false;
+            return;
+          }
+          const r = dlg.getBoundingClientRect();
+          backdropDownRef.current =
+            e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+        }}
+        onPointerUp={(e) => {
+          const dlg = dialogRef.current;
+          if (!dlg || busy) {
+            backdropDownRef.current = false;
+            return;
+          }
+          const r = dlg.getBoundingClientRect();
+          const outside =
+            e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+          if (backdropDownRef.current && outside && !('closedBy' in HTMLDialogElement.prototype)) {
+            dlg.close('cancel');
+          }
+          backdropDownRef.current = false;
+        }}
+      >
         <div className="collector-dialog-inner">
           <h1 id={titleId} className="collector-dialog-title">
             Clean up {items.length} {items.length === 1 ? 'item' : 'items'} ({formatBytes(totalBytes)})
@@ -243,6 +276,17 @@ export const CollectorTray: React.FC<CollectorTrayProps> = ({
             <div className="collector-preview-box">
               <strong>Completed:</strong> {result.succeeded} cleaned, {result.failed} failed ·{' '}
               <span className="tabular">{formatBytes(result.freed_bytes)}</span> freed
+              {result.failed > 0 && result.results.some((r) => !r.succeeded || r.error) && (
+                <ul className="collector-err-list">
+                  {result.results
+                    .filter((r) => !r.succeeded || r.error)
+                    .map((r) => (
+                      <li key={r.path} className="mono">
+                        {r.path}: {r.error || (r.skipped ? 'Skipped' : 'Failed')}
+                      </li>
+                    ))}
+                </ul>
+              )}
             </div>
           )}
 

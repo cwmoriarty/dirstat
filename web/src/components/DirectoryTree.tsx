@@ -1,10 +1,12 @@
-import React, { useState, useMemo, useEffect, useDeferredValue } from 'react';
+import React, { useState, useMemo, useEffect, useDeferredValue, useCallback } from 'react';
 import {
   ArrowDown,
   ArrowUp,
   Check,
   ChevronDown,
   ChevronRight,
+  Copy,
+  Disc,
   ExternalLink,
   File,
   Folder,
@@ -14,17 +16,23 @@ import {
   Layers,
   Lock,
   Plus,
+  Search,
   Trash2,
 } from 'lucide-react';
 import { CollectedItem, FileNode, ProductProfile } from '../types';
 import { formatBytes, revealPath } from '../api/client';
+import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './ContextMenu';
 
 interface DirectoryTreeProps {
   rootNode: FileNode | null;
+  snapshotId?: string;
   product?: ProductProfile;
   initialFilter?: string;
+  onOpenInSunburst?: (path: string) => void;
   onOpenInTreemap?: (path: string) => void;
+  onFindDuplicates?: (path: string) => void;
   onExpandTruncated?: (path: string) => Promise<void> | void;
+  hydratingPaths?: Set<string>;
   collectedPaths?: Set<string>;
   onToggleCollect?: (item: CollectedItem) => void;
 }
@@ -32,7 +40,7 @@ interface DirectoryTreeProps {
 type SortKey = 'name' | 'size' | 'allocated' | 'files' | 'dirs' | 'mtime';
 
 interface FlatRow {
-  type: 'node' | 'more';
+  type: 'node' | 'more' | 'loading';
   key: string;
   node?: FileNode;
   depth: number;
@@ -43,12 +51,25 @@ interface FlatRow {
 const DEFAULT_CHILD_LIMIT = 200;
 const FILTER_ROW_CAP = 500;
 
+function parentDirectoryOf(path: string): string | null {
+  const cleaned = path.replace(/[\\/]+$/, '');
+  const idx = Math.max(cleaned.lastIndexOf('/'), cleaned.lastIndexOf('\\'));
+  if (idx < 0) return null;
+  if (idx === 0) return '/';
+  const parent = cleaned.slice(0, idx);
+  return /^[a-zA-Z]:$/.test(parent) ? `${parent}\\` : parent;
+}
+
 export const DirectoryTree: React.FC<DirectoryTreeProps> = ({
   rootNode,
+  snapshotId,
   product,
   initialFilter,
+  onOpenInSunburst,
   onOpenInTreemap,
+  onFindDuplicates,
   onExpandTruncated,
+  hydratingPaths,
   collectedPaths,
   onToggleCollect,
 }) => {
@@ -57,6 +78,7 @@ export const DirectoryTree: React.FC<DirectoryTreeProps> = ({
   const [sortBy, setSortBy] = useState<SortKey>('size');
   const [sortAsc, setSortAsc] = useState(false);
   const [filterText, setFilterText] = useState(initialFilter || '');
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
 
   useEffect(() => {
     if (initialFilter !== undefined) {
@@ -64,32 +86,37 @@ export const DirectoryTree: React.FC<DirectoryTreeProps> = ({
     }
   }, [initialFilter]);
 
-  // Auto-expand the root node whenever a new scan finishes or loads
+  // Reset expansion state ONLY when snapshotId or root path changes — never on rootNode object identity.
+  const rootPath = rootNode?.path ?? null;
   useEffect(() => {
-    if (rootNode) {
-      setExpandedPaths(new Set([rootNode.path]));
+    if (rootPath) {
+      setExpandedPaths(new Set([rootPath]));
       setChildLimits({});
     } else {
       setExpandedPaths(new Set());
+      setChildLimits({});
     }
-  }, [rootNode]);
+  }, [snapshotId, rootPath]);
 
-  const toggleExpand = (node: FileNode) => {
-    const path = node.path;
-    const willExpand = !expandedPaths.has(path);
-    if (willExpand && node.truncated && onExpandTruncated) {
-      onExpandTruncated(path);
-    }
-    setExpandedPaths((prev) => {
-      const next = new Set(prev);
-      if (next.has(path)) {
-        next.delete(path);
-      } else {
-        next.add(path);
+  const toggleExpand = useCallback(
+    (node: FileNode) => {
+      const path = node.path;
+      const willExpand = !expandedPaths.has(path);
+      if (willExpand && node.truncated && onExpandTruncated) {
+        onExpandTruncated(path);
       }
-      return next;
-    });
-  };
+      setExpandedPaths((prev) => {
+        const next = new Set(prev);
+        if (next.has(path)) {
+          next.delete(path);
+        } else {
+          next.add(path);
+        }
+        return next;
+      });
+    },
+    [expandedPaths, onExpandTruncated],
+  );
 
   const handleHeaderClick = (col: SortKey) => {
     if (sortBy === col) {
@@ -102,33 +129,35 @@ export const DirectoryTree: React.FC<DirectoryTreeProps> = ({
 
   const totalRootSize = rootNode?.size || 1;
 
-  // Children arrive pre-sorted largest-first from the scanner, so the default view
-  // needs no per-render copy or sort.
-  const sortChildren = (children: FileNode[]) =>
-    sortBy === 'size' && !sortAsc ? children : [...children].sort((a, b) => {
-      if (sortBy === 'name') {
-        const cmp = (a.name || '').localeCompare(b.name || '');
-        return sortAsc ? cmp : -cmp;
-      }
-      const getVal = (n: FileNode): number => {
-        switch (sortBy) {
-          case 'size':
-            return n.size;
-          case 'allocated':
-            return n.allocated ?? n.size;
-          case 'files':
-            return n.is_dir ? n.files || 0 : 1;
-          case 'dirs':
-            return n.is_dir ? n.dirs || 0 : 0;
-          case 'mtime':
-            return n.mtime || 0;
-        }
-      };
-      const diff = getVal(a) - getVal(b);
-      return sortAsc ? diff : -diff;
-    });
+  const sortChildren = useCallback(
+    (children: FileNode[]) =>
+      sortBy === 'size' && !sortAsc
+        ? children
+        : [...children].sort((a, b) => {
+            if (sortBy === 'name') {
+              const cmp = (a.name || '').localeCompare(b.name || '');
+              return sortAsc ? cmp : -cmp;
+            }
+            const getVal = (n: FileNode): number => {
+              switch (sortBy) {
+                case 'size':
+                  return n.size;
+                case 'allocated':
+                  return n.allocated ?? n.size;
+                case 'files':
+                  return n.is_dir ? n.files || 0 : 1;
+                case 'dirs':
+                  return n.is_dir ? n.dirs || 0 : 0;
+                case 'mtime':
+                  return n.mtime || 0;
+              }
+            };
+            const diff = getVal(a) - getVal(b);
+            return sortAsc ? diff : -diff;
+          }),
+    [sortAsc, sortBy],
+  );
 
-  // Deferred so typing stays responsive while large trees are filtered in the background.
   const deferredFilter = useDeferredValue(filterText);
   const normalizedFilter = deferredFilter.trim().toLowerCase();
 
@@ -138,8 +167,6 @@ export const DirectoryTree: React.FC<DirectoryTreeProps> = ({
     let capped = false;
 
     if (normalizedFilter) {
-      // One post-order pass marks every node that matches or has a matching descendant.
-      // (The previous per-node subtree search was O(nodes x depth) on every keystroke.)
       const visible = new Set<FileNode>();
       const mark = (node: FileNode): boolean => {
         let hit = !node.is_aggregate && node.name.toLowerCase().includes(normalizedFilter);
@@ -179,21 +206,30 @@ export const DirectoryTree: React.FC<DirectoryTreeProps> = ({
     const traverse = (node: FileNode, depth: number) => {
       rows.push({ type: 'node', key: node.path, node, depth });
 
-      if (node.is_dir && expandedPaths.has(node.path) && node.children && node.children.length > 0) {
-        const sorted = sortChildren(node.children);
-        const cap = childLimits[node.path] || DEFAULT_CHILD_LIMIT;
-        const visible = sorted.slice(0, cap);
+      if (node.is_dir && expandedPaths.has(node.path)) {
+        if (node.children && node.children.length > 0) {
+          const sorted = sortChildren(node.children);
+          const cap = childLimits[node.path] || DEFAULT_CHILD_LIMIT;
+          const visible = sorted.slice(0, cap);
 
-        for (const child of visible) {
-          traverse(child, depth + 1);
-        }
+          for (const child of visible) {
+            traverse(child, depth + 1);
+          }
 
-        if (sorted.length > visible.length) {
+          if (sorted.length > visible.length) {
+            rows.push({
+              type: 'more',
+              key: `${node.path}::more`,
+              depth: depth + 1,
+              remaining: sorted.length - visible.length,
+              parentPath: node.path,
+            });
+          }
+        } else if (hydratingPaths?.has(node.path)) {
           rows.push({
-            type: 'more',
-            key: `${node.path}::more`,
+            type: 'loading',
+            key: `${node.path}::loading`,
             depth: depth + 1,
-            remaining: sorted.length - visible.length,
             parentPath: node.path,
           });
         }
@@ -202,7 +238,90 @@ export const DirectoryTree: React.FC<DirectoryTreeProps> = ({
 
     traverse(rootNode, 0);
     return { flattenedRows: rows, filterCapped: false };
-  }, [rootNode, expandedPaths, childLimits, sortBy, sortAsc, normalizedFilter]);
+  }, [rootNode, expandedPaths, childLimits, hydratingPaths, sortChildren, normalizedFilter]);
+
+  const handleRowContextMenu = (e: React.MouseEvent, node: FileNode) => {
+    if (node.is_aggregate) return;
+    e.preventDefault();
+    const items: ContextMenuItem[] = [];
+    const hasKids =
+      node.is_dir && (Boolean(node.children && node.children.length > 0) || Boolean(node.truncated));
+
+    if (hasKids) {
+      items.push({
+        id: 'toggle-expand',
+        label: expandedPaths.has(node.path) ? 'Collapse Folder' : 'Expand Folder',
+        icon: <FolderOpen size={13} strokeWidth={1.6} />,
+        onSelect: () => toggleExpand(node),
+      });
+    }
+    if (onOpenInSunburst && !node.error) {
+      const target = node.is_dir ? node.path : parentDirectoryOf(node.path) || rootNode?.path;
+      if (target) {
+        items.push({
+          id: 'open-sunburst',
+          label: 'Open in Sunburst',
+          icon: <Disc size={13} strokeWidth={1.6} />,
+          onSelect: () => onOpenInSunburst(target),
+        });
+      }
+    }
+    if (onOpenInTreemap && !node.error) {
+      const target = node.is_dir ? node.path : parentDirectoryOf(node.path) || rootNode?.path;
+      if (target) {
+        items.push({
+          id: 'open-treemap',
+          label: 'Open in Treemap',
+          icon: <Grid2x2 size={13} strokeWidth={1.6} />,
+          onSelect: () => onOpenInTreemap(target),
+        });
+      }
+    }
+    if (product?.can_reveal_in_os) {
+      items.push({
+        id: 'reveal',
+        label: product.reveal_label,
+        icon: <ExternalLink size={13} strokeWidth={1.6} />,
+        separatorBefore: items.length > 0,
+        onSelect: () => revealPath(node.path).catch(() => {}),
+      });
+    }
+    items.push({
+      id: 'copy-path',
+      label: 'Copy Path',
+      icon: <Copy size={13} strokeWidth={1.6} />,
+      separatorBefore: !product?.can_reveal_in_os && items.length > 0,
+      onSelect: () => {
+        navigator.clipboard?.writeText(node.path);
+      },
+    });
+    if (!node.error && onToggleCollect) {
+      const staged = Boolean(collectedPaths?.has(node.path));
+      items.push({
+        id: 'collect',
+        label: staged ? 'Unstage from Collector' : 'Stage in Collector',
+        icon: staged ? <Check size={13} strokeWidth={1.75} /> : <Plus size={13} strokeWidth={1.75} />,
+        separatorBefore: true,
+        onSelect: () =>
+          onToggleCollect({
+            path: node.path,
+            name: node.name,
+            size: node.size,
+            is_dir: node.is_dir,
+          }),
+      });
+    }
+    if (node.is_dir && !node.error && onFindDuplicates) {
+      items.push({
+        id: 'find-dupes',
+        label: 'Find Duplicates Here',
+        icon: <Search size={13} strokeWidth={1.6} />,
+        onSelect: () => onFindDuplicates(node.path),
+      });
+    }
+
+    setContextMenu({ x: e.clientX, y: e.clientY, title: node.name, items });
+  };
 
   const ariaSortFor = (col: SortKey): 'ascending' | 'descending' | 'none' =>
     sortBy === col ? (sortAsc ? 'ascending' : 'descending') : 'none';
@@ -281,6 +400,18 @@ export const DirectoryTree: React.FC<DirectoryTreeProps> = ({
           </thead>
           <tbody>
             {flattenedRows.map((row) => {
+              if (row.type === 'loading') {
+                return (
+                  <tr key={row.key}>
+                    <td colSpan={7}>
+                      <div style={{ paddingLeft: `${row.depth * 20 + 26}px` }}>
+                        <span className="hydrating-pill">Loading folder…</span>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              }
+
               if (row.type === 'more' && row.parentPath) {
                 return (
                   <tr key={row.key}>
@@ -309,9 +440,14 @@ export const DirectoryTree: React.FC<DirectoryTreeProps> = ({
               const hasKids =
                 node.is_dir && (Boolean(node.children && node.children.length > 0) || Boolean(node.truncated));
               const pct = Math.min(100, (node.size / totalRootSize) * 100);
+              const isHydrating = Boolean(hydratingPaths?.has(node.path));
 
               return (
-                <tr key={row.key} onDoubleClick={() => node.is_dir && toggleExpand(node)}>
+                <tr
+                  key={row.key}
+                  onDoubleClick={() => node.is_dir && toggleExpand(node)}
+                  onContextMenu={(e) => handleRowContextMenu(e, node)}
+                >
                   <td>
                     <div className="tree-cell" style={{ paddingLeft: `${row.depth * 20}px` }}>
                       <button
@@ -361,56 +497,59 @@ export const DirectoryTree: React.FC<DirectoryTreeProps> = ({
                       >
                         {node.name}
                       </span>
-                      {node.is_dir && !node.error && onOpenInTreemap && (
-                        <button
-                          type="button"
-                          className="row-action-btn"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onOpenInTreemap(node.path);
-                          }}
-                          title="Zoom to folder in Treemap"
-                        >
-                          <Grid2x2 size={12} strokeWidth={1.5} />
-                          <span>Treemap</span>
-                        </button>
-                      )}
-                      {!node.is_aggregate && !node.error && onToggleCollect && (
-                        <button
-                          type="button"
-                          className={`row-action-btn ${collectedPaths?.has(node.path) ? 'is-active' : ''}`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onToggleCollect({
-                              path: node.path,
-                              name: node.name,
-                              size: node.size,
-                              is_dir: node.is_dir,
-                            });
-                          }}
-                          title={collectedPaths?.has(node.path) ? 'Remove from Collector' : 'Add to Collector'}
-                        >
-                          {collectedPaths?.has(node.path) ? (
-                            <Check size={12} strokeWidth={1.75} />
-                          ) : (
-                            <Plus size={12} strokeWidth={1.75} />
-                          )}
-                          <span>{collectedPaths?.has(node.path) ? 'Staged' : 'Collect'}</span>
-                        </button>
-                      )}
-                      {!node.is_aggregate && product?.can_reveal_in_os && (
-                        <button
-                          type="button"
-                          className="row-action-btn"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            revealPath(node.path).catch(() => {});
-                          }}
-                          title={product.reveal_label}
-                        >
-                          <ExternalLink size={12} strokeWidth={1.5} />
-                        </button>
-                      )}
+                      {isHydrating && <span className="hydrating-pill">Loading folder…</span>}
+                      <div className="row-actions">
+                        {node.is_dir && !node.error && onOpenInTreemap && (
+                          <button
+                            type="button"
+                            className="row-action-btn"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onOpenInTreemap(node.path);
+                            }}
+                            title="Zoom to folder in Treemap"
+                          >
+                            <Grid2x2 size={12} strokeWidth={1.5} />
+                            <span>Treemap</span>
+                          </button>
+                        )}
+                        {!node.is_aggregate && !node.error && onToggleCollect && (
+                          <button
+                            type="button"
+                            className={`row-action-btn ${collectedPaths?.has(node.path) ? 'is-active' : ''}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onToggleCollect({
+                                path: node.path,
+                                name: node.name,
+                                size: node.size,
+                                is_dir: node.is_dir,
+                              });
+                            }}
+                            title={collectedPaths?.has(node.path) ? 'Remove from Collector' : 'Add to Collector'}
+                          >
+                            {collectedPaths?.has(node.path) ? (
+                              <Check size={12} strokeWidth={1.75} />
+                            ) : (
+                              <Plus size={12} strokeWidth={1.75} />
+                            )}
+                            <span>{collectedPaths?.has(node.path) ? 'Staged' : 'Collect'}</span>
+                          </button>
+                        )}
+                        {!node.is_aggregate && product?.can_reveal_in_os && (
+                          <button
+                            type="button"
+                            className="row-action-btn"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              revealPath(node.path).catch(() => {});
+                            }}
+                            title={product.reveal_label}
+                          >
+                            <ExternalLink size={12} strokeWidth={1.5} />
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </td>
                   <td>
@@ -434,6 +573,8 @@ export const DirectoryTree: React.FC<DirectoryTreeProps> = ({
           </tbody>
         </table>
       </div>
+
+      <ContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
     </div>
   );
 };

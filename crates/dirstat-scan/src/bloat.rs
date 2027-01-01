@@ -6,6 +6,16 @@ use crate::product::ProductKind;
 
 const MAX_BLOAT_PATHS_PER_CATEGORY: usize = 32;
 
+fn normalize_bloat_path(full_path: &Path) -> String {
+    let raw = full_path.to_string_lossy();
+    let stripped = crate::platform::strip_extended_win_path_str(&raw);
+    let mut norm = stripped.replace('\\', "/").to_ascii_lowercase();
+    while norm.len() > 1 && norm.ends_with('/') {
+        norm.pop();
+    }
+    norm
+}
+
 pub fn classify_space_category(
     product: ProductKind,
     dir_name: &str,
@@ -14,100 +24,114 @@ pub fn classify_space_category(
     match product {
         ProductKind::SynDirStat => classify_bloat_dir(dir_name),
         ProductKind::LinDirStat => {
-            let path_str = full_path.to_string_lossy();
-            if dir_name == "Trash"
+            let norm = normalize_bloat_path(full_path);
+            if norm.ends_with("/.local/share/trash")
                 || dir_name.starts_with(".Trash-")
-                || path_str.contains("/.local/share/Trash")
+                || norm == "/.trash"
             {
                 return Some(BloatCategory::RecycleBin);
             }
-            if dir_name == "docker"
-                || dir_name == "podman"
-                || dir_name == "containerd"
-                || path_str.contains("/var/lib/docker")
-                || path_str.contains("/var/lib/containers")
+            if norm == "/var/lib/docker"
+                || norm == "/var/lib/containers"
+                || norm == "/var/lib/containerd"
+                || norm.ends_with("/.local/share/containers")
+                || norm.ends_with("/.docker")
             {
                 return Some(BloatCategory::Docker);
             }
-            if dir_name == ".snapshots" || dir_name == "timeshift" {
+            if dir_name == ".snapshots"
+                || norm == "/timeshift"
+                || norm.ends_with("/timeshift/snapshots")
+            {
                 return Some(BloatCategory::Snapshots);
             }
-            if dir_name == ".cache"
-                || dir_name == "cache"
-                || dir_name == "journal"
-                || path_str.starts_with("/var/cache")
-                || path_str.starts_with("/var/log/journal")
-            {
+            if norm == "/var/cache" || norm == "/var/log/journal" || norm.ends_with("/.cache") {
                 return Some(BloatCategory::SystemCaches);
             }
-            if dir_name == "flatpak" || dir_name == "snap" || dir_name == "node_modules" {
+            if norm == "/var/lib/flatpak"
+                || norm.ends_with("/.local/share/flatpak")
+                || norm == "/var/lib/snapd"
+                || norm == "/var/lib/snapd/cache"
+                || norm == "/var/cache/apt"
+                || norm == "/var/cache/pacman"
+                || dir_name == "node_modules"
+            {
                 return Some(BloatCategory::PackageCaches);
             }
             None
         }
         ProductKind::FinderStat => {
-            let path_str = full_path.to_string_lossy();
+            let norm = normalize_bloat_path(full_path);
             if dir_name == ".Trash" || dir_name == ".Trashes" {
                 return Some(BloatCategory::RecycleBin);
             }
-            if dir_name == "DerivedData"
-                || dir_name == "CoreSimulator"
-                || dir_name == "iOS DeviceSupport"
-                || (dir_name == "Archives" && path_str.contains("/Xcode/"))
+            if norm.ends_with("/library/developer/xcode/deriveddata")
+                || norm.ends_with("/library/developer/coresimulator")
+                || norm.ends_with("/library/developer/xcode/ios devicesupport")
+                || norm.ends_with("/library/developer/xcode/watchos devicesupport")
+                || norm.ends_with("/library/developer/xcode/archives")
             {
                 return Some(BloatCategory::DeveloperData);
             }
-            if dir_name == "Caches" && path_str.contains("/Library/") {
-                return Some(BloatCategory::SystemCaches);
-            }
-            if dir_name == "com.docker.docker"
-                || dir_name == ".orbstack"
-                || dir_name == ".colima"
-                || dir_name == "docker"
-            {
-                return Some(BloatCategory::Docker);
-            }
-            if dir_name == "Homebrew"
+            if norm.ends_with("/library/caches/homebrew")
+                || norm == "/opt/homebrew"
+                || norm == "/usr/local/homebrew"
                 || dir_name == "node_modules"
-                || (dir_name == "Caches" && path_str.contains("Homebrew"))
+                || norm.ends_with("/.cargo/registry")
             {
                 return Some(BloatCategory::PackageCaches);
             }
-            if dir_name == ".MobileBackups" || dir_name == ".MobileBackups.trash" {
+            if norm.ends_with("/library/caches") {
+                return Some(BloatCategory::SystemCaches);
+            }
+            if norm.ends_with("/library/containers/com.docker.docker")
+                || dir_name == "com.docker.docker"
+                || norm.ends_with("/.orbstack")
+                || norm.ends_with("/.colima")
+                || norm.ends_with("/.docker")
+            {
+                return Some(BloatCategory::Docker);
+            }
+            if dir_name == ".MobileBackups"
+                || dir_name == ".MobileBackups.trash"
+                || dir_name == ".timemachine"
+            {
                 return Some(BloatCategory::Snapshots);
             }
             None
         }
         ProductKind::DirStat => {
-            let lower = dir_name.to_ascii_lowercase();
-            let path_lower = full_path.to_string_lossy().to_ascii_lowercase();
-            if lower == "$recycle.bin" || lower == "recycler" {
+            let norm = normalize_bloat_path(full_path);
+            if norm.ends_with("/$recycle.bin") || norm.ends_with("/recycler") {
                 return Some(BloatCategory::RecycleBin);
             }
-            if lower == "temp"
-                || lower == "tmp"
-                || lower == "cache"
-                || lower == "caches"
-                || lower == "crashdumps"
-                || path_lower.contains("\\appdata\\local\\temp")
+            if norm.ends_with("/appdata/local/temp")
+                || norm.ends_with("/windows/temp")
+                || norm.ends_with("/appdata/local/crashdumps")
+                || norm.ends_with("/appdata/local/microsoft/windows/inetcache")
             {
                 return Some(BloatCategory::SystemCaches);
             }
-            if lower == "node_modules"
-                || lower == ".cargo"
-                || lower == ".nuget"
-                || lower == "deriveddata"
-                || (lower == "target" && path_lower.contains("\\src\\"))
+            if dir_name.eq_ignore_ascii_case("node_modules")
+                || norm.ends_with("/.cargo")
+                || norm.ends_with("/.nuget")
+                || norm.ends_with("/.gradle")
+                || norm.ends_with("/.m2")
             {
                 return Some(BloatCategory::DeveloperData);
             }
-            if lower == "docker" || lower == "dockerdesktopwsl" || lower == "wsl" {
+            if norm.ends_with("/appdata/local/docker")
+                || norm.ends_with("/programdata/docker")
+                || norm.ends_with("/programdata/dockerdesktop")
+                || dir_name.eq_ignore_ascii_case("dockerdesktopwsl")
+            {
                 return Some(BloatCategory::Docker);
             }
-            if lower == "windows.old"
-                || lower == "softwaredistribution"
-                || lower == "installer"
-                || lower == "pip"
+            if norm.ends_with("/windows.old")
+                || norm.ends_with("/windows/softwaredistribution")
+                || norm.ends_with("/windows/installer")
+                || norm.ends_with("/appdata/local/pip/cache")
+                || norm.ends_with("/appdata/local/npm-cache")
             {
                 return Some(BloatCategory::PackageCaches);
             }
@@ -127,8 +151,26 @@ pub fn classify_bloat_dir(name: &str) -> Option<BloatCategory> {
     }
 }
 
+pub fn is_known_dsm_internal_dir(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "@eadir"
+            | "@syno_ea"
+            | "@docker"
+            | "@synologydrive"
+            | "@appstore"
+            | "@appdata"
+            | "@database"
+            | "@sharesnap"
+            | "@tmp"
+            | "@activebackup"
+            | "@iscsi"
+    )
+}
+
 pub fn is_dsm_system_or_bloat_dir(name: &str) -> bool {
-    name.starts_with('@') || name == "#recycle" || name == "#snapshot"
+    is_known_dsm_internal_dir(name) || name == "#recycle" || name == "#snapshot"
 }
 
 #[derive(Debug, Default)]
@@ -299,5 +341,84 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn bloat_avoids_false_positives_on_user_directories_and_matches_windows_anchored_paths() {
+        // User directories must never be misclassified as bloat.
+        for (prod, name, path) in [
+            (
+                ProductKind::LinDirStat,
+                "journal",
+                "/home/u/Documents/journal",
+            ),
+            (ProductKind::LinDirStat, "cache", "/home/u/work/src/cache"),
+            (ProductKind::LinDirStat, "Trash", "/home/u/Music/Trash"),
+            (ProductKind::LinDirStat, "snap", "/home/u/snap"),
+            (ProductKind::LinDirStat, "docker", "/home/u/repos/docker"),
+            (ProductKind::FinderStat, "docker", "/Users/u/code/docker"),
+            (
+                ProductKind::FinderStat,
+                "DerivedData",
+                "/Users/u/work/DerivedData",
+            ),
+            (ProductKind::DirStat, "temp", r"C:\Projects\app\temp"),
+            (ProductKind::DirStat, "cache", r"C:\Projects\app\src\cache"),
+            (ProductKind::DirStat, "docker", r"C:\Users\u\repos\docker"),
+        ] {
+            assert_eq!(
+                classify_space_category(prod, name, Path::new(path)),
+                None,
+                "unexpected bloat classification for {path}"
+            );
+        }
+
+        // Anchored Linux/macOS/Windows paths must classify accurately.
+        assert_eq!(
+            classify_space_category(
+                ProductKind::LinDirStat,
+                "journal",
+                Path::new("/var/log/journal")
+            ),
+            Some(BloatCategory::SystemCaches)
+        );
+        assert_eq!(
+            classify_space_category(
+                ProductKind::LinDirStat,
+                ".cache",
+                Path::new("/home/u/.cache")
+            ),
+            Some(BloatCategory::SystemCaches)
+        );
+        assert_eq!(
+            classify_space_category(
+                ProductKind::DirStat,
+                "Temp",
+                Path::new(r"C:\Users\u\AppData\Local\Temp")
+            ),
+            Some(BloatCategory::SystemCaches)
+        );
+        assert_eq!(
+            classify_space_category(
+                ProductKind::DirStat,
+                "$Recycle.Bin",
+                Path::new(r"C:\$Recycle.Bin")
+            ),
+            Some(BloatCategory::RecycleBin)
+        );
+        assert_eq!(
+            classify_space_category(
+                ProductKind::DirStat,
+                "Windows.old",
+                Path::new(r"C:\Windows.old")
+            ),
+            Some(BloatCategory::PackageCaches)
+        );
+
+        // Known DSM internals must NOT match npm @types packages.
+        assert!(is_known_dsm_internal_dir("@eaDir"));
+        assert!(is_known_dsm_internal_dir("@docker"));
+        assert!(!is_known_dsm_internal_dir("@types"));
+        assert!(!is_known_dsm_internal_dir("@babel"));
     }
 }

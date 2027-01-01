@@ -1,24 +1,33 @@
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
 
+use crate::platform::{is_cloud_placeholder, is_windows_link_reparse_point, to_extended_win_path};
+
 use super::{
-    HASH_BUF_SIZE, TEMP_SEQ, blake3_file, collect_dir_user_files, has_symlink_ancestor,
+    HASH_BUF_SIZE, TEMP_SEQ, blake3_file, clear_readonly_if_windows,
+    clear_readonly_recursive_if_windows, collect_dir_user_files, has_symlink_ancestor,
     resolve_collision_free_dest, resolve_recycle_location,
 };
 
-pub(super) fn check_real_dir_if_exists(dir: &Path) -> Result<bool, String> {
-    if has_symlink_ancestor(dir) {
+pub(super) fn check_real_dir_if_exists(
+    dir: &Path,
+    scan_root: Option<&Path>,
+) -> Result<bool, String> {
+    if has_symlink_ancestor(dir, scan_root) {
         return Err(format!(
             "refusing #recycle path with symlinked ancestor: {}",
             dir.display()
         ));
     }
-    match fs::symlink_metadata(dir) {
+    match fs::symlink_metadata(to_extended_win_path(dir)) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
+            if meta.file_type().is_symlink()
+                || is_windows_link_reparse_point(dir, &meta)
+                || !meta.is_dir()
+            {
                 return Err(format!(
                     "refusing unsafe #recycle path (symlink or non-directory): {}",
                     dir.display()
@@ -35,8 +44,9 @@ pub(super) fn ensure_recycle_root(
     recycle_root: &Path,
     allow_create_dsm: bool,
     is_dsm_share: bool,
+    scan_root: Option<&Path>,
 ) -> Result<(), String> {
-    if check_real_dir_if_exists(recycle_root)? {
+    if check_real_dir_if_exists(recycle_root, scan_root)? {
         return Ok(());
     }
     if is_dsm_share && !allow_create_dsm {
@@ -46,13 +56,13 @@ pub(super) fn ensure_recycle_root(
         ));
     }
     if let Some(parent) = recycle_root.parent() {
-        if has_symlink_ancestor(parent) {
+        if has_symlink_ancestor(parent, scan_root) {
             return Err(format!(
                 "refusing recycle parent with symlinked ancestor: {}",
                 parent.display()
             ));
         }
-        fs::create_dir_all(parent)
+        fs::create_dir_all(to_extended_win_path(parent))
             .map_err(|e| format!("failed to create recycle parent {}: {e}", parent.display()))?;
     }
     #[allow(unused_mut)]
@@ -62,10 +72,10 @@ pub(super) fn ensure_recycle_root(
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    match builder.create(recycle_root) {
+    match builder.create(to_extended_win_path(recycle_root)) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            if check_real_dir_if_exists(recycle_root)? {
+            if check_real_dir_if_exists(recycle_root, scan_root)? {
                 Ok(())
             } else {
                 Err(format!(
@@ -91,35 +101,44 @@ pub(super) fn create_subdir_no_symlink(base_dir: &Path, rel_sub: &Path) -> Resul
             ));
         };
         cur.push(seg);
-        match fs::symlink_metadata(&cur) {
+        match fs::symlink_metadata(to_extended_win_path(&cur)) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
+                if meta.file_type().is_symlink()
+                    || is_windows_link_reparse_point(&cur, &meta)
+                    || !meta.is_dir()
+                {
                     return Err(format!(
                         "refusing symlink or non-directory under #recycle: {}",
                         cur.display()
                     ));
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::create_dir(&cur) {
-                Ok(()) => {}
-                Err(ce) if ce.kind() == io::ErrorKind::AlreadyExists => {
-                    let meta = fs::symlink_metadata(&cur).map_err(|se| {
-                        format!("failed to stat recycle dir {}: {se}", cur.display())
-                    })?;
-                    if meta.file_type().is_symlink() || !meta.is_dir() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                match fs::create_dir(to_extended_win_path(&cur)) {
+                    Ok(()) => {}
+                    Err(ce) if ce.kind() == io::ErrorKind::AlreadyExists => {
+                        let meta =
+                            fs::symlink_metadata(to_extended_win_path(&cur)).map_err(|se| {
+                                format!("failed to stat recycle dir {}: {se}", cur.display())
+                            })?;
+                        if meta.file_type().is_symlink()
+                            || is_windows_link_reparse_point(&cur, &meta)
+                            || !meta.is_dir()
+                        {
+                            return Err(format!(
+                                "refusing symlink or non-directory under #recycle: {}",
+                                cur.display()
+                            ));
+                        }
+                    }
+                    Err(ce) => {
                         return Err(format!(
-                            "refusing symlink or non-directory under #recycle: {}",
+                            "failed to create recycle subdirectory {}: {ce}",
                             cur.display()
                         ));
                     }
                 }
-                Err(ce) => {
-                    return Err(format!(
-                        "failed to create recycle subdirectory {}: {ce}",
-                        cur.display()
-                    ));
-                }
-            },
+            }
             Err(e) => {
                 return Err(format!(
                     "failed to stat recycle subdirectory {}: {e}",
@@ -138,11 +157,13 @@ pub(super) fn move_to_recycle(
     create_recycle_if_missing: bool,
     is_dir: bool,
 ) -> Result<PathBuf, String> {
+    let scan_root_opt = (!scan_root.trim().is_empty()).then(|| Path::new(scan_root));
     let loc = resolve_recycle_location(clean_target, clean_keeper, scan_root)?;
     ensure_recycle_root(
         &loc.recycle_root,
         create_recycle_if_missing,
         loc.is_dsm_share,
+        scan_root_opt,
     )?;
 
     if let Some(rel_parent) = loc.rel_path.parent()
@@ -153,14 +174,17 @@ pub(super) fn move_to_recycle(
 
     let empty_reserved = HashSet::new();
     let dest = resolve_collision_free_dest(&loc.recycle_root, &loc.rel_path, &empty_reserved);
-    if has_symlink_ancestor(&dest) {
+    if has_symlink_ancestor(&dest, scan_root_opt) {
         return Err(format!(
             "refusing recycle destination with symlinked ancestor: {}",
             dest.display()
         ));
     }
 
-    match fs::rename(clean_target, &dest) {
+    match fs::rename(
+        to_extended_win_path(clean_target),
+        to_extended_win_path(&dest),
+    ) {
         Ok(()) => Ok(dest),
         Err(e) if is_exdev_error(&e) => {
             if is_dir {
@@ -179,18 +203,31 @@ pub(super) fn move_to_recycle(
 }
 
 pub(super) fn is_exdev_error(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::CrossesDevices {
+        return true;
+    }
     #[cfg(unix)]
     {
         err.raw_os_error() == Some(libc::EXDEV)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = err;
+        // ERROR_NOT_SAME_DEVICE = 17
+        err.raw_os_error() == Some(17)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
         false
     }
 }
 
 pub(super) fn copy_verify_remove_file(src: &Path, dest: &Path) -> Result<(), String> {
+    if is_cloud_placeholder(src) {
+        return Err(format!(
+            "refusing cross-device copy of offline cloud placeholder: {}",
+            src.display()
+        ));
+    }
     let dest_parent = dest
         .parent()
         .ok_or_else(|| format!("invalid dest parent for {}", dest.display()))?;
@@ -206,7 +243,10 @@ pub(super) fn copy_verify_remove_file(src: &Path, dest: &Path) -> Result<(), Str
 
     let copy_res = (|| -> io::Result<()> {
         let (mut reader, _meta) = crate::platform::open_regular_nofollow(src, false)?;
-        let mut writer = File::create(&tmp_dest)?;
+        let mut writer = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(to_extended_win_path(&tmp_dest))?;
         let mut buf = vec![0u8; HASH_BUF_SIZE];
         let mut hasher = blake3::Hasher::new();
         loop {
@@ -224,13 +264,14 @@ pub(super) fn copy_verify_remove_file(src: &Path, dest: &Path) -> Result<(), Str
                 "checksum mismatch after cross-device copy",
             ));
         }
-        fs::rename(&tmp_dest, dest)?;
+        drop(writer);
+        fs::rename(to_extended_win_path(&tmp_dest), to_extended_win_path(dest))?;
         sync_dir_best_effort(dest_parent);
         Ok(())
     })();
 
     if let Err(e) = copy_res {
-        let _ = fs::remove_file(&tmp_dest);
+        let _ = fs::remove_file(to_extended_win_path(&tmp_dest));
         return Err(format!(
             "cross-device recycle copy failed ({} -> {}): {e}",
             src.display(),
@@ -238,7 +279,8 @@ pub(super) fn copy_verify_remove_file(src: &Path, dest: &Path) -> Result<(), Str
         ));
     }
 
-    fs::remove_file(src).map_err(|e| {
+    clear_readonly_if_windows(src);
+    fs::remove_file(to_extended_win_path(src)).map_err(|e| {
         format!(
             "copied {} to {} but failed to remove original: {e}",
             src.display(),
@@ -262,7 +304,7 @@ pub(super) fn dir_snapshot_signature(
 
 pub(super) fn sync_dir_best_effort(dir: &Path) {
     #[cfg(unix)]
-    if let Ok(d) = File::open(dir) {
+    if let Ok(d) = fs::File::open(dir) {
         let _ = d.sync_all();
     }
     #[cfg(not(unix))]
@@ -291,7 +333,7 @@ where
     ));
 
     let copy_res = (|| -> Result<(), String> {
-        fs::create_dir_all(&tmp_dest)
+        fs::create_dir_all(to_extended_win_path(&tmp_dest))
             .map_err(|e| format!("failed creating temp dir {}: {e}", tmp_dest.display()))?;
         let initial_files = collect_dir_user_files(src)?;
         let initial_sig = dir_snapshot_signature(&initial_files);
@@ -300,8 +342,14 @@ where
         for (rel, init_meta) in &initial_files {
             let s_file = src.join(rel);
             let d_file = tmp_dest.join(rel);
+            if is_cloud_placeholder(&s_file) {
+                return Err(format!(
+                    "refusing cross-device copy of offline cloud placeholder: {}",
+                    s_file.display()
+                ));
+            }
             if let Some(p) = d_file.parent() {
-                fs::create_dir_all(p)
+                fs::create_dir_all(to_extended_win_path(p))
                     .map_err(|e| format!("failed creating dir {}: {e}", p.display()))?;
             }
             let (mut reader, src_meta) = crate::platform::open_regular_nofollow(&s_file, false)
@@ -318,7 +366,7 @@ where
             let mut writer = OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(&d_file)
+                .open(to_extended_win_path(&d_file))
                 .map_err(|e| format!("failed creating {}: {e}", d_file.display()))?;
             let mut hasher = blake3::Hasher::new();
             let mut copied = 0u64;
@@ -380,7 +428,7 @@ where
             ));
         }
 
-        fs::rename(&tmp_dest, dest).map_err(|e| {
+        fs::rename(to_extended_win_path(&tmp_dest), to_extended_win_path(dest)).map_err(|e| {
             format!(
                 "failed renaming {} -> {}: {e}",
                 tmp_dest.display(),
@@ -392,11 +440,13 @@ where
     })();
 
     if let Err(e) = copy_res {
-        let _ = fs::remove_dir_all(&tmp_dest);
+        clear_readonly_recursive_if_windows(&tmp_dest);
+        let _ = fs::remove_dir_all(to_extended_win_path(&tmp_dest));
         return Err(e);
     }
 
-    fs::remove_dir_all(src).map_err(|e| {
+    clear_readonly_recursive_if_windows(src);
+    fs::remove_dir_all(to_extended_win_path(src)).map_err(|e| {
         format!(
             "copied {} to {} but failed to remove original: {e}",
             src.display(),

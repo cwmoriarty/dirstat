@@ -37,6 +37,10 @@ pub struct ProductProfile {
     #[serde(default)]
     pub daemon_features: bool,
     pub default_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_disk_access: Option<bool>,
     pub bloat_categories: Vec<BloatCategorySpec>,
 }
 
@@ -67,6 +71,8 @@ impl ProductKind {
                 supports_reflink: true,
                 daemon_features: true,
                 default_port: 8742,
+                initial_path: None,
+                full_disk_access: None,
                 bloat_categories: vec![
                     BloatCategorySpec {
                         category: BloatCategory::SynologyDrive,
@@ -109,6 +115,8 @@ impl ProductKind {
                 supports_reflink: true,
                 daemon_features: false,
                 default_port: 8742,
+                initial_path: None,
+                full_disk_access: None,
                 bloat_categories: vec![
                     BloatCategorySpec {
                         category: BloatCategory::RecycleBin,
@@ -151,6 +159,8 @@ impl ProductKind {
                 supports_reflink: false,
                 daemon_features: false,
                 default_port: 8742,
+                initial_path: None,
+                full_disk_access: None,
                 bloat_categories: vec![
                     BloatCategorySpec {
                         category: BloatCategory::RecycleBin,
@@ -193,6 +203,8 @@ impl ProductKind {
                 supports_reflink: false,
                 daemon_features: false,
                 default_port: 8742,
+                initial_path: None,
+                full_disk_access: None,
                 bloat_categories: vec![
                     BloatCategorySpec {
                         category: BloatCategory::RecycleBin,
@@ -258,5 +270,13 @@ mod tests {
         assert_eq!(win.reveal_label, "Show in Explorer");
         assert!(!win.supports_reflink);
         assert!(!win.daemon_features);
+
+        for p in [&syn, &lin, &mac, &win] {
+            assert_eq!(p.initial_path, None);
+            assert_eq!(p.full_disk_access, None);
+            let serialized = serde_json::to_string(p).unwrap();
+            assert!(!serialized.contains("initial_path"));
+            assert!(!serialized.contains("full_disk_access"));
+        }
     }
 }

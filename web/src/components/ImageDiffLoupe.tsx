@@ -1,9 +1,11 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Check,
   Contrast,
   RotateCcw,
   Shield,
+  Trash2,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -12,6 +14,8 @@ import { formatBytes, getMediaImageUrl } from '../api/client';
 
 interface ImageDiffLoupeProps {
   group: DuplicateGroup | null;
+  selectedPaths?: Set<string>;
+  onToggleTarget?: (item: DuplicateItem) => void;
   onClose: () => void;
 }
 
@@ -24,12 +28,24 @@ function formatExifDate(ts?: number): string | null {
   return d.toLocaleString();
 }
 
-function ImageMetaBar({ item, roleLabel }: { item: DuplicateItem; roleLabel: string }) {
+function ImageMetaBar({
+  item,
+  roleLabel,
+  isSelected,
+  canSelect,
+  onToggleTarget,
+}: {
+  item: DuplicateItem;
+  roleLabel: string;
+  isSelected?: boolean;
+  canSelect?: boolean;
+  onToggleTarget?: (item: DuplicateItem) => void;
+}) {
   const exifDate = formatExifDate(item.exif_timestamp);
   return (
     <div className="media-meta-bar">
       <div className="media-meta-head">
-        <span className={`dsm-badge ${item.is_keeper ? 'dsm-badge-positive' : ''}`}>
+        <span className={`dsm-badge ${!isSelected && item.is_keeper ? 'dsm-badge-positive' : ''}`}>
           {item.locked_keeper && <Shield size={11} strokeWidth={1.75} aria-hidden="true" />}
           <span>{roleLabel}</span>
         </span>
@@ -48,6 +64,31 @@ function ImageMetaBar({ item, roleLabel }: { item: DuplicateItem; roleLabel: str
           </span>
         ) : (
           <span className="dsm-badge">Intact</span>
+        )}
+        {onToggleTarget && !item.locked_keeper && (
+          <div className="media-meta-actions">
+            {isSelected ? (
+              <button
+                type="button"
+                className="dsm-btn dsm-btn-sm dsm-btn-primary"
+                onClick={() => onToggleTarget(item)}
+              >
+                <Check size={12} strokeWidth={1.75} aria-hidden="true" />
+                <span>Keep</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="dsm-btn dsm-btn-sm"
+                disabled={!canSelect}
+                onClick={() => onToggleTarget(item)}
+                title={!canSelect ? 'At least one copy must stay unselected' : 'Select this image for removal'}
+              >
+                <Trash2 size={12} strokeWidth={1.6} aria-hidden="true" />
+                <span>Select to remove</span>
+              </button>
+            )}
+          </div>
         )}
       </div>
 
@@ -76,11 +117,16 @@ function ImageMetaBar({ item, roleLabel }: { item: DuplicateItem; roleLabel: str
   );
 }
 
-export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({ group, onClose }) => {
+export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({
+  group,
+  selectedPaths,
+  onToggleTarget,
+  onClose,
+}) => {
   const titleId = useId();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
-  const backdropMouseDownRef = useRef(false);
+  const backdropDownRef = useRef(false);
   const stageGridRef = useRef<HTMLDivElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const leftImgRef = useRef<HTMLImageElement | null>(null);
@@ -331,15 +377,24 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({ group, onClose }
     onClose();
   };
 
-  const handleDialogMouseDown = (e: React.MouseEvent<HTMLDialogElement>) => {
-    backdropMouseDownRef.current = e.target === dialogRef.current;
+  const handleDialogPointerDown = (e: React.PointerEvent<HTMLDialogElement>) => {
+    const dlg = dialogRef.current;
+    if (!dlg) return;
+    const r = dlg.getBoundingClientRect();
+    backdropDownRef.current =
+      e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
   };
 
-  const handleDialogClick = (e: React.MouseEvent<HTMLDialogElement>) => {
-    if (backdropMouseDownRef.current && e.target === dialogRef.current) {
-      dialogRef.current?.close();
+  const handleDialogPointerUp = (e: React.PointerEvent<HTMLDialogElement>) => {
+    const dlg = dialogRef.current;
+    if (!dlg) return;
+    const r = dlg.getBoundingClientRect();
+    const outside =
+      e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    if (backdropDownRef.current && outside && !('closedBy' in HTMLDialogElement.prototype)) {
+      dlg.close();
     }
-    backdropMouseDownRef.current = false;
+    backdropDownRef.current = false;
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -391,14 +446,20 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({ group, onClose }
     transformOrigin: 'center center',
   };
 
+  const unselectedCount = useMemo(() => {
+    if (!group) return 0;
+    return group.items.filter((i) => !selectedPaths?.has(i.path)).length;
+  }, [group, selectedPaths]);
+
   return (
     <dialog
       ref={dialogRef}
       aria-labelledby={titleId}
       className="dsm-dialog dsm-dialog-wide"
+      {...({ closedby: 'any' } as Record<string, string>)}
       onClose={handleDialogClose}
-      onMouseDown={handleDialogMouseDown}
-      onClick={handleDialogClick}
+      onPointerDown={handleDialogPointerDown}
+      onPointerUp={handleDialogPointerUp}
     >
       <div className="dsm-dialog-head">
         <div className="media-dialog-title-wrap">
@@ -527,7 +588,13 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({ group, onClose }
                   <span className="media-loading-pill">Loading…</span>
                 )}
               </div>
-              <ImageMetaBar item={keeper} roleLabel="Keeper" />
+              <ImageMetaBar
+                item={keeper}
+                roleLabel={selectedPaths?.has(keeper.path) ? 'Selected to remove' : 'Keeper'}
+                isSelected={Boolean(selectedPaths?.has(keeper.path))}
+                canSelect={unselectedCount > 1}
+                onToggleTarget={onToggleTarget}
+              />
             </section>
 
             {/* Right: Selected duplicate */}
@@ -557,7 +624,13 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({ group, onClose }
                   <span className="media-loading-pill">Loading…</span>
                 )}
               </div>
-              <ImageMetaBar item={rightItem} roleLabel="Duplicate" />
+              <ImageMetaBar
+                item={rightItem}
+                roleLabel={selectedPaths?.has(rightItem.path) ? 'Selected to remove' : 'Duplicate'}
+                isSelected={Boolean(selectedPaths?.has(rightItem.path))}
+                canSelect={unselectedCount > 1}
+                onToggleTarget={onToggleTarget}
+              />
             </section>
 
             {/* Pixel Diff false-color map */}

@@ -10,6 +10,8 @@ use notify::{
 };
 use tokio::sync::mpsc;
 
+pub const MAX_WATCHED_DIRS: u64 = 10_000;
+
 pub struct FsWatcher {
     inner: Mutex<WatcherState>,
     aliases: Arc<Mutex<Vec<(PathBuf, PathBuf)>>>,
@@ -158,7 +160,7 @@ impl FsWatcher {
                 let _ = tokio::task::spawn_blocking(move || {
                     let alias_snapshot = aliases_ref
                         .lock()
-                        .expect("watcher aliases mutex poisoned")
+                        .unwrap_or_else(|e| e.into_inner())
                         .clone();
                     invalidate_event_paths_batch(&db_ref, &paths_to_invalidate, &alias_snapshot);
                 })
@@ -175,42 +177,66 @@ impl FsWatcher {
         })
     }
 
+    /// Registers `path` with the OS watcher only if `total_dirs` is within `MAX_WATCHED_DIRS`.
+    /// Huge trees (>10,000 directories) are skipped to avoid exhausting OS inotify/FSEvents limits.
+    pub fn watch_path_if_within_limit(&self, path: &Path, total_dirs: u64) {
+        if total_dirs > MAX_WATCHED_DIRS {
+            eprintln!(
+                "[Watcher] Skipping live watch for {} ({total_dirs} dirs exceeds {MAX_WATCHED_DIRS} limit)",
+                path.display()
+            );
+            return;
+        }
+        self.watch_path(path);
+    }
+
     /// Registers `path` with the OS watcher. Gracefully logs and continues if OS watch limits
     /// (`ENOSPC` / `max_user_watches`) or permissions prevent watching.
+    /// On Windows, recursive `ReadDirectoryChangesW` holds open directory handles that cause
+    /// Explorer `ERROR_SHARING_VIOLATION` when renaming/deleting scanned folders, so live
+    /// recursive watching is skipped on Windows.
     pub fn watch_path(&self, path: &Path) {
-        let lexical = lexical_clean(path);
-        let canonical = path.canonicalize().unwrap_or_else(|_| lexical.clone());
-        if canonical != lexical {
-            let mut alias_guard = self.aliases.lock().expect("watcher aliases mutex poisoned");
-            let pair = (canonical.clone(), lexical);
-            if !alias_guard.contains(&pair) {
-                alias_guard.push(pair);
-            }
-        }
-        let mut guard = self.inner.lock().expect("watcher mutex poisoned");
-        if guard.watched_roots.contains(&canonical) {
-            return;
-        }
-        // Avoid adding redundant nested watches when an ancestor directory is already watched.
-        if guard
-            .watched_roots
-            .iter()
-            .any(|existing| canonical.starts_with(existing))
+        #[cfg(windows)]
         {
-            return;
+            let _ = path;
         }
-        let Some(ref mut w) = guard.watcher else {
-            return;
-        };
-        match w.watch(&canonical, RecursiveMode::Recursive) {
-            Ok(()) => {
-                guard.watched_roots.insert(canonical);
+
+        #[cfg(not(windows))]
+        {
+            let lexical = lexical_clean(path);
+            let canonical = path.canonicalize().unwrap_or_else(|_| lexical.clone());
+            if canonical != lexical {
+                let mut alias_guard = self.aliases.lock().unwrap_or_else(|e| e.into_inner());
+                let pair = (canonical.clone(), lexical);
+                if !alias_guard.contains(&pair) {
+                    alias_guard.push(pair);
+                }
             }
-            Err(err) => {
-                eprintln!(
-                    "[Watcher] Warning: unable to watch {} ({err}); continuing without live watch for this path",
-                    canonical.display()
-                );
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.watched_roots.contains(&canonical) {
+                return;
+            }
+            // Avoid adding redundant nested watches when an ancestor directory is already watched.
+            if guard
+                .watched_roots
+                .iter()
+                .any(|existing| canonical.starts_with(existing))
+            {
+                return;
+            }
+            let Some(ref mut w) = guard.watcher else {
+                return;
+            };
+            match w.watch(&canonical, RecursiveMode::Recursive) {
+                Ok(()) => {
+                    guard.watched_roots.insert(canonical);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[Watcher] Warning: unable to watch {} ({err}); continuing without live watch for this path",
+                        canonical.display()
+                    );
+                }
             }
         }
     }
@@ -223,6 +249,7 @@ mod tests {
     use std::fs;
     use tempfile::TempDir;
 
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn watcher_gracefully_ignores_missing_path_and_invalidates_modified_files() {
         let dir = TempDir::new().unwrap();
@@ -332,6 +359,28 @@ mod tests {
             db.get_cached_hash(&link_str, 3, 100, 0, "blake3")
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn watcher_skips_trees_exceeding_max_watched_dirs() {
+        let dir = TempDir::new().unwrap();
+        let db_dir = dir.path().join("db");
+        let watch_dir = dir.path().join("huge");
+        fs::create_dir_all(&db_dir).unwrap();
+        fs::create_dir_all(&watch_dir).unwrap();
+
+        let db = Arc::new(Database::new_unchecked_for_test(&db_dir).unwrap());
+        let watcher = FsWatcher::start(db);
+        watcher.watch_path_if_within_limit(&watch_dir, MAX_WATCHED_DIRS + 1);
+        assert!(
+            watcher
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .watched_roots
+                .is_empty(),
+            "directory with >MAX_WATCHED_DIRS must not be registered with watcher"
         );
     }
 }

@@ -1,10 +1,101 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use dirstat_scan::models::{AlertConfig, DedupeMode, ScanSnapshot, SnapshotSummary, now_rfc3339};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::Serialize;
 
 const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct SsrfCheckedResolver {
+    allow_local: bool,
+}
+
+impl Resolve for SsrfCheckedResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        let allow_local = self.allow_local;
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> =
+                tokio::time::timeout(WEBHOOK_TIMEOUT, tokio::net::lookup_host((host.as_str(), 0)))
+                    .await
+                    .map_err(|_| -> Box<dyn std::error::Error + Send + Sync> {
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "webhook DNS resolution timed out",
+                        )
+                        .into()
+                    })?
+                    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+                        std::io::Error::other(format!("webhook DNS resolution failed: {e}")).into()
+                    })?
+                    .collect();
+
+            if addrs.is_empty() {
+                return Err(
+                    std::io::Error::other("webhook hostname resolved to no addresses").into(),
+                );
+            }
+            if !allow_local {
+                for addr in &addrs {
+                    if is_blocked_webhook_ip(addr.ip()) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!(
+                                "webhook target IP {} is blocked (set SYNDIRSTAT_ALLOW_LOCAL_WEBHOOKS=1 to allow local addresses)",
+                                addr.ip()
+                            ),
+                        )
+                        .into());
+                    }
+                }
+            }
+            let iter: Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+static SHARED_PUBLIC_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+static SHARED_LOCAL_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+
+fn build_shared_webhook_client(allow_local: bool) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(WEBHOOK_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(SsrfCheckedResolver { allow_local }))
+        .user_agent(concat!("DirStat/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("webhook client init failed: {e}"))
+}
+
+fn shared_webhook_client(allow_local: bool) -> Result<&'static reqwest::Client, String> {
+    let slot = if allow_local {
+        &SHARED_LOCAL_CLIENT
+    } else {
+        &SHARED_PUBLIC_CLIENT
+    };
+    slot.get_or_init(|| build_shared_webhook_client(allow_local))
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+fn format_reqwest_error(err: reqwest::Error) -> String {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(&err);
+    while let Some(source) = cur {
+        let msg = source.to_string();
+        if msg.contains("is blocked") || msg.starts_with("webhook DNS") {
+            return msg;
+        }
+        cur = source.source();
+    }
+    if err.is_timeout() {
+        "webhook request timed out".to_string()
+    } else {
+        format!("webhook request failed: {err}")
+    }
+}
 
 pub fn allow_local_webhooks_from_env() -> bool {
     std::env::var("SYNDIRSTAT_ALLOW_LOCAL_WEBHOOKS")
@@ -339,49 +430,24 @@ async fn post_serializable_with_local_policy<T: Serialize + ?Sized>(
     let trimmed = target_url.trim();
     let parsed = parse_http_url(trimmed)?;
 
-    let addrs: Vec<SocketAddr> = tokio::time::timeout(
-        WEBHOOK_TIMEOUT,
-        tokio::net::lookup_host((parsed.host.as_str(), parsed.port)),
-    )
-    .await
-    .map_err(|_| "webhook DNS resolution timed out".to_string())?
-    .map_err(|e| format!("webhook DNS resolution failed: {e}"))?
-    .collect();
-
-    if addrs.is_empty() {
-        return Err("webhook hostname resolved to no addresses".to_string());
-    }
-    if !allow_local_webhooks {
-        for addr in &addrs {
-            if is_blocked_webhook_ip(addr.ip()) {
-                return Err(format!(
-                    "webhook target IP {} is blocked (set SYNDIRSTAT_ALLOW_LOCAL_WEBHOOKS=1 to allow local addresses)",
-                    addr.ip()
-                ));
-            }
-        }
+    // IP literals bypass reqwest's DNS resolver, so validate them directly before sending.
+    if let Ok(ip) = parsed.host.parse::<IpAddr>()
+        && !allow_local_webhooks
+        && is_blocked_webhook_ip(ip)
+    {
+        return Err(format!(
+            "webhook target IP {ip} is blocked (set SYNDIRSTAT_ALLOW_LOCAL_WEBHOOKS=1 to allow local addresses)"
+        ));
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(WEBHOOK_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .resolve_to_addrs(&parsed.host, &addrs)
-        .user_agent(concat!("DirStat/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| format!("webhook client init failed: {e}"))?;
+    let client = shared_webhook_client(allow_local_webhooks)?;
 
     let resp = client
         .post(trimmed)
         .json(payload)
         .send()
         .await
-        .map_err(|e| {
-            if e.is_timeout() {
-                "webhook request timed out".to_string()
-            } else {
-                format!("webhook request failed: {e}")
-            }
-        })?;
+        .map_err(format_reqwest_error)?;
 
     let status = resp.status();
     if status.is_success() {

@@ -17,5 +17,8 @@ clap.workspace = true
 dirstat-scan = { path = "../../crates/dirstat-scan" }
 dirstat-desktop = { path = "../../crates/dirstat-desktop" }
 
-[target.'cfg(windows)'.build-dependencies]
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Console"] }
+
+[build-dependencies]
 embed-resource = "3"

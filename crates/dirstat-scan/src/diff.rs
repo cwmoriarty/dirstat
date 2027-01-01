@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use crate::models::{ChangedDirectory, ChangedFile, ComparisonResult, ScanSnapshot};
-use crate::tree::{NodeId, ScanTree, join_unix_path};
+use crate::tree::{NodeId, ScanTree, join_display_path};
 
 pub const DIFF_TOP_K: usize = 500;
 
@@ -226,7 +226,7 @@ pub fn diff_snapshots(base: &ScanSnapshot, target: &ScanSnapshot) -> ComparisonR
                 if node.is_dir() {
                     let children = tree.children(id);
                     for &cid in children.iter().rev() {
-                        let child_path = join_unix_path(&path, &tree.name_lossy(cid));
+                        let child_path = join_display_path(&path, &tree.name_lossy(cid));
                         stack.push(DiffWork::Subtree {
                             from_target,
                             id: cid,
@@ -300,7 +300,7 @@ pub fn diff_snapshots(base: &ScanSnapshot, target: &ScanSnapshot) -> ComparisonR
                 }
 
                 for &tc in target_tree.children(target_id) {
-                    let child_path = join_unix_path(&path, &target_tree.name_lossy(tc));
+                    let child_path = join_display_path(&path, &target_tree.name_lossy(tc));
                     match base_idx.remove(target_tree.name_bytes(tc)) {
                         None => stack.push(DiffWork::Subtree {
                             from_target: true,
@@ -347,7 +347,7 @@ pub fn diff_snapshots(base: &ScanSnapshot, target: &ScanSnapshot) -> ComparisonR
                 }
 
                 for (_, bc) in base_idx {
-                    let child_path = join_unix_path(&path, &base_tree.name_lossy(bc));
+                    let child_path = join_display_path(&path, &base_tree.name_lossy(bc));
                     stack.push(DiffWork::Subtree {
                         from_target: false,
                         id: bc,
@@ -578,5 +578,22 @@ mod tests {
             all_created.created_files[0].path,
             "/v/raw_\u{fffd}_name.bin"
         );
+    }
+
+    #[test]
+    fn diff_snapshots_preserves_windows_backslash_paths() {
+        let mut b_base = ScanTreeBuilder::default();
+        push_dir(&mut b_base, NodeId::NONE, br"C:\", 0, 0, 0);
+        let base = make_snap("b", r"C:\", 0, 0, b_base.finish());
+
+        let mut b_target = ScanTreeBuilder::default();
+        let root_t = push_dir(&mut b_target, NodeId::NONE, br"C:\", 50, 1, 1);
+        let users = push_dir(&mut b_target, root_t, b"Users", 50, 1, 0);
+        push_file(&mut b_target, users, b"report.pdf", 50, 10);
+        let target = make_snap("t", r"C:\", 50, 1, b_target.finish());
+
+        let r = diff_snapshots(&base, &target);
+        assert_eq!(r.created_count, 1);
+        assert_eq!(r.created_files[0].path, r"C:\Users\report.pdf");
     }
 }
