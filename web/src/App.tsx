@@ -589,10 +589,6 @@ export const App: React.FC = () => {
         onTabChange={setCurrentTab}
         volumes={volumes}
         selectedPath={selectedPath}
-        theme={settings.theme}
-        onToggleTheme={() =>
-          handleUpdateSettings({ theme: settings.theme === 'dark' ? 'light' : 'dark' })
-        }
       />
 
       <div className="app-workspace">
@@ -606,6 +602,10 @@ export const App: React.FC = () => {
           onCancelScan={handleCancelScan}
           onError={setErrorMsg}
           progress={progress}
+          theme={settings.theme}
+          onToggleTheme={() =>
+            handleUpdateSettings({ theme: settings.theme === 'dark' ? 'light' : 'dark' })
+          }
         />
 
         {errorMsg && (

@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Bell, Check, Copy, Moon, Plus, Send, Sun, Trash2, X } from 'lucide-react';
+import { Bell, Check, Copy, Plus, Send, Trash2, X } from 'lucide-react';
 import { AppSettings, ProductProfile, TreemapColorBy } from '../types';
 import { pruneHistory, sendTestAlert } from '../api/client';
 import { AccessPanel } from './AccessPanel';
@@ -115,29 +115,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       <div className="settings-stack">
         <div className="settings-grid">
           <div className="panel-box">
-            <h3>Visualization</h3>
+            <h3>Treemap</h3>
 
             <div className="setting-row">
-              <div>
-                <div className="setting-title">Treemap shading</div>
-                <div className="setting-desc">Parabolic 3D cushion ridges or flat tiles</div>
-              </div>
+              <div className="setting-title">Shading</div>
               <select
                 className="dsm-select"
                 aria-label="Treemap shading"
                 value={settings.treemap_shading}
                 onChange={(e) => onUpdateSettings({ treemap_shading: e.target.value as 'cushion' | 'flat' })}
               >
-                <option value="cushion">Cushion 3D</option>
+                <option value="cushion">Cushion</option>
                 <option value="flat">Flat</option>
               </select>
             </div>
 
             <div className="setting-row">
-              <div>
-                <div className="setting-title">Color scheme</div>
-                <div className="setting-desc">Group hues by extension, file class, branch, or depth</div>
-              </div>
+              <div className="setting-title">Color</div>
               <select
                 className="dsm-select"
                 aria-label="Color scheme"
@@ -146,43 +140,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   onUpdateSettings({ treemap_color_by: e.target.value as TreemapColorBy })
                 }
               >
-                <option value="extension">File extension</option>
+                <option value="extension">Extension</option>
                 <option value="class">File class</option>
                 <option value="folder">Folder branch</option>
-                <option value="depth">Tree depth</option>
+                <option value="depth">Depth</option>
               </select>
             </div>
 
             <div className="setting-row">
-              <div>
-                <div className="setting-title">Minimum tile area</div>
-                <div className="setting-desc">Skip tiny tiles under this pixel threshold</div>
-              </div>
+              <div className="setting-title">Min tile</div>
               <select
                 className="dsm-select"
                 aria-label="Minimum tile area"
                 value={settings.min_rect_size}
                 onChange={(e) => onUpdateSettings({ min_rect_size: Number(e.target.value) })}
               >
-                <option value={1}>1 px² (dense)</option>
-                <option value={4}>4 px² (balanced)</option>
-                <option value={16}>16 px² (coarse)</option>
+                <option value={1}>1 px²</option>
+                <option value={4}>4 px²</option>
+                <option value={16}>16 px²</option>
               </select>
-            </div>
-
-            <div className="setting-row">
-              <div>
-                <div className="setting-title">Theme</div>
-                <div className="setting-desc">Dark or light workspace appearance</div>
-              </div>
-              <button
-                type="button"
-                className="dsm-btn"
-                onClick={() => onUpdateSettings({ theme: settings.theme === 'dark' ? 'light' : 'dark' })}
-              >
-                {settings.theme === 'dark' ? <Sun size={16} strokeWidth={1.5} /> : <Moon size={16} strokeWidth={1.5} />}
-                <span>{settings.theme === 'dark' ? 'Switch to light' : 'Switch to dark'}</span>
-              </button>
             </div>
           </div>
 
@@ -190,18 +166,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <h3>Scanner</h3>
 
             <div className="setting-row">
-              <div>
-                <div className="setting-title">Skip snapshots</div>
-                <div className="setting-desc">
-                  {isSynology
-                    ? 'Exclude #snapshot and @sharesnap trees'
-                    : product.platform === 'macos'
-                      ? 'Exclude .MobileBackups and snapshot mounts'
-                      : product.platform === 'windows'
-                        ? 'Exclude System Volume Information'
-                        : 'Exclude .snapshots and timeshift trees'}
-                </div>
-              </div>
+              <div className="setting-title">Skip snapshots</div>
               <button
                 type="button"
                 role="switch"
@@ -215,10 +180,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
 
             <div className="setting-row">
-              <div>
-                <div className="setting-title">Stay on single filesystem</div>
-                <div className="setting-desc">Do not cross mount boundaries</div>
-              </div>
+              <div className="setting-title">Single filesystem</div>
               <button
                 type="button"
                 role="switch"
@@ -233,14 +195,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
             {isSynology && (
               <div className="setting-row">
-                <div>
-                  <label htmlFor="scan-dsm-internals-checkbox" className="setting-title">
-                    Include DSM system folders
-                  </label>
-                  <div className="setting-desc">
-                    Measure @eaDir, @docker, and #recycle for {product.radar_title}
-                  </div>
-                </div>
+                <label htmlFor="scan-dsm-internals-checkbox" className="setting-title">
+                  DSM internals
+                </label>
                 <input
                   id="scan-dsm-internals-checkbox"
                   type="checkbox"
@@ -253,12 +210,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             )}
 
             <div className="setting-row">
-              <div>
-                <label htmlFor="stale-access-days-select" className="setting-title">
-                  Stale file age
-                </label>
-                <div className="setting-desc">Mark untouched files as stale in {product.radar_title}</div>
-              </div>
+              <label htmlFor="stale-access-days-select" className="setting-title">
+                Stale age
+              </label>
               <select
                 id="stale-access-days-select"
                 className="dsm-select"
@@ -277,28 +231,22 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
 
             <div className="setting-row">
-              <div>
-                <div className="setting-title">Maximum snapshots kept</div>
-                <div className="setting-desc">Auto-prune oldest SQLite snapshots</div>
-              </div>
+              <div className="setting-title">Max snapshots</div>
               <select
                 className="dsm-select"
                 aria-label="Maximum snapshots kept"
                 value={settings.max_snapshots}
                 onChange={(e) => onUpdateSettings({ max_snapshots: Number(e.target.value) })}
               >
-                <option value={10}>10 snapshots</option>
-                <option value={25}>25 snapshots</option>
-                <option value={50}>50 snapshots</option>
-                <option value={100}>100 snapshots</option>
+                <option value={10}>10</option>
+                <option value={25}>25</option>
+                <option value={50}>50</option>
+                <option value={100}>100</option>
               </select>
             </div>
 
             <div className="setting-row">
-              <div>
-                <div className="setting-title">Retention window</div>
-                <div className="setting-desc">Expire snapshots older than this</div>
-              </div>
+              <div className="setting-title">Retention</div>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                 <select
                   className="dsm-select"

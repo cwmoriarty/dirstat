@@ -29,8 +29,6 @@ interface SidebarProps {
   onTabChange: (tab: ViewTab) => void;
   volumes: VolumeInfo[];
   selectedPath: string;
-  theme: 'dark' | 'light';
-  onToggleTheme: () => void;
 }
 
 const ANALYZE_TABS: { id: ViewTab; label: string; Icon: LucideIcon }[] = [
@@ -53,8 +51,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onTabChange,
   volumes,
   selectedPath,
-  theme,
-  onToggleTheme,
 }) => {
   const activeVol = findMatchingVolume(volumes, selectedPath) || volumes[0];
 
@@ -123,31 +119,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
         )}
 
-        <div className="sidebar-footer-row">
-          <button
-            type="button"
-            className={`sidebar-nav-btn ${currentTab === 'settings' ? 'active' : ''}`}
-            aria-current={currentTab === 'settings' ? 'page' : undefined}
-            onClick={() => onTabChange('settings')}
-            title="Settings"
-          >
-            <Settings size={16} strokeWidth={1.5} aria-hidden="true" />
-            <span>Settings</span>
-          </button>
-          <button
-            type="button"
-            className="icon-square-btn"
-            onClick={onToggleTheme}
-            aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
-            title={theme === 'dark' ? 'Light theme' : 'Dark theme'}
-          >
-            {theme === 'dark' ? (
-              <Sun size={16} strokeWidth={1.5} aria-hidden="true" />
-            ) : (
-              <Moon size={16} strokeWidth={1.5} aria-hidden="true" />
-            )}
-          </button>
-        </div>
+        <button
+          type="button"
+          className={`sidebar-nav-btn ${currentTab === 'settings' ? 'active' : ''}`}
+          aria-current={currentTab === 'settings' ? 'page' : undefined}
+          onClick={() => onTabChange('settings')}
+          title="Settings"
+        >
+          <Settings size={16} strokeWidth={1.5} aria-hidden="true" />
+          <span>Settings</span>
+        </button>
       </div>
     </aside>
   );
@@ -163,6 +144,8 @@ interface TopBarProps {
   onCancelScan: () => void;
   onError?: (msg: string) => void;
   progress: ScanProgress;
+  theme: 'dark' | 'light';
+  onToggleTheme: () => void;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
@@ -175,6 +158,8 @@ export const TopBar: React.FC<TopBarProps> = ({
   onCancelScan,
   onError,
   progress,
+  theme,
+  onToggleTheme,
 }) => {
   const [targetMenu, setTargetMenu] = useState<ContextMenuState | null>(null);
   const activeVol = findMatchingVolume(volumes, selectedPath);
@@ -324,6 +309,20 @@ export const TopBar: React.FC<TopBarProps> = ({
               <span>Scan</span>
             </button>
           )}
+
+          <button
+            type="button"
+            className="icon-square-btn"
+            onClick={onToggleTheme}
+            aria-label={theme === 'dark' ? 'Light mode' : 'Dark mode'}
+            title={theme === 'dark' ? 'Light mode' : 'Dark mode'}
+          >
+            {theme === 'dark' ? (
+              <Sun size={16} strokeWidth={1.5} aria-hidden="true" />
+            ) : (
+              <Moon size={16} strokeWidth={1.5} aria-hidden="true" />
+            )}
+          </button>
         </div>
       </div>
 
