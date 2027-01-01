@@ -164,22 +164,21 @@ pub(super) async fn handle_reveal(
         let norm_canon = dirstat_scan::platform::normalize_macos_firmlink_path(&canon);
         let in_scope = allowed_roots.iter().any(|root| {
             let norm_root = dirstat_scan::platform::normalize_macos_firmlink_path(root);
-            if canon.starts_with(root)
+            let direct = canon.starts_with(root)
                 || norm_canon.starts_with(root)
-                || norm_canon.starts_with(&norm_root)
-            {
-                return true;
-            }
+                || norm_canon.starts_with(&norm_root);
             #[cfg(target_os = "macos")]
-            if root == Path::new("/System/Volumes/Data") {
-                let data_alias =
-                    PathBuf::from(format!("/System/Volumes/Data{}", norm_canon.display()));
-                if dirstat_scan::platform::normalize_macos_firmlink_path(&data_alias) == norm_canon
-                {
-                    return true;
-                }
+            {
+                direct
+                    || (root == Path::new("/System/Volumes/Data")
+                        && dirstat_scan::platform::normalize_macos_firmlink_path(&PathBuf::from(
+                            format!("/System/Volumes/Data{}", norm_canon.display()),
+                        )) == norm_canon)
             }
-            false
+            #[cfg(not(target_os = "macos"))]
+            {
+                direct
+            }
         });
         if allowed_roots.is_empty() || !in_scope {
             return Err((
