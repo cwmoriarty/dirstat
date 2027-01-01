@@ -3,6 +3,7 @@ import {
   ArrowRight,
   ChevronDown,
   ChevronRight,
+  Copy,
   Disc,
   Download,
   ExternalLink,
@@ -39,6 +40,7 @@ import {
 } from '../api/client';
 import { downloadAuditReport } from '../utils/exportReport';
 import { findNodeByPath } from '../utils/treeOps';
+import { ContextMenu, isMacPlatform, type ContextMenuItem, type ContextMenuState } from './ContextMenu';
 
 const SYNOLOGY_BLOAT_CATEGORIES: { category: BloatCategory; label: string; filter: string }[] = [
   { category: 'synology_drive', label: '@synologydrive', filter: '@synologydrive' },
@@ -59,6 +61,8 @@ interface OverviewProps {
   onScanPath: (path: string) => void;
   onCancelScan?: () => void;
   onStageItems?: (items: CollectedItem[]) => void;
+  onRevealPath?: (path: string) => void;
+  onCopyPath?: (path: string) => void;
   onError?: (msg: string) => void;
   scanActive: boolean;
   progress?: ScanProgress;
@@ -75,12 +79,15 @@ export const Overview: React.FC<OverviewProps> = ({
   onScanPath,
   onCancelScan,
   onStageItems,
+  onRevealPath,
+  onCopyPath,
   onError,
   scanActive,
   progress,
 }) => {
   const [showAccessDetails, setShowAccessDetails] = useState(false);
   const [bloatResp, setBloatResp] = useState<BloatResponse | null>(null);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
 
   useEffect(() => {
     if (!snapshot?.id) {
@@ -249,7 +256,42 @@ export const Overview: React.FC<OverviewProps> = ({
               const quickShares = (v.shares || []).filter((s) => !s.is_recycle).slice(0, 6);
 
               return (
-                <article key={v.mount_path} className="volume-card">
+                <article
+                  key={v.mount_path}
+                  className="volume-card"
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    const mod = isMacPlatform() ? '⌘' : 'Ctrl+';
+                    const items: ContextMenuItem[] = [
+                      {
+                        id: 'scan-vol',
+                        label: `Scan ${v.name}`,
+                        icon: <Play size={14} strokeWidth={1.5} />,
+                        disabled: scanActive,
+                        onSelect: () => onScanPath(v.mount_path),
+                      },
+                    ];
+                    if (product.can_reveal_in_os && onRevealPath) {
+                      items.push({
+                        id: 'reveal-vol',
+                        label: product.reveal_label,
+                        icon: <ExternalLink size={14} strokeWidth={1.5} />,
+                        separatorBefore: true,
+                        onSelect: () => onRevealPath(v.mount_path),
+                      });
+                    }
+                    if (onCopyPath) {
+                      items.push({
+                        id: 'copy-vol',
+                        label: 'Copy Path',
+                        icon: <Copy size={14} strokeWidth={1.5} />,
+                        shortcut: `${mod}C`,
+                        onSelect: () => onCopyPath(v.mount_path),
+                      });
+                    }
+                    setContextMenu({ x: e.clientX, y: e.clientY, title: v.name, items });
+                  }}
+                >
                   <div className="volume-card-head">
                     <div style={{ minWidth: 0 }}>
                       <div className="volume-card-title" title={v.name}>
@@ -340,43 +382,39 @@ export const Overview: React.FC<OverviewProps> = ({
               );
             })}
 
-            {product.can_reveal_in_os && (
-              <article className="volume-card drop-folder-card">
-                <div className="drop-folder-icon" aria-hidden="true">
-                  <FolderOpen size={18} strokeWidth={1.6} />
-                </div>
-                <div className="volume-card-title">Choose folder</div>
-                <p className="text-secondary" style={{ fontSize: '12.5px' }}>
-                  Pick any folder or drop one onto this window to start scanning.
-                </p>
-                <div className="volume-card-foot" style={{ width: '100%' }}>
-                  <span className="text-muted" style={{ fontSize: '12px' }}>Read-only scan</span>
-                  <button
-                    type="button"
-                    className="dsm-btn dsm-btn-sm"
-                    disabled={scanActive}
-                    onClick={handleChooseFolder}
-                  >
-                    <FolderOpen size={13} strokeWidth={1.6} aria-hidden="true" />
-                    <span>Choose Folder…</span>
-                  </button>
-                </div>
-              </article>
-            )}
-
             {volumes.length === 0 && !product.can_reveal_in_os && (
               <article className="volume-card">
                 <div className="volume-card-head">
                   <HardDrive size={18} strokeWidth={1.5} className="text-muted" aria-hidden="true" />
                 </div>
                 <div className="volume-card-title">No volumes detected</div>
-                <p className="text-secondary" style={{ fontSize: '12.5px' }}>
-                  Enter a path in the toolbar above and click Scan.
+                <p className="text-secondary" style={{ fontSize: '13px' }}>
+                  Enter a path above and click Scan.
                 </p>
               </article>
             )}
           </div>
         )}
+
+        {!scanActive && product.can_reveal_in_os && (
+          <div className="choose-folder-bar">
+            <div className="choose-folder-copy">
+              <FolderOpen size={16} strokeWidth={1.5} className="text-muted" aria-hidden="true" />
+              <span>Scan any other folder, or drop a folder onto this window</span>
+            </div>
+            <button
+              type="button"
+              className="dsm-btn dsm-btn-sm"
+              disabled={scanActive}
+              onClick={handleChooseFolder}
+            >
+              <FolderOpen size={14} strokeWidth={1.5} aria-hidden="true" />
+              <span>Choose Folder…</span>
+            </button>
+          </div>
+        )}
+
+        <ContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
       </div>
     );
   }
@@ -702,7 +740,70 @@ export const Overview: React.FC<OverviewProps> = ({
                   : `${logicalStr} logical · ${allocStr} alloc`;
 
               return (
-                <div key={category} className="summary-row">
+                <div
+                  key={category}
+                  className="summary-row"
+                  onContextMenu={(e) => {
+                    if (!hasData) return;
+                    e.preventDefault();
+                    const items: ContextMenuItem[] = [
+                      {
+                        id: 'inspect-cat',
+                        label: `Inspect ${label}`,
+                        icon: <FolderTree size={14} strokeWidth={1.5} />,
+                        onSelect: () => onInspectDirectoriesFilter(filter),
+                      },
+                    ];
+                    const firstPath = entry?.paths?.[0];
+                    if (firstPath && product.can_reveal_in_os && onRevealPath) {
+                      items.push({
+                        id: 'reveal-cat',
+                        label: product.reveal_label,
+                        icon: <ExternalLink size={14} strokeWidth={1.5} />,
+                        separatorBefore: true,
+                        onSelect: () => onRevealPath(firstPath),
+                      });
+                    }
+                    if (firstPath && onCopyPath) {
+                      items.push({
+                        id: 'copy-cat',
+                        label: 'Copy Path',
+                        icon: <Copy size={14} strokeWidth={1.5} />,
+                        onSelect: () => onCopyPath(firstPath),
+                      });
+                    }
+                    if (
+                      onStageItems &&
+                      entry &&
+                      entry.paths.length > 0 &&
+                      (category === 'recycle_bin' ||
+                        category === 'system_caches' ||
+                        category === 'developer_data')
+                    ) {
+                      items.push({
+                        id: 'stage-cat',
+                        label: 'Stage in Collector',
+                        icon: <Plus size={14} strokeWidth={1.75} />,
+                        separatorBefore: true,
+                        onSelect: () => {
+                          const fallbackPerPath = Math.round(logical / entry.paths.length);
+                          onStageItems(
+                            entry.paths.map((p) => {
+                              const found = findNodeByPath(snapshot.root, p);
+                              return {
+                                path: p,
+                                name: p.split(/[\\/]/).filter(Boolean).pop() || p,
+                                size: found ? found.size : fallbackPerPath,
+                                is_dir: found ? found.is_dir : true,
+                              };
+                            }),
+                          );
+                        },
+                      });
+                    }
+                    setContextMenu({ x: e.clientX, y: e.clientY, title: label, items });
+                  }}
+                >
                   <span className="mono">{label}</span>
                   <div className="bloat-row-val">
                     {hasData ? (
@@ -836,7 +937,15 @@ export const Overview: React.FC<OverviewProps> = ({
                     <button
                       type="button"
                       className="dsm-btn dsm-btn-sm"
-                      onClick={() => openFullDiskAccess().catch(() => {})}
+                      onClick={() =>
+                        openFullDiskAccess().catch((err: unknown) =>
+                          onError?.(
+                            err instanceof Error
+                              ? err.message
+                              : 'Could not open Full Disk Access settings',
+                          ),
+                        )
+                      }
                     >
                       <ExternalLink size={12} strokeWidth={1.5} />
                       <span>Open Full Disk Access</span>
@@ -867,6 +976,7 @@ export const Overview: React.FC<OverviewProps> = ({
           )}
         </div>
       </div>
+      <ContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
     </div>
   );
 };

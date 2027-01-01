@@ -1,8 +1,8 @@
 import React, { useState, useMemo, useEffect, useDeferredValue } from 'react';
-import { ArrowDown, ArrowUp, Check, Copy, Disc, ExternalLink, FileText, Grid2x2, Plus } from 'lucide-react';
+import { ArrowDown, ArrowUp, Check, Copy, Disc, ExternalLink, FileText, Grid2x2, MoreHorizontal, Plus } from 'lucide-react';
 import { CollectedItem, FileNode, ProductProfile } from '../types';
 import { formatBytes, getExtensionColor, revealPath } from '../api/client';
-import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './ContextMenu';
+import { ContextMenu, isMacPlatform, type ContextMenuItem, type ContextMenuState } from './ContextMenu';
 
 interface FileListProps {
   rootNode: FileNode | null;
@@ -10,6 +10,8 @@ interface FileListProps {
   initialExt?: string;
   onOpenInSunburst?: (path: string) => void;
   onOpenInTreemap?: (path: string) => void;
+  onRevealPath?: (path: string) => void;
+  onCopyPath?: (path: string) => void;
   collectedPaths?: Set<string>;
   onToggleCollect?: (item: CollectedItem) => void;
 }
@@ -31,6 +33,8 @@ export const FileList: React.FC<FileListProps> = ({
   initialExt,
   onOpenInSunburst,
   onOpenInTreemap,
+  onRevealPath,
+  onCopyPath,
   collectedPaths,
   onToggleCollect,
 }) => {
@@ -41,7 +45,6 @@ export const FileList: React.FC<FileListProps> = ({
   const [limit, setLimit] = useState(200);
   const [sortBy, setSortBy] = useState<SortKey>('size');
   const [sortAsc, setSortAsc] = useState(false);
-  const [copiedPath, setCopiedPath] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
 
   useEffect(() => {
@@ -52,10 +55,8 @@ export const FileList: React.FC<FileListProps> = ({
   }, [initialExt]);
 
   const handleCopyPath = (path: string) => {
-    navigator.clipboard?.writeText(path).then(() => {
-      setCopiedPath(path);
-      setTimeout(() => setCopiedPath((prev) => (prev === path ? null : prev)), 1500);
-    });
+    if (onCopyPath) onCopyPath(path);
+    else navigator.clipboard?.writeText(path);
   };
 
   // Collected once per snapshot and pre-sorted largest first. Grouped "smaller items"
@@ -177,15 +178,19 @@ export const FileList: React.FC<FileListProps> = ({
       items.push({
         id: 'reveal',
         label: product.reveal_label,
-        icon: <ExternalLink size={13} strokeWidth={1.6} />,
+        icon: <ExternalLink size={14} strokeWidth={1.5} />,
         separatorBefore: items.length > 0,
-        onSelect: () => revealPath(file.path).catch(() => {}),
+        onSelect: () => {
+          if (onRevealPath) onRevealPath(file.path);
+          else void revealPath(file.path);
+        },
       });
     }
     items.push({
       id: 'copy-path',
       label: 'Copy Path',
-      icon: <Copy size={13} strokeWidth={1.6} />,
+      icon: <Copy size={14} strokeWidth={1.5} />,
+      shortcut: `${isMacPlatform() ? '⌘' : 'Ctrl+'}C`,
       separatorBefore: !product?.can_reveal_in_os && items.length > 0,
       onSelect: () => handleCopyPath(file.path),
     });
@@ -336,43 +341,28 @@ export const FileList: React.FC<FileListProps> = ({
                   <div className="file-path-cell">
                     <span className="file-path-text">{file.path}</span>
                     <div className="row-actions">
+                      {collectedPaths?.has(file.path) && (
+                        <span className="sunburst-staged-dot" title="Staged in Collector" aria-label="Staged" />
+                      )}
                       <button
                         type="button"
-                        className="row-action-btn"
-                        onClick={() => handleCopyPath(file.path)}
-                        aria-label={`Copy path ${file.path}`}
-                        title="Copy path"
+                        className="row-menu-btn"
+                        aria-haspopup="menu"
+                        aria-label={`Actions for ${file.name}`}
+                        title="Actions"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          const synthetic = {
+                            preventDefault: () => {},
+                            clientX: rect.right - 220,
+                            clientY: rect.bottom + 4,
+                          } as React.MouseEvent;
+                          handleRowContextMenu(synthetic, file);
+                        }}
                       >
-                        {copiedPath === file.path ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
+                        <MoreHorizontal size={15} strokeWidth={1.5} aria-hidden="true" />
                       </button>
-                      {product?.can_reveal_in_os && (
-                        <button
-                          type="button"
-                          className="row-action-btn"
-                          onClick={() => revealPath(file.path).catch(() => {})}
-                          aria-label={`${product.reveal_label} ${file.path}`}
-                          title={product.reveal_label}
-                        >
-                          <ExternalLink size={12} aria-hidden="true" />
-                        </button>
-                      )}
-                      {onToggleCollect && (
-                        <button
-                          type="button"
-                          className={`row-action-btn ${collectedPaths?.has(file.path) ? 'is-active' : ''}`}
-                          onClick={() =>
-                            onToggleCollect({
-                              path: file.path,
-                              name: file.name,
-                              size: file.size,
-                              is_dir: false,
-                            })
-                          }
-                          title={collectedPaths?.has(file.path) ? 'Remove from Collector' : 'Add to Collector'}
-                        >
-                          {collectedPaths?.has(file.path) ? <Check size={12} strokeWidth={1.75} /> : <Plus size={12} strokeWidth={1.75} />}
-                        </button>
-                      )}
                     </div>
                   </div>
                 </td>

@@ -414,6 +414,29 @@
   user-select: text;
 }
 
+/* Row Menu Trigger (Always visible, min 24x24 target per context-menu guidance) */
+.row-menu-btn {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 120ms var(--ease), color 120ms var(--ease);
+}
+
+.row-menu-btn:hover,
+.row-menu-btn:focus-visible {
+  background: var(--bg-raised);
+  color: var(--text-primary);
+}
+
 /* Row Inline Actions */
 .row-actions {
   margin-left: auto;

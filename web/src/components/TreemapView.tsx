@@ -1,11 +1,11 @@
 import React, { useRef, useEffect, useState, useMemo, useCallback, useDeferredValue } from 'react';
-import { ArrowUp, Check, ChevronRight, Copy, Disc, ExternalLink, Folder, Grid2x2, Plus, Search } from 'lucide-react';
+import { ArrowUp, Check, ChevronRight, Copy, Disc, ExternalLink, Folder, Grid2x2, MoreHorizontal, Plus, Search } from 'lucide-react';
 import { CollectedItem, FileNode, ProductProfile, SizeMetric, TreemapColorBy } from '../types';
 import { formatBytes, getExtensionColor, getFileClass, getFileClassColor, revealPath } from '../api/client';
 import { computeSquarifiedTreemap, type TreemapBranchBox } from './treemapLayout';
 import { nodeSizeForMetric } from './sunburstLayout';
 import { findNodeByPath } from '../utils/treeOps';
-import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './ContextMenu';
+import { ContextMenu, isMacPlatform, type ContextMenuItem, type ContextMenuState } from './ContextMenu';
 
 interface TreemapViewProps {
   rootNode: FileNode | null;
@@ -22,6 +22,8 @@ interface TreemapViewProps {
   onFindDuplicates?: (scopePath: string) => void;
   onActiveFolderChange?: (path: string) => void;
   onExpandTruncated?: (path: string) => Promise<void> | void;
+  onRevealPath?: (path: string) => void;
+  onCopyPath?: (path: string) => void;
   hydratingPaths?: Set<string>;
   collectedPaths?: Set<string>;
   onToggleCollect?: (item: CollectedItem) => void;
@@ -69,6 +71,8 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
   onFindDuplicates,
   onActiveFolderChange,
   onExpandTruncated,
+  onRevealPath,
+  onCopyPath,
   hydratingPaths,
   collectedPaths,
   onToggleCollect,
@@ -96,7 +100,6 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
   const [zoomPath, setZoomPath] = useState<string | null>(focusPath || rootNode?.path || null);
   const [selectedRect, setSelectedRect] = useState<RenderRect | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
-  const [copiedPath, setCopiedPath] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
 
   const currentZoomNode = useMemo(() => {
@@ -535,7 +538,6 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
     const hit = hitTestClientPoint(e.clientX, e.clientY);
     if (hit) {
       setSelectedRect(hit);
-      setCopiedPath(false);
     }
   };
 
@@ -564,84 +566,27 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
     }
   };
 
-  const handleContextMenu = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    const hit = hitTestClientPoint(e.clientX, e.clientY);
-    if (!hit || hit.node.is_aggregate) return;
-    e.preventDefault();
-    setSelectedRect(hit);
-    if (tooltipRef.current) tooltipRef.current.style.opacity = '0';
-
-    const node = hit.node;
-    const items: ContextMenuItem[] = [];
-    const zoomTarget = node.is_dir ? node : hit.parentDir;
-
-    if (zoomTarget && zoomTarget !== currentZoomNode) {
-      items.push({
-        id: 'zoom-in',
-        label: node.is_dir ? 'Zoom In' : 'Zoom to Folder',
-        icon: <Folder size={13} strokeWidth={1.6} />,
-        onSelect: () => zoomToNode(zoomTarget),
-      });
-    }
-    if (onOpenInSunburst) {
-      const sunburstTarget = node.is_dir ? node.path : hit.parentDir?.path || currentZoomNode?.path;
-      if (sunburstTarget) {
-        items.push({
-          id: 'open-sunburst',
-          label: 'Open in Sunburst',
-          icon: <Disc size={13} strokeWidth={1.6} />,
-          onSelect: () => onOpenInSunburst(sunburstTarget),
-        });
+  const doReveal = useCallback(
+    (path: string) => {
+      if (onRevealPath) {
+        onRevealPath(path);
+      } else {
+        void revealPath(path);
       }
-    }
-    if (product?.can_reveal_in_os) {
-      items.push({
-        id: 'reveal',
-        label: product.reveal_label,
-        icon: <ExternalLink size={13} strokeWidth={1.6} />,
-        separatorBefore: items.length > 0,
-        onSelect: () => revealPath(node.path).catch(() => {}),
-      });
-    }
-    items.push({
-      id: 'copy-path',
-      label: 'Copy Path',
-      icon: <Copy size={13} strokeWidth={1.6} />,
-      separatorBefore: !product?.can_reveal_in_os && items.length > 0,
-      onSelect: () => {
-        navigator.clipboard?.writeText(node.path);
-      },
-    });
-    if (onToggleCollect) {
-      const isCollected = Boolean(collectedPaths?.has(node.path));
-      items.push({
-        id: 'collect',
-        label: isCollected ? 'Unstage from Collector' : 'Stage in Collector',
-        icon: isCollected ? <Check size={13} strokeWidth={1.75} /> : <Plus size={13} strokeWidth={1.75} />,
-        separatorBefore: true,
-        onSelect: () =>
-          onToggleCollect({
-            path: node.path,
-            name: node.name,
-            size: node.size,
-            is_dir: node.is_dir,
-          }),
-      });
-    }
-    if (onFindDuplicates) {
-      const scope = node.is_dir ? node.path : hit.parentDir?.path || currentZoomNode?.path;
-      if (scope) {
-        items.push({
-          id: 'find-dupes',
-          label: 'Find Duplicates Here',
-          icon: <Search size={13} strokeWidth={1.6} />,
-          onSelect: () => onFindDuplicates(scope),
-        });
-      }
-    }
+    },
+    [onRevealPath],
+  );
 
-    setContextMenu({ x: e.clientX, y: e.clientY, title: node.name, items });
-  };
+  const doCopy = useCallback(
+    (path: string) => {
+      if (onCopyPath) {
+        onCopyPath(path);
+      } else {
+        navigator.clipboard?.writeText(path);
+      }
+    },
+    [onCopyPath],
+  );
 
   // Path-guided descent: O(depth x siblings)
   const breadcrumbs = useMemo(() => {
@@ -671,6 +616,141 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
     }
   }, [breadcrumbs, zoomToNode]);
 
+  const openMenuForNode = useCallback(
+    (node: FileNode, parentDir: FileNode | null, x: number, y: number) => {
+      if (tooltipRef.current) tooltipRef.current.style.opacity = '0';
+      const mod = isMacPlatform() ? '⌘' : 'Ctrl+';
+      const items: ContextMenuItem[] = [];
+      const zoomTarget = node.is_dir ? node : parentDir;
+
+      if (zoomTarget && zoomTarget !== currentZoomNode) {
+        items.push({
+          id: 'zoom-in',
+          label: node.is_dir ? 'Zoom In' : 'Zoom to Folder',
+          icon: <Folder size={14} strokeWidth={1.5} />,
+          shortcut: node.is_dir ? '⏎' : undefined,
+          onSelect: () => zoomToNode(zoomTarget),
+        });
+      }
+      if (breadcrumbs.length >= 2 && node === currentZoomNode) {
+        items.push({
+          id: 'zoom-out',
+          label: 'Zoom Out',
+          icon: <ArrowUp size={14} strokeWidth={1.5} />,
+          shortcut: '⌫',
+          onSelect: navigateParent,
+        });
+      }
+      if (onOpenInSunburst) {
+        const sunburstTarget = node.is_dir ? node.path : parentDir?.path || currentZoomNode?.path;
+        if (sunburstTarget) {
+          items.push({
+            id: 'open-sunburst',
+            label: 'Open in Sunburst',
+            icon: <Disc size={14} strokeWidth={1.5} />,
+            onSelect: () => onOpenInSunburst(sunburstTarget),
+          });
+        }
+      }
+      if (product?.can_reveal_in_os) {
+        items.push({
+          id: 'reveal',
+          label: product.reveal_label,
+          icon: <ExternalLink size={14} strokeWidth={1.5} />,
+          separatorBefore: items.length > 0,
+          onSelect: () => doReveal(node.path),
+        });
+      }
+      items.push({
+        id: 'copy-path',
+        label: 'Copy Path',
+        icon: <Copy size={14} strokeWidth={1.5} />,
+        shortcut: `${mod}C`,
+        separatorBefore: !product?.can_reveal_in_os && items.length > 0,
+        onSelect: () => doCopy(node.path),
+      });
+      if (onToggleCollect && node !== rootNode) {
+        const isCollected = Boolean(collectedPaths?.has(node.path));
+        items.push({
+          id: 'collect',
+          label: isCollected ? 'Unstage from Collector' : 'Stage in Collector',
+          icon: isCollected ? <Check size={14} strokeWidth={1.75} /> : <Plus size={14} strokeWidth={1.75} />,
+          separatorBefore: true,
+          onSelect: () =>
+            onToggleCollect({
+              path: node.path,
+              name: node.name,
+              size: node.size,
+              is_dir: node.is_dir,
+            }),
+        });
+      }
+      if (onFindDuplicates) {
+        const scope = node.is_dir ? node.path : parentDir?.path || currentZoomNode?.path;
+        if (scope) {
+          items.push({
+            id: 'find-dupes',
+            label: 'Find Duplicates Here',
+            icon: <Search size={14} strokeWidth={1.5} />,
+            onSelect: () => onFindDuplicates(scope),
+          });
+        }
+      }
+
+      setContextMenu({ x, y, title: node.name, items });
+    },
+    [
+      breadcrumbs.length,
+      collectedPaths,
+      currentZoomNode,
+      doCopy,
+      doReveal,
+      navigateParent,
+      onFindDuplicates,
+      onOpenInSunburst,
+      onToggleCollect,
+      product?.can_reveal_in_os,
+      product?.reveal_label,
+      rootNode,
+      zoomToNode,
+    ],
+  );
+
+  const handleContextMenu = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    e.preventDefault();
+    const hit = hitTestClientPoint(e.clientX, e.clientY);
+    if (hit) {
+      if (hit.node.is_aggregate) {
+        const parentNode = hit.parentDir || currentZoomNode;
+        if (parentNode) {
+          openMenuForNode(parentNode, null, e.clientX, e.clientY);
+        }
+        return;
+      }
+      setSelectedRect(hit);
+      openMenuForNode(hit.node, hit.parentDir, e.clientX, e.clientY);
+      return;
+    }
+
+    // Fallback: right-click on folder header or background targets the deepest containing branch box.
+    const canvas = overlayCanvasRef.current;
+    if (canvas) {
+      const bounds = canvas.getBoundingClientRect();
+      const x = e.clientX - bounds.left;
+      const y = e.clientY - bounds.top;
+      for (let i = branchBoxes.length - 1; i >= 0; i--) {
+        const b = branchBoxes[i];
+        if (x >= b.x0 && x <= b.x0 + b.w && y >= b.y0 && y <= b.y0 + b.h) {
+          openMenuForNode(b.node, currentZoomNode, e.clientX, e.clientY);
+          return;
+        }
+      }
+    }
+    if (currentZoomNode) {
+      openMenuForNode(currentZoomNode, null, e.clientX, e.clientY);
+    }
+  };
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (contextMenu || document.querySelector('dialog[open]')) return;
@@ -685,6 +765,37 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') {
         return;
       }
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c') {
+        const sel = window.getSelection?.();
+        if (sel && sel.toString().length > 0) return;
+        const target = selectedRect && !selectedRect.node.is_aggregate ? selectedRect.node : currentZoomNode;
+        if (target) {
+          e.preventDefault();
+          doCopy(target.path);
+        }
+        return;
+      }
+      if (e.key === 'Enter' && selectedRect && !selectedRect.node.is_aggregate) {
+        const nextTarget = selectedRect.node.is_dir ? selectedRect.node : selectedRect.parentDir;
+        if (nextTarget && nextTarget !== currentZoomNode) {
+          e.preventDefault();
+          zoomToNode(nextTarget);
+        }
+        return;
+      }
+      if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+        const target = selectedRect && !selectedRect.node.is_aggregate ? selectedRect.node : currentZoomNode;
+        if (target) {
+          e.preventDefault();
+          openMenuForNode(
+            target,
+            selectedRect?.parentDir || null,
+            Math.round(window.innerWidth * 0.5),
+            Math.round(window.innerHeight * 0.45),
+          );
+        }
+        return;
+      }
       if (e.key === 'Backspace' || (e.altKey && e.key === 'ArrowUp')) {
         e.preventDefault();
         navigateParent();
@@ -695,15 +806,7 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [contextMenu, navigateParent]);
-
-  const handleCopySelected = () => {
-    if (!selectedRect) return;
-    navigator.clipboard?.writeText(selectedRect.node.path).then(() => {
-      setCopiedPath(true);
-      setTimeout(() => setCopiedPath(false), 1600);
-    });
-  };
+  }, [contextMenu, currentZoomNode, doCopy, navigateParent, openMenuForNode, selectedRect, zoomToNode]);
 
   if (!rootNode) {
     return (
@@ -877,7 +980,7 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
       </div>
 
       <div className="treemap-footer">
-        {selectedRect ? (
+        {selectedRect && !selectedRect.node.is_aggregate ? (
           <>
             <span className="treemap-footer-path">
               <strong className="mono">{selectedRect.node.path}</strong>
@@ -886,75 +989,47 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
                 {formatBytes(nodeSizeForMetric(selectedRect.node, sizeMetric))}
               </span>
             </span>
-            <div style={{ display: 'flex', gap: '6px', flexShrink: 0 }}>
-              {onToggleCollect && !selectedRect.node.is_aggregate && (
-                <button
-                  type="button"
-                  className={`dsm-btn dsm-btn-sm ${collectedPaths?.has(selectedRect.node.path) ? 'dsm-btn-primary' : ''}`}
-                  onClick={() =>
-                    onToggleCollect({
-                      path: selectedRect.node.path,
-                      name: selectedRect.node.name,
-                      size: selectedRect.node.size,
-                      is_dir: selectedRect.node.is_dir,
-                    })
-                  }
-                >
-                  {collectedPaths?.has(selectedRect.node.path) ? (
-                    <Check size={13} strokeWidth={1.75} />
-                  ) : (
-                    <Plus size={13} strokeWidth={1.75} />
-                  )}
-                  <span>{collectedPaths?.has(selectedRect.node.path) ? 'Staged' : 'Collect'}</span>
-                </button>
-              )}
-              {product?.can_reveal_in_os && !selectedRect.node.is_aggregate && (
-                <button
-                  type="button"
-                  className="dsm-btn dsm-btn-sm"
-                  onClick={() => revealPath(selectedRect.node.path).catch(() => {})}
-                >
-                  <ExternalLink size={13} strokeWidth={1.5} />
-                  <span>{product.reveal_label}</span>
-                </button>
-              )}
-              <button type="button" className="dsm-btn dsm-btn-sm" onClick={handleCopySelected}>
-                {copiedPath ? <Check size={13} strokeWidth={1.5} /> : <Copy size={13} strokeWidth={1.5} />}
-                <span>{copiedPath ? 'Copied' : 'Copy path'}</span>
+            <div className="treemap-footer-end">
+              <button
+                type="button"
+                className="row-menu-btn"
+                aria-haspopup="menu"
+                aria-label={`Actions for ${selectedRect.node.name}`}
+                title="Actions"
+                onClick={(e) => {
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  openMenuForNode(selectedRect.node, selectedRect.parentDir, rect.right - 220, rect.top - 200);
+                }}
+              >
+                <MoreHorizontal size={16} strokeWidth={1.5} aria-hidden="true" />
               </button>
-              {selectedRect.parentDir && (
-                <button
-                  type="button"
-                  className="dsm-btn dsm-btn-sm"
-                  onClick={() => zoomToNode(selectedRect.parentDir)}
-                >
-                  <Folder size={13} strokeWidth={1.5} />
-                  <span>Zoom to folder</span>
-                </button>
-              )}
-              {onFindDuplicates && !selectedRect.node.is_aggregate && (
-                <button
-                  type="button"
-                  className="dsm-btn dsm-btn-sm"
-                  onClick={() => {
-                    const scope = selectedRect.node.is_dir
-                      ? selectedRect.node.path
-                      : selectedRect.parentDir?.path || currentZoomNode?.path;
-                    if (scope) onFindDuplicates(scope);
-                  }}
-                >
-                  <Search size={13} strokeWidth={1.5} />
-                  <span>Find duplicates here</span>
-                </button>
-              )}
             </div>
           </>
         ) : (
-          <span className="treemap-footer-path">
-            <span className="mono">{currentZoomNode?.path}</span>
-            {' · '}
-            <span className="tabular">{rects.length.toLocaleString()} tiles</span>
-          </span>
+          <>
+            <span className="treemap-footer-path">
+              <span className="mono">{currentZoomNode?.path}</span>
+              {' · '}
+              <span className="tabular">{rects.length.toLocaleString()} tiles</span>
+            </span>
+            {currentZoomNode && (
+              <div className="treemap-footer-end">
+                <button
+                  type="button"
+                  className="row-menu-btn"
+                  aria-haspopup="menu"
+                  aria-label={`Actions for ${currentZoomNode.name}`}
+                  title="Folder actions"
+                  onClick={(e) => {
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    openMenuForNode(currentZoomNode, null, rect.right - 220, rect.top - 200);
+                  }}
+                >
+                  <MoreHorizontal size={16} strokeWidth={1.5} aria-hidden="true" />
+                </button>
+              </div>
+            )}
+          </>
         )}
       </div>
 

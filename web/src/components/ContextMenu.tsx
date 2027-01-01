@@ -5,6 +5,7 @@ export interface ContextMenuItem {
   id: string;
   label: string;
   icon?: React.ReactNode;
+  shortcut?: string;
   disabled?: boolean;
   danger?: boolean;
   separatorBefore?: boolean;
@@ -23,6 +24,15 @@ interface ContextMenuProps {
   onClose: () => void;
 }
 
+export function isMacPlatform(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+}
+
+const SUPPORTS_POPOVER =
+  typeof HTMLElement !== 'undefined' &&
+  Object.prototype.hasOwnProperty.call(HTMLElement.prototype, 'popover');
+
 export const ContextMenu: React.FC<ContextMenuProps> = ({ menu, onClose }) => {
   const menuRef = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
@@ -30,12 +40,33 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ menu, onClose }) => {
   useLayoutEffect(() => {
     if (!menu) return;
     const el = menuRef.current;
+    if (el && SUPPORTS_POPOVER) {
+      try {
+        if (!el.matches(':popover-open')) {
+          el.showPopover();
+        }
+      } catch {
+        // Fallback to standard fixed z-index stacking if Top Layer invocation is blocked.
+      }
+    }
     const pad = 8;
-    const width = el?.offsetWidth || 210;
+    const width = el?.offsetWidth || 224;
     const height = el?.offsetHeight || 220;
     const left = Math.max(pad, Math.min(window.innerWidth - width - pad, menu.x));
     const top = Math.max(pad, Math.min(window.innerHeight - height - pad, menu.y));
     setPos({ left, top });
+
+    return () => {
+      if (el && SUPPORTS_POPOVER) {
+        try {
+          if (el.matches(':popover-open')) {
+            el.hidePopover();
+          }
+        } catch {
+          // Ignore already-closed popover.
+        }
+      }
+    };
   }, [menu]);
 
   useEffect(() => {
@@ -99,17 +130,22 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ menu, onClose }) => {
       window.removeEventListener('resize', onResize);
       window.removeEventListener('blur', onBlur);
       window.removeEventListener('keydown', onKeyDown, true);
-      previousFocus?.focus?.();
+      if (previousFocus && document.contains(previousFocus)) {
+        previousFocus.focus();
+      }
     };
   }, [menu, onClose]);
 
   if (!menu || menu.items.length === 0) return null;
 
+  const popoverProps = SUPPORTS_POPOVER ? ({ popover: 'manual' } as Record<string, string>) : {};
+
   return createPortal(
     <div
       ref={menuRef}
+      {...popoverProps}
       role="menu"
-      aria-label={menu.title || 'Item actions'}
+      aria-label={menu.title || 'Actions'}
       className="ctx-menu"
       style={{ left: `${pos.left}px`, top: `${pos.top}px` }}
       onContextMenu={(e) => e.preventDefault()}
@@ -137,7 +173,12 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ menu, onClose }) => {
                 {item.icon}
               </span>
             )}
-            <span>{item.label}</span>
+            <span className="ctx-menu-label">{item.label}</span>
+            {item.shortcut && (
+              <span className="ctx-menu-shortcut" aria-hidden="true">
+                {item.shortcut}
+              </span>
+            )}
           </button>
         </React.Fragment>
       ))}

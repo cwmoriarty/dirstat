@@ -1,75 +1,184 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
-  LayoutGrid,
+  ChevronDown,
+  Copy,
   Disc,
-  Grid2x2,
+  FileText,
+  Folder,
   FolderOpen,
   FolderTree,
-  FileText,
-  Copy,
-  Tag,
+  Grid2x2,
+  HardDrive,
   History,
-  Settings,
-  Sun,
+  LayoutGrid,
   Moon,
   Play,
+  Settings,
   Square,
+  Sun,
+  Tag,
   type LucideIcon,
 } from 'lucide-react';
-import { ProductProfile, ViewTab, VolumeInfo, ScanProgress } from '../types';
+import { ProductProfile, ScanProgress, ViewTab, VolumeInfo } from '../types';
 import { browseFolderNative, findMatchingVolume, formatBytes, formatDuration } from '../api/client';
+import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './ContextMenu';
 
-interface NavigationProps {
+interface SidebarProps {
   product: ProductProfile;
   currentTab: ViewTab;
   onTabChange: (tab: ViewTab) => void;
   volumes: VolumeInfo[];
   selectedPath: string;
-  onPathChange: (path: string) => void;
-  onStartScan: () => void;
-  onCancelScan: () => void;
-  onError?: (msg: string) => void;
-  progress: ScanProgress;
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
 }
 
-export const Navigation: React.FC<NavigationProps> = ({
+const ANALYZE_TABS: { id: ViewTab; label: string; Icon: LucideIcon }[] = [
+  { id: 'overview', label: 'Overview', Icon: LayoutGrid },
+  { id: 'sunburst', label: 'Sunburst', Icon: Disc },
+  { id: 'treemap', label: 'Treemap', Icon: Grid2x2 },
+  { id: 'directories', label: 'Directories', Icon: FolderTree },
+  { id: 'files', label: 'Files', Icon: FileText },
+  { id: 'filetypes', label: 'File types', Icon: Tag },
+];
+
+const MAINTAIN_TABS: { id: ViewTab; label: string; Icon: LucideIcon }[] = [
+  { id: 'duplicates', label: 'Duplicates', Icon: Copy },
+  { id: 'history', label: 'History', Icon: History },
+];
+
+export const Sidebar: React.FC<SidebarProps> = ({
   product,
   currentTab,
   onTabChange,
   volumes,
   selectedPath,
+  theme,
+  onToggleTheme,
+}) => {
+  const activeVol = findMatchingVolume(volumes, selectedPath) || volumes[0];
+
+  return (
+    <aside className="app-sidebar" aria-label="Sidebar">
+      <div className="sidebar-brand">
+        <svg className="dsm-brand-mark" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <rect x="1" y="1" width="10" height="11" rx="2" fill="currentColor" opacity="0.9" />
+          <rect x="13" y="1" width="6" height="6" rx="1.5" fill="var(--accent)" />
+          <rect x="13" y="9" width="6" height="10" rx="1.5" fill="currentColor" opacity="0.45" />
+          <rect x="1" y="14" width="10" height="5" rx="1.5" fill="currentColor" opacity="0.25" />
+        </svg>
+        <span>{product.name}</span>
+      </div>
+
+      <nav className="sidebar-nav" aria-label="Views">
+        <div className="sidebar-group-label">Analyze</div>
+        {ANALYZE_TABS.map(({ id, label, Icon }) => (
+          <button
+            key={id}
+            type="button"
+            className={`sidebar-nav-btn ${currentTab === id ? 'active' : ''}`}
+            aria-current={currentTab === id ? 'page' : undefined}
+            onClick={() => onTabChange(id)}
+            title={label}
+          >
+            <Icon size={16} strokeWidth={1.5} aria-hidden="true" />
+            <span>{label}</span>
+          </button>
+        ))}
+
+        <div className="sidebar-group-label">Maintain</div>
+        {MAINTAIN_TABS.map(({ id, label, Icon }) => (
+          <button
+            key={id}
+            type="button"
+            className={`sidebar-nav-btn ${currentTab === id ? 'active' : ''}`}
+            aria-current={currentTab === id ? 'page' : undefined}
+            onClick={() => onTabChange(id)}
+            title={label}
+          >
+            <Icon size={16} strokeWidth={1.5} aria-hidden="true" />
+            <span>{label}</span>
+          </button>
+        ))}
+      </nav>
+
+      <div className="sidebar-footer">
+        {activeVol && activeVol.total_bytes > 0 && (
+          <div className="sidebar-vol-box" title={`${activeVol.mount_path} (${activeVol.filesystem_type})`}>
+            <div className="sidebar-vol-head">
+              <span className="sidebar-vol-name">{activeVol.name}</span>
+              <span className="sidebar-vol-pct tabular mono">{activeVol.percent_used.toFixed(0)}%</span>
+            </div>
+            <div className="vol-cap-track">
+              <div
+                className={`vol-cap-fill ${
+                  activeVol.percent_used > 90 ? 'danger' : activeVol.percent_used > 75 ? 'warn' : ''
+                }`}
+                style={{ width: `${Math.min(100, activeVol.percent_used)}%` }}
+              />
+            </div>
+            <div className="sidebar-vol-meta tabular mono">
+              {formatBytes(activeVol.free_bytes)} free of {formatBytes(activeVol.total_bytes)}
+            </div>
+          </div>
+        )}
+
+        <div className="sidebar-footer-row">
+          <button
+            type="button"
+            className={`sidebar-nav-btn ${currentTab === 'settings' ? 'active' : ''}`}
+            aria-current={currentTab === 'settings' ? 'page' : undefined}
+            onClick={() => onTabChange('settings')}
+            title="Settings"
+          >
+            <Settings size={16} strokeWidth={1.5} aria-hidden="true" />
+            <span>Settings</span>
+          </button>
+          <button
+            type="button"
+            className="icon-square-btn"
+            onClick={onToggleTheme}
+            aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+            title={theme === 'dark' ? 'Light theme' : 'Dark theme'}
+          >
+            {theme === 'dark' ? (
+              <Sun size={16} strokeWidth={1.5} aria-hidden="true" />
+            ) : (
+              <Moon size={16} strokeWidth={1.5} aria-hidden="true" />
+            )}
+          </button>
+        </div>
+      </div>
+    </aside>
+  );
+};
+
+interface TopBarProps {
+  product: ProductProfile;
+  volumes: VolumeInfo[];
+  selectedPath: string;
+  onPathChange: (path: string) => void;
+  onScanPath: (path: string) => void;
+  onStartScan: () => void;
+  onCancelScan: () => void;
+  onError?: (msg: string) => void;
+  progress: ScanProgress;
+}
+
+export const TopBar: React.FC<TopBarProps> = ({
+  product,
+  volumes,
+  selectedPath,
   onPathChange,
+  onScanPath,
   onStartScan,
   onCancelScan,
   onError,
   progress,
-  theme,
-  onToggleTheme,
 }) => {
+  const [targetMenu, setTargetMenu] = useState<ContextMenuState | null>(null);
   const activeVol = findMatchingVolume(volumes, selectedPath);
-  const allOptions = volumes.flatMap((v) => [
-    v.mount_path,
-    ...(v.shares ? v.shares.map((s) => s.path) : []),
-  ]);
-  const isCustomPath = Boolean(selectedPath) && !allOptions.includes(selectedPath);
-  const selectValue = selectedPath || activeVol?.mount_path || '';
 
-  const tabs: { id: ViewTab; label: string; Icon: LucideIcon }[] = [
-    { id: 'overview', label: 'Overview', Icon: LayoutGrid },
-    { id: 'sunburst', label: 'Sunburst', Icon: Disc },
-    { id: 'treemap', label: 'Treemap', Icon: Grid2x2 },
-    { id: 'directories', label: 'Directories', Icon: FolderTree },
-    { id: 'files', label: 'Files', Icon: FileText },
-    { id: 'duplicates', label: 'Duplicates', Icon: Copy },
-    { id: 'filetypes', label: 'File types', Icon: Tag },
-    { id: 'history', label: 'History', Icon: History },
-    { id: 'settings', label: 'Settings', Icon: Settings },
-  ];
-
-  // Progress estimate from the previous scan of this path (or volume usage at a mount root).
-  // Byte rate drives the ETA; it is shown only once it has settled for a few seconds.
   const estimate = (() => {
     const total = progress.estimated_bytes || 0;
     if (!progress.active || total <= 0) return null;
@@ -103,87 +212,72 @@ export const Navigation: React.FC<NavigationProps> = ({
     }
   };
 
+  const openTargetPicker = (e: React.MouseEvent<HTMLButtonElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const items: ContextMenuItem[] = [];
+    volumes.forEach((v, idx) => {
+      items.push({
+        id: `vol-${v.mount_path}`,
+        label: v.name,
+        shortcut: v.total_bytes > 0 ? formatBytes(v.free_bytes) + ' free' : undefined,
+        icon: <HardDrive size={14} strokeWidth={1.5} />,
+        separatorBefore: idx > 0,
+        onSelect: () => onScanPath(v.mount_path),
+      });
+      if (v.shares) {
+        v.shares.slice(0, 6).forEach((s) => {
+          items.push({
+            id: `share-${s.path}`,
+            label: s.name,
+            icon: <Folder size={14} strokeWidth={1.5} />,
+            onSelect: () => onScanPath(s.path),
+          });
+        });
+      }
+    });
+    if (product.can_reveal_in_os) {
+      items.push({
+        id: 'browse-folder',
+        label: 'Choose folder…',
+        icon: <FolderOpen size={14} strokeWidth={1.5} />,
+        separatorBefore: items.length > 0,
+        onSelect: () => {
+          void handleBrowse();
+        },
+      });
+    }
+    setTargetMenu({
+      x: rect.left,
+      y: rect.bottom + 4,
+      title: 'Locations',
+      items,
+    });
+  };
+
+  const triggerLabel = activeVol ? activeVol.name : 'Locations';
+
   return (
     <header className="app-header">
-      <div className="dsm-bar">
-        <div className="dsm-brand">
-          <svg
-            className="dsm-brand-mark"
-            viewBox="0 0 20 20"
-            fill="none"
-            aria-hidden="true"
-          >
-            <rect x="1" y="1" width="10" height="11" rx="2" fill="currentColor" opacity="0.9" />
-            <rect x="13" y="1" width="6" height="6" rx="1.5" fill="var(--accent)" />
-            <rect x="13" y="9" width="6" height="10" rx="1.5" fill="currentColor" opacity="0.45" />
-            <rect x="1" y="14" width="10" height="5" rx="1.5" fill="currentColor" opacity="0.25" />
-          </svg>
-          <span>{product.name}</span>
-        </div>
-
-        {activeVol && activeVol.total_bytes > 0 && (
-          <div className="vol-capacity-box" title={`${activeVol.mount_path} (${activeVol.filesystem_type})`}>
-            <div className="vol-cap-label">
-              <span>{activeVol.name}</span>
-              <span className="tabular mono">
-                {formatBytes(activeVol.used_bytes)} / {formatBytes(activeVol.total_bytes)} ({activeVol.percent_used.toFixed(1)}%)
-              </span>
-            </div>
-            <div className="vol-cap-track">
-              <div
-                className={`vol-cap-fill ${
-                  activeVol.percent_used > 90 ? 'danger' : activeVol.percent_used > 75 ? 'warn' : ''
-                }`}
-                style={{ width: `${Math.min(100, activeVol.percent_used)}%` }}
-              />
-            </div>
-          </div>
-        )}
-
-        <div className="header-actions">
+      <div className="workspace-topbar">
+        <div className="target-combobox">
           <button
             type="button"
-            className="dsm-btn dsm-btn-sm"
-            onClick={onToggleTheme}
-            aria-label="Toggle color theme"
+            className="target-vol-trigger"
+            onClick={openTargetPicker}
+            aria-haspopup="menu"
+            aria-expanded={Boolean(targetMenu)}
+            title="Select a volume or folder"
           >
-            {theme === 'dark' ? <Sun size={16} strokeWidth={1.5} /> : <Moon size={16} strokeWidth={1.5} />}
-            <span>{theme === 'dark' ? 'Light' : 'Dark'}</span>
+            <HardDrive size={14} strokeWidth={1.5} aria-hidden="true" />
+            <span className="target-vol-label">{triggerLabel}</span>
+            <ChevronDown size={13} strokeWidth={1.6} aria-hidden="true" />
           </button>
-        </div>
-      </div>
-
-      <div className="app-toolbar">
-        <div className="toolbar-scan-group">
-          <label htmlFor="volume-select" className="tb-label">Target</label>
-          <select
-            id="volume-select"
-            className="dsm-select"
-            value={selectValue}
-            onChange={(e) => onPathChange(e.target.value)}
-          >
-            {isCustomPath && (
-              <option value={selectedPath}>Custom: {selectedPath}</option>
-            )}
-            {volumes.map((v) => (
-              <React.Fragment key={v.mount_path}>
-                <option value={v.mount_path}>
-                  {v.name} ({v.mount_path}){v.filesystem_type && v.filesystem_type !== 'unknown' ? ` · ${v.filesystem_type}` : ''}
-                </option>
-                {v.shares && v.shares.map((s) => (
-                  <option key={s.path} value={s.path}>
-                    {'  '}{s.name}
-                  </option>
-                ))}
-              </React.Fragment>
-            ))}
-          </select>
 
           <input
             id="scan-path-input"
             name="scan_path"
             type="text"
-            className="dsm-input path-input"
+            className="target-path-input"
             value={selectedPath}
             onChange={(e) => onPathChange(e.target.value)}
             onKeyDown={handleKeyDown}
@@ -198,56 +292,39 @@ export const Navigation: React.FC<NavigationProps> = ({
             }
             aria-label="Target directory path"
           />
+        </div>
 
+        <div className="topbar-actions">
           {product.can_reveal_in_os && (
             <button
               type="button"
               className="dsm-btn"
               onClick={handleBrowse}
               disabled={progress.active}
-              title="Choose a folder using the native file picker"
+              title="Choose a folder"
             >
-              <FolderOpen size={14} strokeWidth={1.6} />
+              <FolderOpen size={15} strokeWidth={1.5} aria-hidden="true" />
               <span>Browse</span>
             </button>
           )}
 
-          <button
-            type="button"
-            className="dsm-btn dsm-btn-primary"
-            onClick={onStartScan}
-            disabled={progress.active || !selectedPath.trim()}
-          >
-            <Play size={14} strokeWidth={1.75} />
-            <span>Scan</span>
-          </button>
-
-          {progress.active && (
+          {progress.active ? (
+            <button type="button" className="dsm-btn dsm-btn-danger" onClick={onCancelScan}>
+              <Square size={14} strokeWidth={1.75} aria-hidden="true" />
+              <span>Stop</span>
+            </button>
+          ) : (
             <button
               type="button"
-              className="dsm-btn dsm-btn-danger"
-              onClick={onCancelScan}
+              className="dsm-btn dsm-btn-primary"
+              onClick={onStartScan}
+              disabled={!selectedPath.trim()}
             >
-              <Square size={14} strokeWidth={1.75} />
-              <span>Stop</span>
+              <Play size={14} strokeWidth={1.75} aria-hidden="true" />
+              <span>Scan</span>
             </button>
           )}
         </div>
-
-        <nav className="tab-nav" aria-label="Views">
-          {tabs.map(({ id, label, Icon }) => (
-            <button
-              key={id}
-              type="button"
-              className={`tab-btn ${currentTab === id ? 'active' : ''}`}
-              aria-current={currentTab === id ? 'page' : undefined}
-              onClick={() => onTabChange(id)}
-            >
-              <Icon size={16} strokeWidth={1.5} />
-              <span>{label}</span>
-            </button>
-          ))}
-        </nav>
       </div>
 
       {progress.active && (
@@ -258,13 +335,19 @@ export const Navigation: React.FC<NavigationProps> = ({
               {estimate ? (
                 <span>
                   <strong>{estimate.pct.toFixed(0)}%</strong>
-                  {estimate.eta ? <span className="text-muted"> · about {estimate.eta} left</span> : null}
+                  {estimate.eta ? <span className="text-muted"> · {estimate.eta} left</span> : null}
                 </span>
               ) : null}
-              <span>Files: <strong>{progress.scanned_files.toLocaleString()}</strong></span>
-              <span>Size: <strong>{formatBytes(progress.scanned_bytes)}</strong></span>
-              <span>Rate: <strong>{Math.round(progress.scan_rate).toLocaleString()} files/s</strong></span>
-              <span>Elapsed: <strong>{formatDuration(progress.elapsed_seconds)}</strong></span>
+              <span>
+                <strong>{progress.scanned_files.toLocaleString()}</strong> files
+              </span>
+              <span>
+                <strong>{formatBytes(progress.scanned_bytes)}</strong>
+              </span>
+              <span className="text-muted">
+                {Math.round(progress.scan_rate).toLocaleString()} files/s
+              </span>
+              <span className="text-muted">{formatDuration(progress.elapsed_seconds)}</span>
             </div>
             <div className="scan-progress-path" title={progress.current_path}>
               {progress.current_path}
@@ -272,11 +355,16 @@ export const Navigation: React.FC<NavigationProps> = ({
           </div>
           {estimate && (
             <div className="scan-progress-track" aria-hidden="true">
-              <div className="scan-progress-fill" style={{ transform: `scaleX(${estimate.pct / 100})` }} />
+              <div
+                className="scan-progress-fill"
+                style={{ transform: `scaleX(${estimate.pct / 100})` }}
+              />
             </div>
           )}
         </div>
       )}
+
+      <ContextMenu menu={targetMenu} onClose={() => setTargetMenu(null)} />
     </header>
   );
 };

@@ -1,14 +1,16 @@
 import React, { useState, useMemo } from 'react';
-import { ArrowDown, ArrowUp, Tag } from 'lucide-react';
+import { ArrowDown, ArrowUp, Copy, FileText, Tag } from 'lucide-react';
 import { ExtensionStat, FileNode } from '../types';
 import { formatBytes, getExtensionColor } from '../api/client';
 import { computeExtensionsFromNode } from '../utils/treeOps';
+import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './ContextMenu';
 
 interface FileTypesProps {
   extensions: ExtensionStat[];
   activeFolderNode?: FileNode | null;
   rootPath?: string;
   onSelectExtension?: (ext: string) => void;
+  onCopyText?: (text: string) => void;
 }
 
 type SortKey = 'ext' | 'size' | 'allocated' | 'count';
@@ -18,11 +20,13 @@ export const FileTypes: React.FC<FileTypesProps> = ({
   activeFolderNode,
   rootPath,
   onSelectExtension,
+  onCopyText,
 }) => {
   const [filterText, setFilterText] = useState('');
   const [sortBy, setSortBy] = useState<SortKey>('size');
   const [sortAsc, setSortAsc] = useState(false);
   const [scope, setScope] = useState<'all' | 'folder'>('all');
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
 
   const canScopeFolder = Boolean(
     activeFolderNode && activeFolderNode.is_dir && activeFolderNode.path !== rootPath,
@@ -160,6 +164,28 @@ export const FileTypes: React.FC<FileTypesProps> = ({
                 key={ext.ext}
                 className={onSelectExtension ? 'clickable-row' : undefined}
                 onClick={() => onSelectExtension?.(ext.ext)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  const items: ContextMenuItem[] = [];
+                  if (onSelectExtension) {
+                    items.push({
+                      id: 'show-files',
+                      label: `Show ${ext.ext} files`,
+                      icon: <FileText size={14} strokeWidth={1.5} />,
+                      onSelect: () => onSelectExtension(ext.ext),
+                    });
+                  }
+                  items.push({
+                    id: 'copy-ext',
+                    label: 'Copy extension',
+                    icon: <Copy size={14} strokeWidth={1.5} />,
+                    onSelect: () => {
+                      if (onCopyText) onCopyText(ext.ext);
+                      else navigator.clipboard?.writeText(ext.ext);
+                    },
+                  });
+                  setContextMenu({ x: e.clientX, y: e.clientY, title: ext.ext, items });
+                }}
                 title={onSelectExtension ? `View all ${ext.ext} files` : undefined}
               >
                 <td>
@@ -190,6 +216,7 @@ export const FileTypes: React.FC<FileTypesProps> = ({
           </tbody>
         </table>
       </div>
+      <ContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
     </div>
   );
 };

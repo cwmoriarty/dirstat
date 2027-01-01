@@ -19,6 +19,7 @@ import {
   fetchVolumes,
   fetchSettings,
   formatBytes,
+  revealPath,
   saveSettings,
   startScan,
   cancelScan,
@@ -34,7 +35,7 @@ import {
   prunePathsFromSnapshot,
   toggleCollectedItem,
 } from './utils/treeOps';
-import { Navigation } from './components/Navigation';
+import { Sidebar, TopBar } from './components/Navigation';
 import { Overview } from './components/Overview';
 import { SunburstView } from './components/SunburstView';
 import { TreemapView } from './components/TreemapView';
@@ -89,8 +90,8 @@ const TAB_ORDER: ViewTab[] = [
   'treemap',
   'directories',
   'files',
-  'duplicates',
   'filetypes',
+  'duplicates',
   'history',
   'settings',
 ];
@@ -108,6 +109,22 @@ const IDLE_PROGRESS: ScanProgress = {
 
 type AuthState = 'checking' | 'locked' | 'ready';
 
+interface ToastNotice {
+  id: number;
+  message: string;
+}
+
+function announceNotification(message: string) {
+  const doc = document as Document & { ariaNotify?: (msg: string) => void };
+  if (typeof doc.ariaNotify === 'function') {
+    try {
+      doc.ariaNotify(message);
+    } catch {
+      // Fallback live region still announces the message.
+    }
+  }
+}
+
 export const App: React.FC = () => {
   const [authState, setAuthState] = useState<AuthState>('checking');
   const [authEnabled, setAuthEnabled] = useState(false);
@@ -120,6 +137,10 @@ export const App: React.FC = () => {
   const [snapshot, setSnapshot] = useState<ScanSnapshot | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [collectorNotice, setCollectorNotice] = useState<string | null>(null);
+  const [toast, setToast] = useState<ToastNotice | null>(null);
+  const toastFocusedRef = useRef(false);
+  const toastTimerRef = useRef<number | null>(null);
+  const toastIdRef = useRef(0);
   const [collectedItems, setCollectedItems] = useState<CollectedItem[]>([]);
   const [sizeMetric, setSizeMetric] = useState<SizeMetric>('logical');
 
@@ -153,6 +174,77 @@ export const App: React.FC = () => {
   const [progress, setProgress] = useState<ScanProgress>(IDLE_PROGRESS);
   const wasActiveRef = useRef(false);
   const loadedSnapshotIdRef = useRef<string | undefined>(undefined);
+
+  const scheduleToastDismiss = useCallback((id: number) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      if (toastFocusedRef.current) return;
+      setToast((prev) => (prev && prev.id === id ? null : prev));
+    }, 2600);
+  }, []);
+
+  const showToast = useCallback(
+    (message: string) => {
+      if (document.querySelector('dialog[open]')) return;
+      toastIdRef.current += 1;
+      const id = toastIdRef.current;
+      setToast({ id, message });
+      announceNotification(message);
+      scheduleToastDismiss(id);
+    },
+    [scheduleToastDismiss],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyPath = useCallback(
+    async (path: string) => {
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(path);
+        } else {
+          const ta = document.createElement('textarea');
+          ta.value = path;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          ta.remove();
+        }
+        showToast('Copied path');
+      } catch {
+        setErrorMsg('Could not copy path to clipboard');
+      }
+    },
+    [showToast],
+  );
+
+  const handleRevealPath = useCallback(
+    async (path: string) => {
+      setErrorMsg(null);
+      if (!product.can_reveal_in_os) {
+        await handleCopyPath(path);
+        return;
+      }
+      try {
+        await revealPath(path);
+        showToast(product.reveal_label);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : `${product.reveal_label} failed`;
+        setErrorMsg(`${product.reveal_label} failed: ${msg}`);
+      }
+    },
+    [handleCopyPath, product.can_reveal_in_os, product.reveal_label, showToast],
+  );
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', settings.theme);
@@ -312,7 +404,8 @@ export const App: React.FC = () => {
       }
       if (p.error) setErrorMsg(p.error);
       const isNewCompletion =
-        p.has_result && (wasActiveRef.current || (p.snapshot_id && p.snapshot_id !== loadedSnapshotIdRef.current));
+        p.has_result &&
+        (wasActiveRef.current || (p.snapshot_id && p.snapshot_id !== loadedSnapshotIdRef.current));
       const finishedScan = wasActiveRef.current;
       wasActiveRef.current = false;
       if (finishedScan) refreshVolumes();
@@ -324,7 +417,9 @@ export const App: React.FC = () => {
             setTreemapFocusPath(null);
             setSnapshot(snap);
           })
-          .catch((err: unknown) => setErrorMsg(err instanceof Error ? err.message : 'Failed loading scan result'));
+          .catch((err: unknown) =>
+            setErrorMsg(err instanceof Error ? err.message : 'Failed loading scan result'),
+          );
       }
     });
 
@@ -356,8 +451,6 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  // Side effects stay out of the state updater (it may run twice); the ref keeps rapid
-  // successive patches from overwriting each other.
   const handleUpdateSettings = useCallback((patch: Partial<AppSettings>) => {
     const next = { ...settingsRef.current, ...patch };
     settingsRef.current = next;
@@ -438,7 +531,7 @@ export const App: React.FC = () => {
       setSnapshot((prev) => prunePathsFromSnapshot(prev, removedPaths));
       const verb = action === 'trash' ? `Moved to ${product.trash_label}` : 'Deleted';
       setCollectorNotice(
-        `${verb}: ${removedPaths.length} ${removedPaths.length === 1 ? 'item' : 'items'} (${formatBytes(freedBytes)}).`,
+        `${verb}: ${removedPaths.length} ${removedPaths.length === 1 ? 'item' : 'items'} (${formatBytes(freedBytes)})`,
       );
       refreshVolumes();
     },
@@ -464,6 +557,20 @@ export const App: React.FC = () => {
     setAuthState('locked');
   }, []);
 
+  // Suppress WebView's raw "Reload" context menu outside text inputs and active selections.
+  const handleRootContextMenu = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.defaultPrevented) return;
+    const target = e.target as HTMLElement | null;
+    if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+      return;
+    }
+    const sel = window.getSelection?.();
+    if (sel && sel.toString().trim().length > 0) {
+      return;
+    }
+    e.preventDefault();
+  }, []);
+
   if (authState === 'checking') {
     return <div className="dsm-app" />;
   }
@@ -472,186 +579,218 @@ export const App: React.FC = () => {
   }
 
   return (
-    <div className={`dsm-app ${collectedItems.length > 0 ? 'has-collector-tray' : ''}`}>
-      <Navigation
+    <div
+      className={`dsm-app ${collectedItems.length > 0 ? 'has-collector-tray' : ''}`}
+      onContextMenu={handleRootContextMenu}
+    >
+      <Sidebar
         product={product}
         currentTab={currentTab}
         onTabChange={setCurrentTab}
         volumes={volumes}
         selectedPath={selectedPath}
-        onPathChange={setSelectedPath}
-        onStartScan={() => runScan(selectedPath)}
-        onCancelScan={handleCancelScan}
-        onError={setErrorMsg}
-        progress={progress}
         theme={settings.theme}
-        onToggleTheme={() => handleUpdateSettings({ theme: settings.theme === 'dark' ? 'light' : 'dark' })}
+        onToggleTheme={() =>
+          handleUpdateSettings({ theme: settings.theme === 'dark' ? 'light' : 'dark' })
+        }
       />
 
-      {errorMsg && (
-        <div className="app-banner app-banner-error" role="alert">
-          <span>{errorMsg}</span>
-          <button type="button" className="dsm-btn dsm-btn-sm" onClick={() => setErrorMsg(null)} aria-label="Dismiss error">
-            <X size={14} strokeWidth={1.5} />
-          </button>
-        </div>
-      )}
+      <div className="app-workspace">
+        <TopBar
+          product={product}
+          volumes={volumes}
+          selectedPath={selectedPath}
+          onPathChange={setSelectedPath}
+          onScanPath={handleScanPath}
+          onStartScan={() => runScan(selectedPath)}
+          onCancelScan={handleCancelScan}
+          onError={setErrorMsg}
+          progress={progress}
+        />
 
-      {collectorNotice && (
-        <div className="app-banner app-banner-ok" role="status">
-          <span>{collectorNotice}</span>
-          <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
-            {snapshot?.root_path && !progress.active && (
-              <button
-                type="button"
-                className="dsm-btn dsm-btn-sm dsm-btn-primary"
-                onClick={() => {
-                  setCollectorNotice(null);
-                  runScan(snapshot.root_path);
-                }}
-              >
-                Rescan
-              </button>
-            )}
+        {errorMsg && (
+          <div className="app-banner app-banner-error" role="alert">
+            <span>{errorMsg}</span>
             <button
               type="button"
               className="dsm-btn dsm-btn-sm"
-              onClick={() => setCollectorNotice(null)}
-              aria-label="Dismiss notice"
+              onClick={() => setErrorMsg(null)}
+              aria-label="Dismiss error"
             >
               <X size={14} strokeWidth={1.5} />
             </button>
           </div>
-        </div>
-      )}
-
-      <main className="app-main-content">
-        {currentTab === 'overview' && (
-          <Overview
-            product={product}
-            snapshot={snapshot}
-            volumes={volumes}
-            selectedPath={selectedPath}
-            onNavigateTab={setCurrentTab}
-            onInspectExtension={handleInspectExtension}
-            onInspectDirectoriesFilter={handleInspectDirectoriesFilter}
-            onScanPath={handleScanPath}
-            onCancelScan={handleCancelScan}
-            onStageItems={handleStageItems}
-            onError={setErrorMsg}
-            scanActive={progress.active}
-            progress={progress}
-          />
         )}
 
-        {currentTab === 'sunburst' && (
-          <SunburstView
-            rootNode={snapshot?.root || null}
-            product={product}
-            theme={settings.theme}
-            focusPath={sunburstFocusPath}
-            sizeMetric={sizeMetric}
-            onSizeMetricChange={setSizeMetric}
-            collectedPaths={collectedPaths}
-            onToggleCollect={handleToggleCollect}
-            onOpenInTreemap={handleOpenInTreemap}
-            onFindDuplicates={handleFindDuplicatesAt}
-            onActiveFolderChange={setActiveFolderPath}
-            onExpandTruncated={handleExpandTruncated}
-            hydratingPaths={hydratingPaths}
-          />
+        {collectorNotice && (
+          <div className="app-banner app-banner-ok" role="status">
+            <span>{collectorNotice}</span>
+            <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+              {snapshot?.root_path && !progress.active && (
+                <button
+                  type="button"
+                  className="dsm-btn dsm-btn-sm dsm-btn-primary"
+                  onClick={() => {
+                    setCollectorNotice(null);
+                    runScan(snapshot.root_path);
+                  }}
+                >
+                  Rescan
+                </button>
+              )}
+              <button
+                type="button"
+                className="dsm-btn dsm-btn-sm"
+                onClick={() => setCollectorNotice(null)}
+                aria-label="Dismiss notice"
+              >
+                <X size={14} strokeWidth={1.5} />
+              </button>
+            </div>
+          </div>
         )}
 
-        {currentTab === 'treemap' && (
-          <TreemapView
-            rootNode={snapshot?.root || null}
-            product={product}
-            focusPath={treemapFocusPath}
-            shadingMode={settings.treemap_shading}
-            colorBy={settings.treemap_color_by}
-            minRectSize={settings.min_rect_size}
-            sizeMetric={sizeMetric}
-            onSizeMetricChange={setSizeMetric}
-            onShadingChange={(mode) => handleUpdateSettings({ treemap_shading: mode })}
-            onColorByChange={(mode) => handleUpdateSettings({ treemap_color_by: mode })}
-            onOpenInSunburst={handleOpenInSunburst}
-            onFindDuplicates={handleFindDuplicatesAt}
-            onActiveFolderChange={setActiveFolderPath}
-            onExpandTruncated={handleExpandTruncated}
-            hydratingPaths={hydratingPaths}
-            collectedPaths={collectedPaths}
-            onToggleCollect={handleToggleCollect}
-          />
-        )}
+        <main className="app-main-content">
+          {currentTab === 'overview' && (
+            <Overview
+              product={product}
+              snapshot={snapshot}
+              volumes={volumes}
+              selectedPath={selectedPath}
+              onNavigateTab={setCurrentTab}
+              onInspectExtension={handleInspectExtension}
+              onInspectDirectoriesFilter={handleInspectDirectoriesFilter}
+              onScanPath={handleScanPath}
+              onCancelScan={handleCancelScan}
+              onStageItems={handleStageItems}
+              onRevealPath={handleRevealPath}
+              onCopyPath={handleCopyPath}
+              onError={setErrorMsg}
+              scanActive={progress.active}
+              progress={progress}
+            />
+          )}
 
-        {currentTab === 'directories' && (
-          <DirectoryTree
-            rootNode={snapshot?.root || null}
-            snapshotId={snapshot?.id}
-            product={product}
-            initialFilter={dirFilter}
-            onOpenInSunburst={handleOpenInSunburst}
-            onOpenInTreemap={handleOpenInTreemap}
-            onFindDuplicates={handleFindDuplicatesAt}
-            onExpandTruncated={handleExpandTruncated}
-            hydratingPaths={hydratingPaths}
-            collectedPaths={collectedPaths}
-            onToggleCollect={handleToggleCollect}
-          />
-        )}
+          {currentTab === 'sunburst' && (
+            <SunburstView
+              rootNode={snapshot?.root || null}
+              product={product}
+              theme={settings.theme}
+              focusPath={sunburstFocusPath}
+              sizeMetric={sizeMetric}
+              onSizeMetricChange={setSizeMetric}
+              collectedPaths={collectedPaths}
+              onToggleCollect={handleToggleCollect}
+              onOpenInTreemap={handleOpenInTreemap}
+              onFindDuplicates={handleFindDuplicatesAt}
+              onActiveFolderChange={setActiveFolderPath}
+              onExpandTruncated={handleExpandTruncated}
+              onRevealPath={handleRevealPath}
+              onCopyPath={handleCopyPath}
+              hydratingPaths={hydratingPaths}
+            />
+          )}
 
-        {currentTab === 'files' && (
-          <FileList
-            rootNode={snapshot?.root || null}
-            product={product}
-            initialExt={fileExtFilter}
-            onOpenInSunburst={handleOpenInSunburst}
-            onOpenInTreemap={handleOpenInTreemap}
-            collectedPaths={collectedPaths}
-            onToggleCollect={handleToggleCollect}
-          />
-        )}
+          {currentTab === 'treemap' && (
+            <TreemapView
+              rootNode={snapshot?.root || null}
+              product={product}
+              focusPath={treemapFocusPath}
+              shadingMode={settings.treemap_shading}
+              colorBy={settings.treemap_color_by}
+              minRectSize={settings.min_rect_size}
+              sizeMetric={sizeMetric}
+              onSizeMetricChange={setSizeMetric}
+              onShadingChange={(mode) => handleUpdateSettings({ treemap_shading: mode })}
+              onColorByChange={(mode) => handleUpdateSettings({ treemap_color_by: mode })}
+              onOpenInSunburst={handleOpenInSunburst}
+              onFindDuplicates={handleFindDuplicatesAt}
+              onActiveFolderChange={setActiveFolderPath}
+              onExpandTruncated={handleExpandTruncated}
+              onRevealPath={handleRevealPath}
+              onCopyPath={handleCopyPath}
+              hydratingPaths={hydratingPaths}
+              collectedPaths={collectedPaths}
+              onToggleCollect={handleToggleCollect}
+            />
+          )}
 
-        {currentTab === 'duplicates' && (
-          <DuplicatesView
-            product={product}
-            snapshotId={snapshot?.id}
-            rootPath={snapshot?.root_path}
-            scopePath={dedupeScopePath}
-            onClearScope={() => setDedupeScopePath(undefined)}
-            onPathsRemoved={handleDuplicatePathsRemoved}
-          />
-        )}
+          {currentTab === 'directories' && (
+            <DirectoryTree
+              rootNode={snapshot?.root || null}
+              snapshotId={snapshot?.id}
+              product={product}
+              initialFilter={dirFilter}
+              onOpenInSunburst={handleOpenInSunburst}
+              onOpenInTreemap={handleOpenInTreemap}
+              onFindDuplicates={handleFindDuplicatesAt}
+              onExpandTruncated={handleExpandTruncated}
+              onRevealPath={handleRevealPath}
+              onCopyPath={handleCopyPath}
+              hydratingPaths={hydratingPaths}
+              collectedPaths={collectedPaths}
+              onToggleCollect={handleToggleCollect}
+            />
+          )}
 
-        {currentTab === 'filetypes' && (
-          <FileTypes
-            extensions={snapshot?.extensions || []}
-            activeFolderNode={activeFolderNode}
-            rootPath={snapshot?.root_path}
-            onSelectExtension={handleInspectExtension}
-          />
-        )}
+          {currentTab === 'files' && (
+            <FileList
+              rootNode={snapshot?.root || null}
+              product={product}
+              initialExt={fileExtFilter}
+              onOpenInSunburst={handleOpenInSunburst}
+              onOpenInTreemap={handleOpenInTreemap}
+              onRevealPath={handleRevealPath}
+              onCopyPath={handleCopyPath}
+              collectedPaths={collectedPaths}
+              onToggleCollect={handleToggleCollect}
+            />
+          )}
 
-        {currentTab === 'history' && (
-          <HistoryView
-            product={product}
-            onLoadSnapshot={handleLoadSnapshot}
-            latestSnapshotId={snapshot?.id}
-            defaultPath={selectedPath}
-          />
-        )}
+          {currentTab === 'duplicates' && (
+            <DuplicatesView
+              product={product}
+              snapshotId={snapshot?.id}
+              rootPath={snapshot?.root_path}
+              scopePath={dedupeScopePath}
+              onClearScope={() => setDedupeScopePath(undefined)}
+              onPathsRemoved={handleDuplicatePathsRemoved}
+              onRevealPath={handleRevealPath}
+              onCopyPath={handleCopyPath}
+            />
+          )}
 
-        {currentTab === 'settings' && (
-          <SettingsView
-            product={product}
-            settings={settings}
-            onUpdateSettings={handleUpdateSettings}
-            authEnabled={authEnabled}
-            onAuthChanged={setAuthEnabled}
-            onSignedOut={handleSignedOut}
-          />
-        )}
-      </main>
+          {currentTab === 'filetypes' && (
+            <FileTypes
+              extensions={snapshot?.extensions || []}
+              activeFolderNode={activeFolderNode}
+              rootPath={snapshot?.root_path}
+              onSelectExtension={handleInspectExtension}
+              onCopyText={handleCopyPath}
+            />
+          )}
+
+          {currentTab === 'history' && (
+            <HistoryView
+              product={product}
+              onLoadSnapshot={handleLoadSnapshot}
+              latestSnapshotId={snapshot?.id}
+              defaultPath={selectedPath}
+            />
+          )}
+
+          {currentTab === 'settings' && (
+            <SettingsView
+              product={product}
+              settings={settings}
+              onUpdateSettings={handleUpdateSettings}
+              authEnabled={authEnabled}
+              onAuthChanged={setAuthEnabled}
+              onSignedOut={handleSignedOut}
+            />
+          )}
+        </main>
+      </div>
 
       <CollectorTray
         items={collectedItems}
@@ -660,6 +799,34 @@ export const App: React.FC = () => {
         onClearAll={handleClearCollected}
         onCompleted={handleCollectorCompleted}
       />
+
+      <div className="toast-region" role="region" aria-label="Notifications">
+        <div className="sr-only" aria-live="polite" aria-atomic="true">
+          {toast ? toast.message : ''}
+        </div>
+        {toast && (
+          <div
+            className="toast-card"
+            onFocusCapture={() => {
+              toastFocusedRef.current = true;
+            }}
+            onBlurCapture={() => {
+              toastFocusedRef.current = false;
+              scheduleToastDismiss(toast.id);
+            }}
+          >
+            <span>{toast.message}</span>
+            <button
+              type="button"
+              className="toast-close"
+              onClick={() => setToast(null)}
+              aria-label="Close notification"
+            >
+              <X size={13} strokeWidth={1.6} aria-hidden="true" />
+            </button>
+          </div>
+        )}
+      </div>
     </div>
   );
 };

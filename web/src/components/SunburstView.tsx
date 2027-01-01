@@ -8,9 +8,9 @@ import {
   File,
   Folder,
   Grid2x2,
+  MoreHorizontal,
   Plus,
   Search,
-  X,
 } from 'lucide-react';
 import type { CollectedItem, FileNode, ProductProfile, SizeMetric } from '../types';
 import { formatBytes, getExtensionColor, revealPath } from '../api/client';
@@ -21,7 +21,7 @@ import {
   type SunburstArc,
 } from './sunburstLayout';
 import { findNodeByPath } from '../utils/treeOps';
-import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './ContextMenu';
+import { ContextMenu, isMacPlatform, type ContextMenuItem, type ContextMenuState } from './ContextMenu';
 
 interface SunburstViewProps {
   rootNode: FileNode | null;
@@ -36,6 +36,8 @@ interface SunburstViewProps {
   onFindDuplicates?: (path: string) => void;
   onActiveFolderChange?: (path: string) => void;
   onExpandTruncated?: (path: string) => Promise<void> | void;
+  onRevealPath?: (path: string) => void;
+  onCopyPath?: (path: string) => void;
   hydratingPaths?: Set<string>;
 }
 
@@ -97,14 +99,14 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
   onFindDuplicates,
   onActiveFolderChange,
   onExpandTruncated,
+  onRevealPath,
+  onCopyPath,
   hydratingPaths,
 }) => {
   const [zoomPath, setZoomPath] = useState<string | null>(focusPath || rootNode?.path || null);
   const [maxRings, setMaxRings] = useState<number>(4);
   const [selectedArc, setSelectedArc] = useState<SunburstArc | null>(null);
   const [activeHoverPath, setActiveHoverPath] = useState<string | null>(null);
-  const [copiedPath, setCopiedPath] = useState<string | null>(null);
-  const [revealError, setRevealError] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
 
   const zoomNode = useMemo(() => {
@@ -562,34 +564,37 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
     }
   };
 
-  const handleCopyPath = useCallback((path: string) => {
-    navigator.clipboard?.writeText(path).then(() => {
-      setCopiedPath(path);
-      setTimeout(() => setCopiedPath((prev) => (prev === path ? null : prev)), 1400);
-    });
-  }, []);
-
-  const handleReveal = useCallback(
-    async (path: string) => {
-      setRevealError(null);
-      if (!product.can_reveal_in_os) {
-        handleCopyPath(path);
-        return;
-      }
-      try {
-        await revealPath(path);
-      } catch (err: unknown) {
-        setRevealError(err instanceof Error ? err.message : 'Reveal failed');
+  const handleCopyPath = useCallback(
+    (path: string) => {
+      if (onCopyPath) {
+        onCopyPath(path);
+      } else {
+        navigator.clipboard?.writeText(path);
       }
     },
-    [handleCopyPath, product.can_reveal_in_os],
+    [onCopyPath],
+  );
+
+  const handleReveal = useCallback(
+    (path: string) => {
+      if (onRevealPath) {
+        onRevealPath(path);
+      } else {
+        void revealPath(path);
+      }
+    },
+    [onRevealPath],
   );
 
   const openMenuForNode = useCallback(
     (node: FileNode, x: number, y: number) => {
       if (node.is_aggregate) return;
       if (ttRef.current) ttRef.current.style.opacity = '0';
-      const canZoom = node.is_dir && ((node.children && node.children.length > 0) || node.truncated);
+      const mod = isMacPlatform() ? '⌘' : 'Ctrl+';
+      const canZoom =
+        node !== zoomNode &&
+        node.is_dir &&
+        ((node.children && node.children.length > 0) || node.truncated);
       const isCollected = collectedPaths.has(node.path);
       const items: ContextMenuItem[] = [];
 
@@ -597,8 +602,18 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
         items.push({
           id: 'zoom-in',
           label: 'Zoom In',
-          icon: <Folder size={13} strokeWidth={1.6} />,
+          icon: <Folder size={14} strokeWidth={1.5} />,
+          shortcut: '⏎',
           onSelect: () => zoomToNode(node),
+        });
+      }
+      if (node === zoomNode && breadcrumbs.length >= 2) {
+        items.push({
+          id: 'zoom-out',
+          label: 'Zoom Out',
+          icon: <ArrowUp size={14} strokeWidth={1.5} />,
+          shortcut: '⌫',
+          onSelect: navigateParent,
         });
       }
       if (onOpenInTreemap) {
@@ -607,7 +622,7 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
           items.push({
             id: 'open-treemap',
             label: 'Open in Treemap',
-            icon: <Grid2x2 size={13} strokeWidth={1.6} />,
+            icon: <Grid2x2 size={14} strokeWidth={1.5} />,
             onSelect: () => onOpenInTreemap(treemapTarget),
           });
         }
@@ -616,7 +631,7 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
         items.push({
           id: 'reveal',
           label: product.reveal_label,
-          icon: <ExternalLink size={13} strokeWidth={1.6} />,
+          icon: <ExternalLink size={14} strokeWidth={1.5} />,
           separatorBefore: items.length > 0,
           onSelect: () => handleReveal(node.path),
         });
@@ -624,28 +639,31 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
       items.push({
         id: 'copy-path',
         label: 'Copy Path',
-        icon: <Copy size={13} strokeWidth={1.6} />,
+        icon: <Copy size={14} strokeWidth={1.5} />,
+        shortcut: `${mod}C`,
         separatorBefore: !product.can_reveal_in_os && items.length > 0,
         onSelect: () => handleCopyPath(node.path),
       });
-      items.push({
-        id: 'collect',
-        label: isCollected ? 'Unstage from Collector' : 'Stage in Collector',
-        icon: isCollected ? <Check size={13} strokeWidth={1.75} /> : <Plus size={13} strokeWidth={1.75} />,
-        separatorBefore: true,
-        onSelect: () =>
-          onToggleCollect({
-            path: node.path,
-            name: node.name,
-            size: node.size,
-            is_dir: node.is_dir,
-          }),
-      });
+      if (node !== rootNode) {
+        items.push({
+          id: 'collect',
+          label: isCollected ? 'Unstage from Collector' : 'Stage in Collector',
+          icon: isCollected ? <Check size={14} strokeWidth={1.75} /> : <Plus size={14} strokeWidth={1.75} />,
+          separatorBefore: true,
+          onSelect: () =>
+            onToggleCollect({
+              path: node.path,
+              name: node.name,
+              size: node.size,
+              is_dir: node.is_dir,
+            }),
+        });
+      }
       if (node.is_dir && onFindDuplicates) {
         items.push({
           id: 'find-dupes',
           label: 'Find Duplicates Here',
-          icon: <Search size={13} strokeWidth={1.6} />,
+          icon: <Search size={14} strokeWidth={1.5} />,
           onSelect: () => onFindDuplicates(node.path),
         });
       }
@@ -653,25 +671,33 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
       setContextMenu({ x, y, title: node.name, items });
     },
     [
+      breadcrumbs.length,
       collectedPaths,
       handleCopyPath,
       handleReveal,
+      navigateParent,
       onFindDuplicates,
       onOpenInTreemap,
       onToggleCollect,
       product.can_reveal_in_os,
       product.reveal_label,
-      zoomNode?.path,
+      rootNode,
+      zoomNode,
       zoomToNode,
     ],
   );
 
   const handleCanvasContextMenu = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    const { arc } = hitTestClientPoint(e.clientX, e.clientY);
-    if (!arc || arc.isOther) return;
     e.preventDefault();
-    setSelectedArc(arc);
-    openMenuForNode(arc.node, e.clientX, e.clientY);
+    const { onHub, arc } = hitTestClientPoint(e.clientX, e.clientY);
+    if (arc && !arc.isOther) {
+      setSelectedArc(arc);
+      openMenuForNode(arc.node, e.clientX, e.clientY);
+      return;
+    }
+    if ((onHub || !arc || arc.isOther) && zoomNode) {
+      openMenuForNode(zoomNode, e.clientX, e.clientY);
+    }
   };
 
   if (!rootNode) {
@@ -689,10 +715,6 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
   const parentSize = Math.max(1, zoomMetricSize || 1);
   const isHydratingCurrent = Boolean(zoomNode && hydratingPaths?.has(zoomNode.path));
   const selectedNode = selectedArc && !selectedArc.isOther ? selectedArc.node : null;
-  const selectedParentNode =
-    selectedArc && selectedArc.parentPath && selectedArc.parentPath !== zoomNode?.path
-      ? findNodeByPath(rootNode, selectedArc.parentPath)
-      : null;
 
   return (
     <div className="sunburst-view">
@@ -763,20 +785,6 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
           </button>
         </div>
       </div>
-
-      {revealError && (
-        <div className="app-banner app-banner-error" role="alert">
-          <span>{revealError}</span>
-          <button
-            type="button"
-            className="dsm-btn dsm-btn-sm"
-            onClick={() => setRevealError(null)}
-            aria-label="Dismiss error"
-          >
-            <X size={14} strokeWidth={1.5} />
-          </button>
-        </div>
-      )}
 
       <div className="sunburst-split">
         <div className="sunburst-stage" ref={stageRef}>
@@ -869,50 +877,24 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
                     <span className="sunburst-row-pct tabular text-muted">{pct.toFixed(1)}%</span>
                   </button>
 
-                  <div className="sunburst-row-actions row-actions">
-                    <button
-                      type="button"
-                      className={`row-action-btn ${collected ? 'is-active' : ''}`}
-                      onClick={() =>
-                        onToggleCollect({
-                          path: child.path,
-                          name: child.name,
-                          size: child.size,
-                          is_dir: child.is_dir,
-                        })
-                      }
-                      title={collected ? 'Remove from Collector' : 'Add to Collector'}
-                    >
-                      {collected ? <Check size={12} strokeWidth={1.75} /> : <Plus size={12} strokeWidth={1.75} />}
-                      <span>{collected ? 'Staged' : 'Collect'}</span>
-                    </button>
+                  {collected && (
+                    <span className="sunburst-staged-dot" title="Staged in Collector" aria-label="Staged" />
+                  )}
 
-                    <button
-                      type="button"
-                      className="row-action-btn"
-                      onClick={() => handleReveal(child.path)}
-                      title={product.reveal_label}
-                    >
-                      {product.can_reveal_in_os ? (
-                        <ExternalLink size={12} strokeWidth={1.5} />
-                      ) : copiedPath === child.path ? (
-                        <Check size={12} strokeWidth={1.5} />
-                      ) : (
-                        <Copy size={12} strokeWidth={1.5} />
-                      )}
-                    </button>
-
-                    {child.is_dir && onFindDuplicates && (
-                      <button
-                        type="button"
-                        className="row-action-btn"
-                        onClick={() => onFindDuplicates(child.path)}
-                        title="Find duplicates in folder"
-                      >
-                        <Search size={12} strokeWidth={1.5} />
-                      </button>
-                    )}
-                  </div>
+                  <button
+                    type="button"
+                    className="row-menu-btn"
+                    aria-haspopup="menu"
+                    aria-label={`Actions for ${child.name}`}
+                    title="Actions"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      openMenuForNode(child, rect.right - 220, rect.bottom + 4);
+                    }}
+                  >
+                    <MoreHorizontal size={15} strokeWidth={1.5} aria-hidden="true" />
+                  </button>
                 </div>
               );
             })}
@@ -928,83 +910,49 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
               {' · '}
               <span className="tabular">{formatBytes(nodeSizeForMetric(selectedNode, sizeMetric))}</span>
             </span>
-            <div style={{ display: 'flex', gap: '6px', flexShrink: 0 }}>
+            <div className="treemap-footer-end">
               <button
                 type="button"
-                className={`dsm-btn dsm-btn-sm ${collectedPaths.has(selectedNode.path) ? 'dsm-btn-primary' : ''}`}
-                onClick={() =>
-                  onToggleCollect({
-                    path: selectedNode.path,
-                    name: selectedNode.name,
-                    size: selectedNode.size,
-                    is_dir: selectedNode.is_dir,
-                  })
-                }
+                className="row-menu-btn"
+                aria-haspopup="menu"
+                aria-label={`Actions for ${selectedNode.name}`}
+                title="Actions"
+                onClick={(e) => {
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  openMenuForNode(selectedNode, rect.right - 220, rect.top - 200);
+                }}
               >
-                {collectedPaths.has(selectedNode.path) ? (
-                  <Check size={13} strokeWidth={1.75} />
-                ) : (
-                  <Plus size={13} strokeWidth={1.75} />
-                )}
-                <span>{collectedPaths.has(selectedNode.path) ? 'Staged' : 'Collect'}</span>
+                <MoreHorizontal size={16} strokeWidth={1.5} aria-hidden="true" />
               </button>
-              {product.can_reveal_in_os && (
-                <button
-                  type="button"
-                  className="dsm-btn dsm-btn-sm"
-                  onClick={() => handleReveal(selectedNode.path)}
-                >
-                  <ExternalLink size={13} strokeWidth={1.5} />
-                  <span>{product.reveal_label}</span>
-                </button>
-              )}
-              <button
-                type="button"
-                className="dsm-btn dsm-btn-sm"
-                onClick={() => handleCopyPath(selectedNode.path)}
-              >
-                {copiedPath === selectedNode.path ? (
-                  <Check size={13} strokeWidth={1.5} />
-                ) : (
-                  <Copy size={13} strokeWidth={1.5} />
-                )}
-                <span>{copiedPath === selectedNode.path ? 'Copied' : 'Copy path'}</span>
-              </button>
-              {selectedParentNode && (
-                <button
-                  type="button"
-                  className="dsm-btn dsm-btn-sm"
-                  onClick={() => zoomToNode(selectedParentNode)}
-                >
-                  <Folder size={13} strokeWidth={1.5} />
-                  <span>Zoom parent</span>
-                </button>
-              )}
-              {onFindDuplicates && (
-                <button
-                  type="button"
-                  className="dsm-btn dsm-btn-sm"
-                  onClick={() => {
-                    const scope = selectedNode.is_dir
-                      ? selectedNode.path
-                      : selectedParentNode?.path || zoomNode?.path;
-                    if (scope) onFindDuplicates(scope);
-                  }}
-                >
-                  <Search size={13} strokeWidth={1.5} />
-                  <span>Duplicates</span>
-                </button>
-              )}
             </div>
           </>
         ) : (
-          <span className="treemap-footer-path">
-            <span className="mono">{zoomNode?.path}</span>
-            {' · '}
-            <span className="tabular">{formatBytes(zoomMetricSize)}</span>
-            {' · '}
-            <span className="tabular">{rankedChildren.length.toLocaleString()} items</span>
-          </span>
+          <>
+            <span className="treemap-footer-path">
+              <span className="mono">{zoomNode?.path}</span>
+              {' · '}
+              <span className="tabular">{formatBytes(zoomMetricSize)}</span>
+              {' · '}
+              <span className="tabular">{rankedChildren.length.toLocaleString()} items</span>
+            </span>
+            {zoomNode && (
+              <div className="treemap-footer-end">
+                <button
+                  type="button"
+                  className="row-menu-btn"
+                  aria-haspopup="menu"
+                  aria-label={`Actions for ${zoomNode.name}`}
+                  title="Folder actions"
+                  onClick={(e) => {
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    openMenuForNode(zoomNode, rect.right - 220, rect.top - 200);
+                  }}
+                >
+                  <MoreHorizontal size={16} strokeWidth={1.5} aria-hidden="true" />
+                </button>
+              </div>
+            )}
+          </>
         )}
       </div>
 

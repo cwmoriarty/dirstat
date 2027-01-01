@@ -7,15 +7,15 @@
   --bg-base: #141415;
   --bg-surface: #19191b;
   --bg-raised: #232325;
-  --bg-hover: #2c2c2f;
+  --bg-hover: #2a2a2d;
   --bg-selected: rgba(116, 198, 157, 0.14);
 
   --text-primary: #ededed;
   --text-secondary: #a1a1a6;
-  --text-muted: #9a9aa2;
+  --text-muted: #85858b;
 
   --border-hairline: rgba(237, 237, 237, 0.08);
-  --border-strong: rgba(237, 237, 237, 0.16);
+  --border-strong: rgba(237, 237, 237, 0.15);
 
   --accent: #74c69d;
   --accent-hover: #8fd4b2;
@@ -32,15 +32,17 @@
   --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
 
-  --radius-sm: 2px;
-  --radius-md: 4px;
-  --radius-lg: 6px;
+  /* Nested radius scale (controls 6px, cards/menus 10px) */
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 10px;
 
-  --bevel-raised: inset 0 1px 0 rgba(255, 255, 255, 0.06), inset 0 -1px 0 rgba(0, 0, 0, 0.28);
-  --bevel-inset: inset 0 1px 2px rgba(0, 0, 0, 0.45), 0 1px 0 rgba(255, 255, 255, 0.04);
+  /* Quiet depth: surface steps + hairline highlight on dark */
+  --highlight-top: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --shadow-sm: none;
+  --shadow-popup: 0 12px 32px rgba(0, 0, 0, 0.56), 0 0 0 1px var(--border-strong);
 
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
-  --shadow-popup: 0 10px 28px rgba(0, 0, 0, 0.55), 0 0 0 1px var(--border-strong);
 }
 
 [data-theme="light"] {
@@ -50,15 +52,15 @@
   --bg-base: #fafafa;
   --bg-surface: #ffffff;
   --bg-raised: #f4f4f5;
-  --bg-hover: #eaeaec;
+  --bg-hover: #eaecef;
   --bg-selected: rgba(45, 106, 79, 0.11);
 
   --text-primary: #171717;
   --text-secondary: #525252;
-  --text-muted: #595960;
+  --text-muted: #6e6e76;
 
   --border-hairline: rgba(23, 23, 23, 0.08);
-  --border-strong: rgba(23, 23, 23, 0.16);
+  --border-strong: rgba(23, 23, 23, 0.15);
 
   --accent: #2d6a4f;
   --accent-hover: #23533d;
@@ -72,8 +74,8 @@
   --semantic-danger: #b91c1c;
   --semantic-danger-subtle: rgba(185, 28, 28, 0.1);
 
-  --bevel-raised: inset 0 1px 0 rgba(255, 255, 255, 0.85), inset 0 -1px 0 rgba(0, 0, 0, 0.06);
-  --bevel-inset: inset 0 1px 2px rgba(0, 0, 0, 0.12), 0 1px 0 rgba(255, 255, 255, 0.75);
+  --highlight-top: none;
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04);
   --shadow-popup: 0 8px 24px rgba(0, 0, 0, 0.12), 0 0 0 1px var(--border-strong);
 }
 
@@ -103,10 +105,21 @@ html, body, #root {
   font-variant-numeric: tabular-nums;
 }
 
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 .text-accent { color: var(--accent); }
 .text-positive { color: var(--semantic-positive); }
 .text-warn { color: var(--semantic-warn); }
 .text-danger { color: var(--semantic-danger); }
 .text-secondary { color: var(--text-secondary); }
 .text-muted { color: var(--text-muted); }
-

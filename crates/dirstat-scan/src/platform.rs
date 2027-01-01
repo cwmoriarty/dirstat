@@ -1407,7 +1407,38 @@ fn has_linux_graphical_display() -> bool {
 
 /// Reveals `path` in the native OS file manager (`open -R` on macOS FinderStat,
 /// `xdg-open` on Linux LinDirStat, `explorer.exe /select,"<path>"` on Windows DirStat).
-/// Refuses symlinks and unsupported products, and spawns non-blocking so HTTP handlers never stall.
+/// Normalizes macOS APFS `/System/Volumes/Data/...` firmlinked paths back to their
+/// user-visible path (e.g. `/Users/...`, `/Applications/...`, `/Library/...`) when both
+/// resolve to the exact same `(dev, ino)` so Finder reveals the normal folder instead of
+/// the hidden Data mount.
+#[cfg(target_os = "macos")]
+pub fn normalize_macos_firmlink_path(path: &Path) -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
+    const DATA_PREFIX: &str = "/System/Volumes/Data/";
+    let raw = path.to_string_lossy();
+    let Some(rest) = raw.strip_prefix(DATA_PREFIX) else {
+        return path.to_path_buf();
+    };
+    if rest.is_empty() {
+        return path.to_path_buf();
+    }
+    let candidate = PathBuf::from(format!("/{rest}"));
+    if let (Ok(orig_meta), Ok(cand_meta)) =
+        (fs::symlink_metadata(path), fs::symlink_metadata(&candidate))
+        && orig_meta.dev() == cand_meta.dev()
+        && orig_meta.ino() == cand_meta.ino()
+    {
+        return candidate;
+    }
+    path.to_path_buf()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn normalize_macos_firmlink_path(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+/// Refuses symlinks and unsupported products, checks launch errors on macOS, and avoids blocking HTTP workers.
 pub fn reveal_in_file_manager(product: crate::product::ProductKind, path: &Path) -> io::Result<()> {
     use std::process::{Command, Stdio};
 
@@ -1435,16 +1466,20 @@ pub fn reveal_in_file_manager(product: crate::product::ProductKind, path: &Path)
         crate::product::ProductKind::FinderStat => {
             #[cfg(target_os = "macos")]
             {
-                let mut child = Command::new("/usr/bin/open")
+                let reveal_target = normalize_macos_firmlink_path(path);
+                let out = Command::new("/usr/bin/open")
                     .arg("-R")
-                    .arg(path)
+                    .arg(&reveal_target)
                     .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()?;
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
+                    .output()?;
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    return Err(io::Error::other(if stderr.is_empty() {
+                        format!("open -R exited with status {}", out.status)
+                    } else {
+                        stderr
+                    }));
+                }
                 Ok(())
             }
             #[cfg(not(target_os = "macos"))]

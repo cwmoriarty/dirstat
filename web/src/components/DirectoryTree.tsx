@@ -15,13 +15,14 @@ import {
   Grid2x2,
   Layers,
   Lock,
+  MoreHorizontal,
   Plus,
   Search,
   Trash2,
 } from 'lucide-react';
 import { CollectedItem, FileNode, ProductProfile } from '../types';
 import { formatBytes, revealPath } from '../api/client';
-import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './ContextMenu';
+import { ContextMenu, isMacPlatform, type ContextMenuItem, type ContextMenuState } from './ContextMenu';
 
 interface DirectoryTreeProps {
   rootNode: FileNode | null;
@@ -32,6 +33,8 @@ interface DirectoryTreeProps {
   onOpenInTreemap?: (path: string) => void;
   onFindDuplicates?: (path: string) => void;
   onExpandTruncated?: (path: string) => Promise<void> | void;
+  onRevealPath?: (path: string) => void;
+  onCopyPath?: (path: string) => void;
   hydratingPaths?: Set<string>;
   collectedPaths?: Set<string>;
   onToggleCollect?: (item: CollectedItem) => void;
@@ -69,6 +72,8 @@ export const DirectoryTree: React.FC<DirectoryTreeProps> = ({
   onOpenInTreemap,
   onFindDuplicates,
   onExpandTruncated,
+  onRevealPath,
+  onCopyPath,
   hydratingPaths,
   collectedPaths,
   onToggleCollect,
@@ -281,18 +286,23 @@ export const DirectoryTree: React.FC<DirectoryTreeProps> = ({
       items.push({
         id: 'reveal',
         label: product.reveal_label,
-        icon: <ExternalLink size={13} strokeWidth={1.6} />,
+        icon: <ExternalLink size={14} strokeWidth={1.5} />,
         separatorBefore: items.length > 0,
-        onSelect: () => revealPath(node.path).catch(() => {}),
+        onSelect: () => {
+          if (onRevealPath) onRevealPath(node.path);
+          else void revealPath(node.path);
+        },
       });
     }
     items.push({
       id: 'copy-path',
       label: 'Copy Path',
-      icon: <Copy size={13} strokeWidth={1.6} />,
+      icon: <Copy size={14} strokeWidth={1.5} />,
+      shortcut: `${isMacPlatform() ? '⌘' : 'Ctrl+'}C`,
       separatorBefore: !product?.can_reveal_in_os && items.length > 0,
       onSelect: () => {
-        navigator.clipboard?.writeText(node.path);
+        if (onCopyPath) onCopyPath(node.path);
+        else navigator.clipboard?.writeText(node.path);
       },
     });
     if (!node.error && onToggleCollect) {
@@ -513,40 +523,28 @@ export const DirectoryTree: React.FC<DirectoryTreeProps> = ({
                             <span>Treemap</span>
                           </button>
                         )}
-                        {!node.is_aggregate && !node.error && onToggleCollect && (
-                          <button
-                            type="button"
-                            className={`row-action-btn ${collectedPaths?.has(node.path) ? 'is-active' : ''}`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onToggleCollect({
-                                path: node.path,
-                                name: node.name,
-                                size: node.size,
-                                is_dir: node.is_dir,
-                              });
-                            }}
-                            title={collectedPaths?.has(node.path) ? 'Remove from Collector' : 'Add to Collector'}
-                          >
-                            {collectedPaths?.has(node.path) ? (
-                              <Check size={12} strokeWidth={1.75} />
-                            ) : (
-                              <Plus size={12} strokeWidth={1.75} />
-                            )}
-                            <span>{collectedPaths?.has(node.path) ? 'Staged' : 'Collect'}</span>
-                          </button>
+                        {!node.is_aggregate && collectedPaths?.has(node.path) && (
+                          <span className="sunburst-staged-dot" title="Staged in Collector" aria-label="Staged" />
                         )}
-                        {!node.is_aggregate && product?.can_reveal_in_os && (
+                        {!node.is_aggregate && (
                           <button
                             type="button"
-                            className="row-action-btn"
+                            className="row-menu-btn"
+                            aria-haspopup="menu"
+                            aria-label={`Actions for ${node.name}`}
+                            title="Actions"
                             onClick={(e) => {
                               e.stopPropagation();
-                              revealPath(node.path).catch(() => {});
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              const synthetic = {
+                                preventDefault: () => {},
+                                clientX: rect.right - 220,
+                                clientY: rect.bottom + 4,
+                              } as React.MouseEvent;
+                              handleRowContextMenu(synthetic, node);
                             }}
-                            title={product.reveal_label}
                           >
-                            <ExternalLink size={12} strokeWidth={1.5} />
+                            <MoreHorizontal size={15} strokeWidth={1.5} aria-hidden="true" />
                           </button>
                         )}
                       </div>

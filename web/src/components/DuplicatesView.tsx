@@ -51,6 +51,7 @@ import {
 import { RemediationDrawer } from './RemediationDrawer';
 import { ImageDiffLoupe } from './ImageDiffLoupe';
 import { DualVideoReviewer, formatMmSs } from './DualVideoReviewer';
+import { ContextMenu, isMacPlatform, type ContextMenuItem, type ContextMenuState } from './ContextMenu';
 
 interface DuplicatesViewProps {
   product: ProductProfile;
@@ -59,6 +60,8 @@ interface DuplicatesViewProps {
   scopePath?: string;
   onClearScope?: () => void;
   onPathsRemoved?: (paths: string[]) => void;
+  onRevealPath?: (path: string) => void;
+  onCopyPath?: (path: string) => void;
 }
 
 const ALL_MODE_OPTIONS: { value: DedupeMode; label: string }[] = [
@@ -251,7 +254,10 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
   scopePath,
   onClearScope,
   onPathsRemoved,
+  onRevealPath,
+  onCopyPath,
 }) => {
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const modeOptions = useMemo(
     () =>
       ALL_MODE_OPTIONS.filter((opt) => opt.value !== 'video' || product.supports_video_dedupe),
@@ -1391,6 +1397,42 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                             <div
                               key={item.path}
                               className={`dup-file-row ${isChecked ? 'dup-file-row-selected' : ''}`}
+                              onContextMenu={(e) => {
+                                e.preventDefault();
+                                const mod = isMacPlatform() ? '⌘' : 'Ctrl+';
+                                const items: ContextMenuItem[] = [];
+                                if (product.can_reveal_in_os) {
+                                  items.push({
+                                    id: 'reveal-dup',
+                                    label: product.reveal_label,
+                                    icon: <ExternalLink size={14} strokeWidth={1.5} />,
+                                    onSelect: () => {
+                                      if (onRevealPath) onRevealPath(item.path);
+                                      else void revealPath(item.path);
+                                    },
+                                  });
+                                }
+                                items.push({
+                                  id: 'copy-dup',
+                                  label: 'Copy Path',
+                                  icon: <Copy size={14} strokeWidth={1.5} />,
+                                  shortcut: `${mod}C`,
+                                  onSelect: () => {
+                                    if (onCopyPath) onCopyPath(item.path);
+                                    else handleCopyPath(item.path);
+                                  },
+                                });
+                                if (!isDisabled) {
+                                  items.push({
+                                    id: 'toggle-dup',
+                                    label: isChecked ? 'Keep This Copy' : 'Mark for Removal',
+                                    icon: <Check size={14} strokeWidth={1.6} />,
+                                    separatorBefore: true,
+                                    onSelect: () => toggleTarget(group, item),
+                                  });
+                                }
+                                setContextMenu({ x: e.clientX, y: e.clientY, title: item.name, items });
+                              }}
                             >
                               <input
                                 type="checkbox"
@@ -1496,7 +1538,10 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                                 <button
                                   type="button"
                                   className="dsm-btn dsm-btn-sm"
-                                  onClick={() => revealPath(item.path).catch(() => {})}
+                                  onClick={() => {
+                                    if (onRevealPath) onRevealPath(item.path);
+                                    else void revealPath(item.path);
+                                  }}
                                   aria-label={`${product.reveal_label} ${item.path}`}
                                   title={product.reveal_label}
                                 >
@@ -1670,6 +1715,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
           )}
         </div>
       </dialog>
+      <ContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
     </div>
   );
 };

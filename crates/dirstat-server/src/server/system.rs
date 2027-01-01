@@ -161,13 +161,33 @@ pub(super) async fn handle_reveal(
         );
 
         let allowed_roots = collect_allowed_action_roots(&state_bg);
-        if allowed_roots.is_empty() || !allowed_roots.iter().any(|root| canon.starts_with(root)) {
+        let norm_canon = dirstat_scan::platform::normalize_macos_firmlink_path(&canon);
+        let in_scope = allowed_roots.iter().any(|root| {
+            let norm_root = dirstat_scan::platform::normalize_macos_firmlink_path(root);
+            if canon.starts_with(root)
+                || norm_canon.starts_with(root)
+                || norm_canon.starts_with(&norm_root)
+            {
+                return true;
+            }
+            #[cfg(target_os = "macos")]
+            if root == Path::new("/System/Volumes/Data") {
+                let data_alias =
+                    PathBuf::from(format!("/System/Volumes/Data{}", norm_canon.display()));
+                if dirstat_scan::platform::normalize_macos_firmlink_path(&data_alias) == norm_canon
+                {
+                    return true;
+                }
+            }
+            false
+        });
+        if allowed_roots.is_empty() || !in_scope {
             return Err((
                 StatusCode::FORBIDDEN,
                 "Path is outside scanned roots".to_string(),
             ));
         }
-        reveal_in_file_manager(state_bg.product, &canon)
+        reveal_in_file_manager(state_bg.product, &norm_canon)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
     })
     .await;
