@@ -2969,6 +2969,7 @@ async fn reveal_endpoint_rejects_traversal_symlinks_and_out_of_scope_paths() {
     std::fs::create_dir_all(&outside).unwrap();
     let secret = outside.join("secret.txt");
     std::fs::write(&secret, b"secret").unwrap();
+    #[cfg(unix)]
     let link = root.join("escape");
     #[cfg(unix)]
     std::os::unix::fs::symlink(&secret, &link).unwrap();

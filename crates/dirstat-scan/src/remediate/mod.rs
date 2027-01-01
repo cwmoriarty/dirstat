@@ -571,6 +571,7 @@ pub(super) fn meta_mtime(meta: &fs::Metadata) -> (i64, u32) {
         .unwrap_or((0, 0))
 }
 
+#[cfg_attr(windows, allow(clippy::permissions_set_readonly_false))]
 pub(super) fn clear_readonly_if_windows(path: &Path) {
     #[cfg(windows)]
     {

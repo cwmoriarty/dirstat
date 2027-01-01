@@ -124,6 +124,7 @@ jobs:
           npm run build
 
       - name: Clippy and unit tests (Windows)
+        shell: bash
         run: |
           cargo clippy -p dirstat-scan -p dirstat-dedupe -p dirstat-server -p dirstat-desktop -p dirstat-win --all-targets -- -D warnings
           cargo test -p dirstat-scan -p dirstat-dedupe -p dirstat-server -p dirstat-desktop -p dirstat-win

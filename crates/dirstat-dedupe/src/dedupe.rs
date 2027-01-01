@@ -2582,10 +2582,10 @@ mod tests {
         let platform = Arc::new(MockPlatform::default());
         let snap = scan_dir(dir.path(), platform.clone());
         let old_size = payload.len() as u64;
-        let p2_meta = fs::metadata(&p2).unwrap();
         #[cfg(unix)]
         let (old_sec, old_nsec) = {
             use std::os::unix::fs::MetadataExt;
+            let p2_meta = fs::metadata(&p2).unwrap();
             (p2_meta.mtime(), p2_meta.mtime_nsec() as u32)
         };
         #[cfg(not(unix))]

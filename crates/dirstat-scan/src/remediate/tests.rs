@@ -1250,6 +1250,7 @@ fn collector_remediation_rejects_overlaps_symlinks_roots_and_supports_dry_run_an
     let file_b = sub.join("b.bin");
     fs::write(&file_a, vec![1u8; 4096]).unwrap();
     fs::write(&file_b, vec![2u8; 2048]).unwrap();
+    #[cfg(unix)]
     let link = root.join("link.bin");
     #[cfg(unix)]
     std::os::unix::fs::symlink(&file_a, &link).unwrap();

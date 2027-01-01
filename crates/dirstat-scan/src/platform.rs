@@ -2140,16 +2140,16 @@ mod tests {
     #[test]
     fn sysfs_slave_walk_detects_rotational_leaf_and_ssd_leaf() {
         let dir = tempfile::tempdir().unwrap();
-        let md = dir.path().join("9:0");
+        let md = dir.path().join("9_0");
         let sda_queue = md.join("slaves/sda/queue");
-        let nvme_queue = dir.path().join("259:0/queue");
+        let nvme_queue = dir.path().join("259_0/queue");
         std::fs::create_dir_all(&sda_queue).unwrap();
         std::fs::create_dir_all(&nvme_queue).unwrap();
         std::fs::write(sda_queue.join("rotational"), "1\n").unwrap();
         std::fs::write(nvme_queue.join("rotational"), "0\n").unwrap();
 
         assert!(sysfs_block_is_rotational(&md));
-        assert!(!sysfs_block_is_rotational(&dir.path().join("259:0")));
+        assert!(!sysfs_block_is_rotational(&dir.path().join("259_0")));
     }
 
     #[test]

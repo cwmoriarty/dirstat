@@ -8,7 +8,7 @@ use crate::platform::parse_proc_mounts;
 pub fn discover_volumes(_platform: &dyn PlatformOps) -> Vec<VolumeInfo> {
     #[cfg(windows)]
     {
-        return discover_windows_volumes();
+        discover_windows_volumes()
     }
 
     #[cfg(not(windows))]
@@ -634,12 +634,16 @@ pub fn is_mount_root(path: &Path, platform: &dyn PlatformOps) -> bool {
     }
 
     let mounts = platform.mount_points();
-    if mounts.contains(&clean) {
-        return true;
+    #[cfg(not(unix))]
+    {
+        mounts.contains(&clean)
     }
 
     #[cfg(unix)]
     {
+        if mounts.contains(&clean) {
+            return true;
+        }
         let should_fallback_dev = mounts.is_empty()
             || (cfg!(not(target_os = "linux"))
                 && mounts.len() == 1
@@ -652,9 +656,8 @@ pub fn is_mount_root(path: &Path, platform: &dyn PlatformOps) -> bool {
                 return st.dev() != parent_st.dev();
             }
         }
+        false
     }
-
-    false
 }
 
 pub fn inspect_btrfs(

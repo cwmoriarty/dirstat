@@ -1964,7 +1964,16 @@ fn windows_file_alloc(path: &Path, meta: &fs::Metadata, logical_size: u64) -> (u
         logical_size
     };
 
-    (0, 0, 1, raw_alloc)
+    // Query NTFS file identity and link count for files >= 4 KiB using a metadata-only handle
+    // (desired_access = 0, which avoids Windows Defender content reads) so C:\Windows\WinSxS
+    // and NTFS hardlinks are accurately deduplicated without penalizing tiny < 4 KiB files.
+    let (dev, ino, nlink) = if logical_size >= 4096 {
+        crate::platform::file_dev_ino_nlink(path, meta).unwrap_or((0, 0, 1))
+    } else {
+        (0, 0, 1)
+    };
+
+    (dev, ino, nlink, raw_alloc)
 }
 
 fn compute_allocated_raw(
@@ -2448,6 +2457,7 @@ mod tests {
     use super::*;
     use crate::models::BloatCategory;
     use crate::platform::{ExtentSummary, MockPlatform, RealPlatform};
+    #[cfg(unix)]
     use crate::tree_json::write_snapshot_json;
     use std::fs::{File, FileTimes};
     use std::time::SystemTime;

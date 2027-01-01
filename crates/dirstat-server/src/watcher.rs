@@ -5,20 +5,24 @@ use std::time::{Duration, Instant};
 
 use dirstat_scan::db::Database;
 use dirstat_scan::volumes::lexical_clean;
-use notify::{
-    Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as NotifyWatcher,
-};
+use notify::{Config, Event, EventKind, RecommendedWatcher};
+#[cfg(not(windows))]
+use notify::{RecursiveMode, Watcher as NotifyWatcher};
 use tokio::sync::mpsc;
 
 pub const MAX_WATCHED_DIRS: u64 = 10_000;
 
 pub struct FsWatcher {
+    #[cfg_attr(windows, allow(dead_code))]
     inner: Mutex<WatcherState>,
+    #[cfg_attr(windows, allow(dead_code))]
     aliases: Arc<Mutex<Vec<(PathBuf, PathBuf)>>>,
 }
 
 struct WatcherState {
+    #[cfg_attr(windows, allow(dead_code))]
     watcher: Option<RecommendedWatcher>,
+    #[cfg_attr(windows, allow(dead_code))]
     watched_roots: HashSet<PathBuf>,
 }
 
@@ -84,7 +88,7 @@ fn invalidate_event_paths_batch(db: &Database, paths: &[PathBuf], aliases: &[(Pa
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn invalidate_event_paths(db: &Database, path: &Path, aliases: &[(PathBuf, PathBuf)]) {
     invalidate_event_paths_batch(db, &[path.to_path_buf()], aliases);
 }
@@ -245,6 +249,7 @@ impl FsWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(windows))]
     use dirstat_scan::models::CachedHashRow;
     use std::fs;
     use tempfile::TempDir;
