@@ -5,9 +5,9 @@ use std::time::{Duration, Instant};
 
 use dirstat_scan::db::Database;
 use dirstat_scan::volumes::lexical_clean;
-use notify::{Config, Event, EventKind, RecommendedWatcher};
 #[cfg(not(windows))]
-use notify::{RecursiveMode, Watcher as NotifyWatcher};
+use notify::RecursiveMode;
+use notify::{Config, Event, EventKind, RecommendedWatcher, Watcher as NotifyWatcher};
 use tokio::sync::mpsc;
 
 pub const MAX_WATCHED_DIRS: u64 = 10_000;
