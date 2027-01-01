@@ -1505,8 +1505,13 @@ async fn media_capabilities_image_preview_and_path_confinement() {
     assert_eq!(body_corrupt, corrupt_bytes);
 
     // Reject path traversal & outside files
+    #[cfg(windows)]
+    let system_outside = r"C:\Windows\win.ini".to_string();
+    #[cfg(not(windows))]
+    let system_outside = "/etc/passwd".to_string();
+
     for bad in [
-        "/etc/passwd".to_string(),
+        system_outside,
         format!("{}/../../etc/passwd", root.display()),
         secret_png.to_string_lossy().into_owned(),
         eadir_img.to_string_lossy().into_owned(),
@@ -1731,11 +1736,18 @@ async fn media_video_range_streaming_and_gzip_skip() {
     assert_eq!(hdr_416.get(header::CONTENT_RANGE).unwrap(), "bytes */1024");
 
     // Reject path traversal on video endpoint
+    #[cfg(windows)]
+    let outside_sys = r"C:\Windows\win.ini";
+    #[cfg(not(windows))]
+    let outside_sys = "/etc/passwd";
     let (st_trav, _, _) = send(
         &router,
         Request::builder()
             .method(Method::GET)
-            .uri("/api/media/video?path=/etc/passwd")
+            .uri(format!(
+                "/api/media/video?path={}",
+                url_encode_query_value(outside_sys)
+            ))
             .header(header::HOST, "localhost:8742")
             .body(Body::empty())
             .unwrap(),
@@ -2202,7 +2214,8 @@ async fn media_storyboard_serves_cached_jpeg_and_rejects_traversal_and_symlinks(
             secs * 1_000_000_000
         }
     };
-    let canon_cached = fs::canonicalize(&cached_mp4).unwrap();
+    let canon_cached =
+        dirstat_scan::platform::strip_extended_win_path(&fs::canonicalize(&cached_mp4).unwrap());
     let fake_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9];
     state
         .db
@@ -2321,7 +2334,10 @@ async fn media_storyboard_serves_cached_jpeg_and_rejects_traversal_and_symlinks(
             .unwrap(),
     )
     .await;
+    #[cfg(feature = "video-dedupe")]
     assert_eq!(st_corrupt, StatusCode::UNPROCESSABLE_ENTITY);
+    #[cfg(not(feature = "video-dedupe"))]
+    assert_eq!(st_corrupt, StatusCode::NOT_IMPLEMENTED);
 
     // Auth enforcement when password is enabled.
     let (st_pw, hdr_pw, _) = send_json(
