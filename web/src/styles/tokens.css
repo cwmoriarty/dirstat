@@ -12,7 +12,7 @@
 
   --text-primary: #ededed;
   --text-secondary: #a1a1a6;
-  --text-muted: #85858b;
+  --text-muted: #8e8e94;
 
   --border-hairline: rgba(237, 237, 237, 0.08);
   --border-strong: rgba(237, 237, 237, 0.15);
@@ -26,8 +26,8 @@
   --semantic-positive-subtle: rgba(76, 195, 138, 0.14);
   --semantic-warn: #e5993e;
   --semantic-warn-subtle: rgba(229, 153, 62, 0.14);
-  --semantic-danger: #e5484d;
-  --semantic-danger-subtle: rgba(229, 72, 77, 0.14);
+  --semantic-danger: #f05a5f;
+  --semantic-danger-subtle: rgba(240, 90, 95, 0.14);
 
   --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Monaco, Consolas, monospace;

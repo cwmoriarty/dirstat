@@ -8,8 +8,12 @@ OUT_DIR="${ROOT_DIR}/build/bin"
 
 mkdir -p "${OUT_DIR}"
 
-echo ">>> Building shared Web UI..."
-(cd "${ROOT_DIR}/web" && npm run build)
+if [ "${SKIP_WEB_BUILD:-0}" != "1" ]; then
+    echo ">>> Building shared Web UI..."
+    (cd "${ROOT_DIR}/web" && npm run build)
+else
+    echo ">>> Skipping Web UI build (SKIP_WEB_BUILD=1)"
+fi
 
 build_target() {
     local RUST_TARGET="$1"

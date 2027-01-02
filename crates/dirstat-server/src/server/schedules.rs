@@ -337,7 +337,9 @@ pub(super) async fn handle_alerts_test(
             .unwrap_or_default();
     }
 
-    match alerts::send_test_with_local_policy(&target, state.allow_local_webhooks).await {
+    match alerts::send_test_with_local_policy(&target, state.allow_local_webhooks, state.product)
+        .await
+    {
         Ok(()) => axum::Json(json!({
             "success": true,
             "message": "Test notification delivered",

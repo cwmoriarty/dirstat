@@ -1,16 +1,21 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
+  ArrowRight,
   ArrowUp,
   Check,
+  ChevronRight,
   Copy,
   Disc,
   ExternalLink,
+  Eye,
   File,
   Folder,
   Grid2x2,
   MoreHorizontal,
   Plus,
   Search,
+  Terminal,
 } from 'lucide-react';
 import type { CollectedItem, FileNode, ProductProfile, SizeMetric } from '../types';
 import { formatBytes, getExtensionColor, revealPath } from '../api/client';
@@ -20,7 +25,7 @@ import {
   nodeSizeForMetric,
   type SunburstArc,
 } from './sunburstLayout';
-import { findNodeByPath } from '../utils/treeOps';
+import { useFolderNavigation } from '../hooks/useFolderNavigation';
 import { ContextMenu, isMacPlatform, type ContextMenuItem, type ContextMenuState } from './ContextMenu';
 
 interface SunburstViewProps {
@@ -37,11 +42,26 @@ interface SunburstViewProps {
   onActiveFolderChange?: (path: string) => void;
   onExpandTruncated?: (path: string) => Promise<void> | void;
   onRevealPath?: (path: string) => void;
+  onOpenInTerminal?: (path: string) => void;
+  onQuickLook?: (path: string) => void;
   onCopyPath?: (path: string) => void;
   hydratingPaths?: Set<string>;
 }
 
-const BRANCH_PALETTE = [
+const BRANCH_PALETTE_DARK = [
+  '#40916c',
+  '#52b788',
+  '#2b9eb3',
+  '#d9a441',
+  '#d46b48',
+  '#8f7ae6',
+  '#d94885',
+  '#5a7d9a',
+  '#74c69d',
+  '#a68a64',
+];
+
+const BRANCH_PALETTE_LIGHT = [
   '#2d6a4f',
   '#2b9eb3',
   '#d9a441',
@@ -56,12 +76,13 @@ const BRANCH_PALETTE = [
 
 function arcColor(arc: SunburstArc, theme: 'dark' | 'light'): string {
   if (arc.isOther) {
-    return theme === 'light' ? '#cbd5e1' : '#343b46';
+    return theme === 'light' ? '#cbd5e1' : '#2a2a2d';
   }
   if (!arc.node.is_dir && arc.node.ext) {
     return getExtensionColor(arc.node.ext);
   }
-  return BRANCH_PALETTE[Math.max(0, arc.topBranchIndex) % BRANCH_PALETTE.length];
+  const palette = theme === 'light' ? BRANCH_PALETTE_LIGHT : BRANCH_PALETTE_DARK;
+  return palette[Math.max(0, arc.topBranchIndex) % palette.length];
 }
 
 function depthAlpha(depth: number): number {
@@ -86,6 +107,22 @@ function parentDirectoryOf(path: string): string | null {
   return /^[a-zA-Z]:$/.test(parent) ? `${parent}\\` : parent;
 }
 
+function fitCanvasText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string {
+  if (maxWidth <= 0) return '';
+  if (ctx.measureText(text).width <= maxWidth) return text;
+  let lo = 0;
+  let hi = text.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (ctx.measureText(`${text.slice(0, mid)}…`).width <= maxWidth) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return lo > 0 ? `${text.slice(0, lo)}…` : '…';
+}
+
 export const SunburstView: React.FC<SunburstViewProps> = ({
   rootNode,
   product,
@@ -100,37 +137,18 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
   onActiveFolderChange,
   onExpandTruncated,
   onRevealPath,
+  onOpenInTerminal,
+  onQuickLook,
   onCopyPath,
   hydratingPaths,
 }) => {
-  const [zoomPath, setZoomPath] = useState<string | null>(focusPath || rootNode?.path || null);
   const [maxRings, setMaxRings] = useState<number>(4);
   const [selectedArc, setSelectedArc] = useState<SunburstArc | null>(null);
   const [activeHoverPath, setActiveHoverPath] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
 
-  const zoomNode = useMemo(() => {
-    if (!rootNode) return null;
-    if (zoomPath) {
-      const found = findNodeByPath(rootNode, zoomPath);
-      if (found) return found;
-    }
-    return rootNode;
-  }, [rootNode, zoomPath]);
-
-  const zoomToNode = useCallback(
-    (target: FileNode) => {
-      if (target.is_dir && target.truncated && onExpandTruncated) {
-        onExpandTruncated(target.path);
-      }
-      setZoomPath(target.path);
-      setSelectedArc(null);
-      setActiveHoverPath(null);
-    },
-    [onExpandTruncated],
-  );
-
   const stageRef = useRef<HTMLDivElement>(null);
+  const breadcrumbsRef = useRef<HTMLDivElement>(null);
   const baseCanvasRef = useRef<HTMLCanvasElement>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement>(null);
   const hoveredRef = useRef<SunburstArc | null>(null);
@@ -145,23 +163,45 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
 
   const [size, setSize] = useState<{ width: number; height: number }>({ width: 520, height: 520 });
 
-  useEffect(() => {
-    setZoomPath((prev) => {
-      if (focusPath && rootNode && findNodeByPath(rootNode, focusPath)) return focusPath;
-      if (prev && rootNode && findNodeByPath(rootNode, prev)) return prev;
-      return rootNode?.path || null;
-    });
+  const handleNavChange = useCallback(() => {
     setSelectedArc(null);
     setActiveHoverPath(null);
     hoveredRef.current = null;
     hoveredIdRef.current = null;
-  }, [rootNode, focusPath]);
+    if (ttRef.current) ttRef.current.style.opacity = '0';
+  }, []);
+
+  const {
+    currentNode: zoomNode,
+    breadcrumbs,
+    canBack,
+    canForward,
+    canUp,
+    back,
+    forward,
+    zoomTo,
+    goUp,
+  } = useFolderNavigation({
+    rootNode,
+    focusPath,
+    onExpandTruncated,
+    onNavigate: handleNavChange,
+    disabled: Boolean(contextMenu),
+  });
 
   useEffect(() => {
     if (zoomNode?.path) {
       onActiveFolderChange?.(zoomNode.path);
     }
   }, [zoomNode?.path, onActiveFolderChange]);
+
+  // Auto-scroll breadcrumbs to the active folder on the right
+  useEffect(() => {
+    const el = breadcrumbsRef.current;
+    if (el) {
+      el.scrollLeft = el.scrollWidth;
+    }
+  }, [breadcrumbs]);
 
   useEffect(() => {
     const el = stageRef.current;
@@ -174,7 +214,7 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
     });
     obs.observe(el);
     return () => obs.disconnect();
-  }, []);
+  }, [rootNode]);
 
   const arcs = useMemo(
     () => computeSunburstArcs(zoomNode, maxRings, 0.012, sizeMetric),
@@ -191,58 +231,6 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
     return map;
   }, [arcs]);
 
-  const breadcrumbs = useMemo(() => {
-    if (!rootNode || !zoomNode) return [];
-    const chain: FileNode[] = [rootNode];
-    const target = zoomNode.path;
-    let cur = rootNode;
-    while (cur !== zoomNode && cur.children) {
-      const next = cur.children.find(
-        (c) =>
-          c.is_dir &&
-          (c === zoomNode ||
-            target === c.path ||
-            target.startsWith(`${c.path}/`) ||
-            target.startsWith(`${c.path}\\`)),
-      );
-      if (!next) break;
-      chain.push(next);
-      cur = next;
-    }
-    return chain;
-  }, [rootNode, zoomNode]);
-
-  const navigateParent = useCallback(() => {
-    if (breadcrumbs.length >= 2) {
-      zoomToNode(breadcrumbs[breadcrumbs.length - 2]);
-    }
-  }, [breadcrumbs, zoomToNode]);
-
-  // Keyboard navigation: Escape clears selection first then steps up; Backspace steps up
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (contextMenu || document.querySelector('dialog[open]')) return;
-      const tag = document.activeElement?.tagName;
-      if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
-      if (e.key === 'Escape') {
-        if (selectedArc) {
-          e.preventDefault();
-          setSelectedArc(null);
-        } else if (breadcrumbs.length >= 2) {
-          e.preventDefault();
-          navigateParent();
-        }
-      } else if (e.key === 'Backspace') {
-        if (breadcrumbs.length >= 2) {
-          e.preventDefault();
-          navigateParent();
-        }
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [breadcrumbs.length, contextMenu, navigateParent, selectedArc]);
-
   const rankedChildren = useMemo(() => {
     if (!zoomNode) return [];
     if (!zoomNode.is_dir || !zoomNode.children) return [zoomNode];
@@ -257,7 +245,7 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
     const cx = size.width / 2;
     const cy = size.height / 2;
     const outerR = Math.max(72, minSide * 0.455);
-    const innerR = Math.max(44, outerR * 0.29);
+    const innerR = Math.max(40, outerR * 0.29);
     const ringWidth = (outerR - innerR) / maxRings;
     return { cx, cy, innerR, outerR, ringWidth };
   }, [size, maxRings]);
@@ -295,19 +283,19 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, size.width, size.height);
 
-    const strokeBg = theme === 'light' ? '#f8f9fa' : '#111418';
-    const hubBg = theme === 'light' ? '#ffffff' : '#171b21';
-    const hubBorder = theme === 'light' ? '#cfd7df' : '#2e3743';
-    const textPrimary = theme === 'light' ? '#14191f' : '#eef2f6';
-    const textMuted = theme === 'light' ? '#57606a' : '#9a9aa2';
-    const accent = theme === 'light' ? '#2d6a4f' : '#74c69d';
+    const isLight = theme === 'light';
+    const strokeBg = isLight ? '#f4f4f5' : '#0f0f10';
+    const hubBg = isLight ? '#ffffff' : '#19191b';
+    const hubBorder = isLight ? '#d4d4d8' : '#2a2a2d';
+    const textPrimary = isLight ? '#171717' : '#ededed';
+    const textMuted = isLight ? '#6e6e76' : '#8e8e94';
 
     const { cx, cy, innerR, outerR, ringWidth } = geometry;
 
-    // Subtle instrument guide ring around outer perimeter
+    // Subtle perimeter guide ring
     ctx.beginPath();
     ctx.arc(cx, cy, outerR + 4, 0, Math.PI * 2);
-    ctx.strokeStyle = theme === 'light' ? 'rgba(20,25,31,0.08)' : 'rgba(255,255,255,0.07)';
+    ctx.strokeStyle = isLight ? 'rgba(23,23,23,0.08)' : 'rgba(237,237,237,0.08)';
     ctx.lineWidth = 1;
     ctx.stroke();
 
@@ -330,9 +318,9 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
       ctx.fill();
 
       const grad = ctx.createRadialGradient(cx, cy, r0, cx, cy, r1);
-      grad.addColorStop(0, 'rgba(255,255,255,0.14)');
+      grad.addColorStop(0, 'rgba(255,255,255,0.12)');
       grad.addColorStop(0.55, 'rgba(255,255,255,0.0)');
-      grad.addColorStop(1, 'rgba(0,0,0,0.16)');
+      grad.addColorStop(1, 'rgba(0,0,0,0.14)');
       ctx.globalAlpha = 1;
       ctx.fillStyle = grad;
       ctx.fill();
@@ -348,11 +336,6 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
         const midAngle = (a0 + a1) / 2;
         const lx = cx + Math.cos(midAngle) * rMid;
         const ly = cy + Math.sin(midAngle) * rMid;
-        const maxChars = Math.max(4, Math.min(16, Math.floor((arcPx - 12) / 6.5)));
-        const label =
-          arc.node.name.length > maxChars
-            ? `${arc.node.name.slice(0, maxChars - 1)}…`
-            : arc.node.name;
 
         ctx.save();
         ctx.translate(lx, ly);
@@ -364,15 +347,16 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
         ctx.fillStyle = '#ffffff';
         ctx.shadowColor = 'rgba(0,0,0,0.55)';
         ctx.shadowBlur = 3;
-        ctx.font = '600 10.5px system-ui, -apple-system, sans-serif';
+        ctx.font = '600 11px system-ui, -apple-system, sans-serif';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
+        const label = fitCanvasText(ctx, arc.node.name, Math.max(24, arcPx - 14));
         ctx.fillText(label, 0, 0);
         ctx.restore();
       }
     }
 
-    // Center instrument hub
+    // Center hub: clean 2-line balanced display scaled dynamically to innerR
     ctx.beginPath();
     ctx.arc(cx, cy, innerR - 2, 0, Math.PI * 2);
     ctx.fillStyle = hubBg;
@@ -381,24 +365,21 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
     ctx.strokeStyle = hubBorder;
     ctx.stroke();
 
-    ctx.fillStyle = textPrimary;
-    ctx.font = '600 14px ui-monospace, SFMono-Regular, Menlo, monospace';
+    const valFont = Math.max(11, Math.min(15, Math.round(innerR * 0.24)));
+    const nameFont = Math.max(9, Math.min(11, Math.round(innerR * 0.18)));
+    const maxHubW = Math.max(44, (innerR - 10) * 1.78);
+
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText(formatBytes(zoomMetricSize), cx, cy - 7);
 
-    const shortName =
-      zoomNode.name.length > 14 ? `${zoomNode.name.slice(0, 12)}…` : zoomNode.name || '/';
+    ctx.fillStyle = textPrimary;
+    ctx.font = `600 ${valFont}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+    ctx.fillText(fitCanvasText(ctx, formatBytes(zoomMetricSize), maxHubW), cx, cy - nameFont * 0.7);
+
     ctx.fillStyle = textMuted;
-    ctx.font = '500 11px system-ui, -apple-system, sans-serif';
-    ctx.fillText(shortName, cx, cy + 11);
-
-    if (breadcrumbs.length > 1) {
-      ctx.fillStyle = accent;
-      ctx.font = '600 10px system-ui, -apple-system, sans-serif';
-      ctx.fillText('▲ Up', cx, cy + 27);
-    }
-  }, [arcs, breadcrumbs.length, geometry, size, theme, zoomNode, zoomMetricSize]);
+    ctx.font = `500 ${nameFont}px system-ui, -apple-system, sans-serif`;
+    ctx.fillText(fitCanvasText(ctx, zoomNode.name || '/', maxHubW), cx, cy + nameFont * 0.9);
+  }, [arcs, geometry, size, theme, zoomNode, zoomMetricSize]);
 
   const drawOverlay = useCallback(
     (hovered: SunburstArc | null, hubHovered: boolean) => {
@@ -415,9 +396,10 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, size.width, size.height);
 
-      const accent = theme === 'light' ? '#2d6a4f' : '#74c69d';
-      const hoverStroke = theme === 'light' ? '#14191f' : '#ffffff';
-      const hoverTint = theme === 'light' ? 'rgba(20, 25, 31, 0.1)' : 'rgba(255, 255, 255, 0.16)';
+      const isLight = theme === 'light';
+      const accent = isLight ? '#2d6a4f' : '#74c69d';
+      const hoverStroke = isLight ? '#171717' : '#ffffff';
+      const hoverTint = isLight ? 'rgba(23, 23, 23, 0.1)' : 'rgba(255, 255, 255, 0.16)';
       const { cx, cy, innerR, ringWidth } = geometry;
 
       const highlightArc = (arc: SunburstArc, stroke: string, lineWidth: number, fillStyle?: string) => {
@@ -438,12 +420,16 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
         ctx.stroke();
       };
 
+      const valFont = Math.max(11, Math.min(15, Math.round(innerR * 0.24)));
+      const nameFont = Math.max(9, Math.min(11, Math.round(innerR * 0.18)));
+      const maxHubW = Math.max(44, (innerR - 10) * 1.78);
+
       if (hovered) {
         highlightArc(hovered, hoverStroke, 2.2, hoverTint);
 
-        const hubBg = theme === 'light' ? '#ffffff' : '#171b21';
-        const textPrimary = theme === 'light' ? '#14191f' : '#eef2f6';
-        const textMuted = theme === 'light' ? '#57606a' : '#9a9aa2';
+        const hubBg = isLight ? '#ffffff' : '#19191b';
+        const textPrimary = isLight ? '#171717' : '#ededed';
+        const textMuted = isLight ? '#6e6e76' : '#8e8e94';
 
         ctx.beginPath();
         ctx.arc(cx, cy, innerR - 2, 0, Math.PI * 2);
@@ -453,34 +439,48 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
         ctx.strokeStyle = accent;
         ctx.stroke();
 
-        ctx.fillStyle = textPrimary;
-        ctx.font = '600 14px ui-monospace, SFMono-Regular, Menlo, monospace';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        ctx.fillText(formatBytes(hovered.size), cx, cy - 10);
 
-        const hName =
-          hovered.node.name.length > 14 ? `${hovered.node.name.slice(0, 12)}…` : hovered.node.name;
+        ctx.fillStyle = textPrimary;
+        ctx.font = `600 ${valFont}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+        ctx.fillText(fitCanvasText(ctx, formatBytes(hovered.size), maxHubW), cx, cy - nameFont * 1.15);
+
         ctx.fillStyle = textMuted;
-        ctx.font = '500 11px system-ui, -apple-system, sans-serif';
-        ctx.fillText(hName, cx, cy + 7);
+        ctx.font = `500 ${nameFont}px system-ui, -apple-system, sans-serif`;
+        ctx.fillText(fitCanvasText(ctx, hovered.node.name, maxHubW), cx, cy + 2);
 
         ctx.fillStyle = accent;
-        ctx.font = '600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
-        ctx.fillText(`${(hovered.fraction * 100).toFixed(1)}%`, cx, cy + 23);
+        ctx.font = `600 ${Math.max(9, nameFont)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+        ctx.fillText(`${(hovered.fraction * 100).toFixed(1)}%`, cx, cy + nameFont * 1.45);
       }
+
       if (selectedArc) {
         highlightArc(selectedArc, accent, 2.6);
       }
-      if (hubHovered && breadcrumbs.length > 1) {
+
+      // Subtle hover-only upward chevron indicator when hovering hub with a parent folder
+      if (hubHovered && canUp && !hovered) {
         ctx.beginPath();
         ctx.arc(cx, cy, innerR - 2, 0, Math.PI * 2);
         ctx.strokeStyle = accent;
-        ctx.lineWidth = 2.2;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        const chevY = cy - innerR + Math.max(10, innerR * 0.24);
+        const chevHalf = Math.max(4, Math.min(6, innerR * 0.09));
+        ctx.beginPath();
+        ctx.moveTo(cx - chevHalf, chevY + chevHalf * 0.6);
+        ctx.lineTo(cx, chevY - chevHalf * 0.4);
+        ctx.lineTo(cx + chevHalf, chevY + chevHalf * 0.6);
+        ctx.strokeStyle = accent;
+        ctx.lineWidth = 1.6;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
         ctx.stroke();
       }
     },
-    [breadcrumbs.length, geometry, selectedArc, size, theme],
+    [canUp, geometry, selectedArc, size, theme],
   );
 
   useEffect(() => {
@@ -498,7 +498,7 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
       hoveredRef.current = hit;
       hoveredIdRef.current = hit?.id ?? null;
       hubHoverRef.current = onHub;
-      canvas.style.cursor = hit || (onHub && breadcrumbs.length > 1) ? 'pointer' : 'default';
+      canvas.style.cursor = hit || (onHub && canUp) ? 'pointer' : 'default';
       drawOverlay(hit, onHub);
       setActiveHoverPath(hit && !hit.isOther ? hit.node.path : null);
 
@@ -554,13 +554,13 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
   const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const { onHub, arc: hit } = hitTestClientPoint(e.clientX, e.clientY);
     if (onHub) {
-      navigateParent();
+      goUp();
       return;
     }
     if (!hit || hit.isOther) return;
     setSelectedArc(hit);
     if (hit.node.is_dir && ((hit.node.children && hit.node.children.length > 0) || hit.node.truncated)) {
-      zoomToNode(hit.node);
+      zoomTo(hit.node);
     }
   };
 
@@ -604,16 +604,16 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
           label: 'Zoom In',
           icon: <Folder size={14} strokeWidth={1.5} />,
           shortcut: '⏎',
-          onSelect: () => zoomToNode(node),
+          onSelect: () => zoomTo(node),
         });
       }
-      if (node === zoomNode && breadcrumbs.length >= 2) {
+      if (node === zoomNode && canUp) {
         items.push({
           id: 'zoom-out',
           label: 'Zoom Out',
           icon: <ArrowUp size={14} strokeWidth={1.5} />,
           shortcut: '⌫',
-          onSelect: navigateParent,
+          onSelect: goUp,
         });
       }
       if (onOpenInTreemap) {
@@ -627,13 +627,31 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
           });
         }
       }
+      if (!node.is_dir && product.can_quick_look && onQuickLook) {
+        items.push({
+          id: 'quick-look',
+          label: 'Quick Look',
+          icon: <Eye size={14} strokeWidth={1.5} />,
+          shortcut: 'Space',
+          separatorBefore: items.length > 0,
+          onSelect: () => onQuickLook(node.path),
+        });
+      }
       if (product.can_reveal_in_os) {
         items.push({
           id: 'reveal',
           label: product.reveal_label,
           icon: <ExternalLink size={14} strokeWidth={1.5} />,
-          separatorBefore: items.length > 0,
+          separatorBefore: items.length > 0 && !(!node.is_dir && product.can_quick_look && onQuickLook),
           onSelect: () => handleReveal(node.path),
+        });
+      }
+      if (product.can_open_terminal && onOpenInTerminal) {
+        items.push({
+          id: 'open-terminal',
+          label: 'Open in Terminal',
+          icon: <Terminal size={14} strokeWidth={1.5} />,
+          onSelect: () => onOpenInTerminal(node.path),
         });
       }
       items.push({
@@ -641,14 +659,14 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
         label: 'Copy Path',
         icon: <Copy size={14} strokeWidth={1.5} />,
         shortcut: `${mod}C`,
-        separatorBefore: !product.can_reveal_in_os && items.length > 0,
+        separatorBefore: !product.can_reveal_in_os && !product.can_open_terminal && items.length > 0,
         onSelect: () => handleCopyPath(node.path),
       });
       if (node !== rootNode) {
         items.push({
           id: 'collect',
           label: isCollected ? 'Unstage from Collector' : 'Stage in Collector',
-          icon: isCollected ? <Check size={14} strokeWidth={1.75} /> : <Plus size={14} strokeWidth={1.75} />,
+          icon: isCollected ? <Check size={14} strokeWidth={1.5} /> : <Plus size={14} strokeWidth={1.5} />,
           separatorBefore: true,
           onSelect: () =>
             onToggleCollect({
@@ -671,21 +689,89 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
       setContextMenu({ x, y, title: node.name, items });
     },
     [
-      breadcrumbs.length,
+      canUp,
       collectedPaths,
+      goUp,
       handleCopyPath,
       handleReveal,
-      navigateParent,
       onFindDuplicates,
+      onOpenInTerminal,
       onOpenInTreemap,
+      onQuickLook,
       onToggleCollect,
+      product.can_open_terminal,
+      product.can_quick_look,
       product.can_reveal_in_os,
       product.reveal_label,
       rootNode,
       zoomNode,
-      zoomToNode,
+      zoomTo,
     ],
   );
+
+  // Keyboard parity: Cmd/Ctrl+C, Space (Quick Look), Shift+F10/ContextMenu, Escape
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (contextMenu || document.querySelector('dialog[open]')) return;
+      const tag = document.activeElement?.tagName;
+      if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+
+      const selectedNode = selectedArc && !selectedArc.isOther ? selectedArc.node : null;
+      const target = selectedNode || zoomNode;
+
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c') {
+        const sel = window.getSelection?.();
+        if (sel && sel.toString().length > 0) return;
+        if (target) {
+          e.preventDefault();
+          handleCopyPath(target.path);
+        }
+        return;
+      }
+
+      if (e.key === ' ' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        if (selectedNode && !selectedNode.is_dir && product.can_quick_look && onQuickLook) {
+          e.preventDefault();
+          onQuickLook(selectedNode.path);
+        }
+        return;
+      }
+
+      if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+        if (target) {
+          e.preventDefault();
+          openMenuForNode(
+            target,
+            Math.round(window.innerWidth * 0.5),
+            Math.round(window.innerHeight * 0.45),
+          );
+        }
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        if (selectedArc) {
+          e.preventDefault();
+          setSelectedArc(null);
+        } else if (canUp) {
+          e.preventDefault();
+          goUp();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    canUp,
+    contextMenu,
+    goUp,
+    handleCopyPath,
+    onQuickLook,
+    openMenuForNode,
+    product.can_quick_look,
+    selectedArc,
+    zoomNode,
+  ]);
 
   const handleCanvasContextMenu = (e: React.MouseEvent<HTMLCanvasElement>) => {
     e.preventDefault();
@@ -703,11 +789,8 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
   if (!rootNode) {
     return (
       <div className="empty-state">
-        <Disc size={28} strokeWidth={1.5} aria-hidden="true" />
+        <Disc size={24} strokeWidth={1.5} aria-hidden="true" />
         <div className="empty-state-title">No scan loaded</div>
-        <div className="empty-state-desc">
-          Run a scan to inspect storage in concentric radial rings and stage items in the Collector.
-        </div>
       </div>
     );
   }
@@ -715,28 +798,69 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
   const parentSize = Math.max(1, zoomMetricSize || 1);
   const isHydratingCurrent = Boolean(zoomNode && hydratingPaths?.has(zoomNode.path));
   const selectedNode = selectedArc && !selectedArc.isOther ? selectedArc.node : null;
+  const palette = theme === 'light' ? BRANCH_PALETTE_LIGHT : BRANCH_PALETTE_DARK;
 
   return (
     <div className="sunburst-view">
       <div className="treemap-bar">
-        <div className="breadcrumbs" role="navigation" aria-label="Sunburst path">
-          {breadcrumbs.map((crumb, idx) => (
-            <React.Fragment key={crumb.path}>
-              {idx > 0 && <span className="crumb-sep">/</span>}
-              <button
-                type="button"
-                className={`crumb-btn ${idx === breadcrumbs.length - 1 ? 'active' : ''}`}
-                onClick={() => zoomToNode(crumb)}
-              >
-                {crumb.name || crumb.path}
-              </button>
-            </React.Fragment>
-          ))}
-          {isHydratingCurrent && (
-            <span className="hydrating-pill" role="status">
-              Loading folder…
-            </span>
-          )}
+        <div className="treemap-nav-left">
+          <div className="nav-history-group" role="group" aria-label="Folder navigation">
+            <button
+              type="button"
+              className="nav-icon-btn"
+              disabled={!canBack}
+              onClick={back}
+              aria-label="Back"
+              title="Back"
+            >
+              <ArrowLeft size={14} strokeWidth={1.5} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="nav-icon-btn"
+              disabled={!canForward}
+              onClick={forward}
+              aria-label="Forward"
+              title="Forward"
+            >
+              <ArrowRight size={14} strokeWidth={1.5} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="nav-icon-btn"
+              disabled={!canUp}
+              onClick={goUp}
+              aria-label="Up one folder"
+              title="Up"
+            >
+              <ArrowUp size={14} strokeWidth={1.5} aria-hidden="true" />
+            </button>
+          </div>
+
+          <div ref={breadcrumbsRef} className="breadcrumbs" role="navigation" aria-label="Sunburst path">
+            {breadcrumbs.map((crumb, idx) => (
+              <React.Fragment key={crumb.path}>
+                {idx > 0 && (
+                  <span className="crumb-sep" aria-hidden="true">
+                    <ChevronRight size={12} strokeWidth={1.5} />
+                  </span>
+                )}
+                <button
+                  type="button"
+                  className={`crumb-btn ${idx === breadcrumbs.length - 1 ? 'active' : ''}`}
+                  onClick={() => idx < breadcrumbs.length - 1 && zoomTo(crumb)}
+                  title={crumb.path}
+                >
+                  {crumb.name || crumb.path}
+                </button>
+              </React.Fragment>
+            ))}
+            {isHydratingCurrent && (
+              <span className="hydrating-pill" role="status">
+                Loading…
+              </span>
+            )}
+          </div>
         </div>
 
         <div className="treemap-bar-actions">
@@ -772,17 +896,6 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
             <option value={4}>4</option>
             <option value={5}>5</option>
           </select>
-
-          <button
-            type="button"
-            className="dsm-btn dsm-btn-sm"
-            disabled={breadcrumbs.length < 2}
-            onClick={navigateParent}
-            title="Step up one folder (Backspace)"
-          >
-            <ArrowUp size={14} strokeWidth={1.5} />
-            <span>Up</span>
-          </button>
         </div>
       </div>
 
@@ -799,7 +912,7 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
           />
           {isHydratingCurrent && (
             <div className="sunburst-loading-overlay">
-              <span className="hydrating-pill">Loading folder…</span>
+              <span className="hydrating-pill">Loading…</span>
             </div>
           )}
           <div
@@ -839,7 +952,7 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
               const swatch = matchedArc
                 ? arcColor(matchedArc, theme)
                 : child.is_dir
-                  ? BRANCH_PALETTE[idx % BRANCH_PALETTE.length]
+                  ? palette[idx % palette.length]
                   : getExtensionColor(child.ext);
 
               return (
@@ -858,7 +971,7 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
                     className="sunburst-row-main"
                     onClick={() => {
                       if (child.is_dir && ((child.children && child.children.length > 0) || child.truncated)) {
-                        zoomToNode(child);
+                        zoomTo(child);
                       } else if (matchedArc) {
                         setSelectedArc(matchedArc);
                       }
@@ -893,7 +1006,7 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
                       openMenuForNode(child, rect.right - 220, rect.bottom + 4);
                     }}
                   >
-                    <MoreHorizontal size={15} strokeWidth={1.5} aria-hidden="true" />
+                    <MoreHorizontal size={14} strokeWidth={1.5} aria-hidden="true" />
                   </button>
                 </div>
               );
@@ -922,7 +1035,7 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
                   openMenuForNode(selectedNode, rect.right - 220, rect.top - 200);
                 }}
               >
-                <MoreHorizontal size={16} strokeWidth={1.5} aria-hidden="true" />
+                <MoreHorizontal size={14} strokeWidth={1.5} aria-hidden="true" />
               </button>
             </div>
           </>
@@ -942,13 +1055,13 @@ export const SunburstView: React.FC<SunburstViewProps> = ({
                   className="row-menu-btn"
                   aria-haspopup="menu"
                   aria-label={`Actions for ${zoomNode.name}`}
-                  title="Folder actions"
+                  title="Actions"
                   onClick={(e) => {
                     const rect = e.currentTarget.getBoundingClientRect();
                     openMenuForNode(zoomNode, rect.right - 220, rect.top - 200);
                   }}
                 >
-                  <MoreHorizontal size={16} strokeWidth={1.5} aria-hidden="true" />
+                  <MoreHorizontal size={14} strokeWidth={1.5} aria-hidden="true" />
                 </button>
               </div>
             )}

@@ -8,15 +8,31 @@ on:
     branches: [main]
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 jobs:
   test-linux:
     name: Test & Lint (Linux)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+
+      - name: Verify release tag matches workspace versions
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          CARGO_VER=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          WEB_VER=$(python3 -c "import json; print(json.load(open('web/package.json'))['version'])")
+          if [ "v${CARGO_VER}" != "${TAG}" ]; then
+            echo "::error::Tag ${TAG} does not match Cargo.toml workspace version ${CARGO_VER}"
+            exit 1
+          fi
+          if [ "${WEB_VER}" != "${CARGO_VER}" ]; then
+            echo "::error::web/package.json version (${WEB_VER}) does not match Cargo.toml version (${CARGO_VER})"
+            exit 1
+          fi
+          echo "Verified tag ${TAG} matches Cargo.toml (${CARGO_VER}) and web/package.json (${WEB_VER})."
 
       - name: Install Linux desktop dependencies
         run: |
@@ -37,7 +53,7 @@ jobs:
           tool: cargo-deny
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: npm
@@ -58,14 +74,14 @@ jobs:
           cargo test --workspace
           cargo test -p dirstat-server --all-features
 
-      - name: License policy check
-        run: cargo deny check licenses
+      - name: Advisory and license policy check
+        run: cargo deny check advisories licenses
 
   test-macos:
     name: Test & Lint (macOS)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -76,7 +92,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: npm
@@ -99,7 +115,7 @@ jobs:
     name: Test & Lint (Windows)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -110,7 +126,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: npm
@@ -134,12 +150,13 @@ jobs:
     needs: test-linux
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup Zig
-        uses: goto-bus-stop/setup-zig@v2
+        uses: mlugg/setup-zig@v2
         with:
           version: 0.14.0
+          use-cache: false
 
       - name: Build & verify zero-CRT PE32 XP binary
         run: |
@@ -148,7 +165,7 @@ jobs:
           cp build/windows/dirstat-classic.exe "build/windows/dirstat-classic-${VERSION}-win32-xp.exe"
 
       - name: Upload DirStat Classic artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dirstat-windows-classic
           path: build/windows/dirstat-classic-*-win32-xp.exe
@@ -158,7 +175,7 @@ jobs:
     needs: test-windows
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -167,7 +184,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: npm
@@ -182,7 +199,7 @@ jobs:
         run: .\packaging\windows\package-windows.ps1
 
       - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dirstat-windows
           path: build/windows/DirStat-*-windows-x86_64.zip
@@ -191,8 +208,11 @@ jobs:
     name: Build SynDirStat SPKs & Docker
     needs: test-linux
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup Rust with musl targets
         uses: dtolnay/rust-toolchain@stable
@@ -203,9 +223,10 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Setup Zig
-        uses: goto-bus-stop/setup-zig@v2
+        uses: mlugg/setup-zig@v2
         with:
           version: 0.14.0
+          use-cache: false
 
       - name: Install cargo-zigbuild
         uses: taiki-e/install-action@v2
@@ -213,7 +234,7 @@ jobs:
           tool: cargo-zigbuild
 
       - name: Cache static ffmpeg
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             build/bin/ffmpeg-amd64
@@ -222,7 +243,7 @@ jobs:
           key: assets-ffmpeg-7.1.1-${{ hashFiles('scripts/build-ffmpeg.sh') }}
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: npm
@@ -238,27 +259,36 @@ jobs:
         run: ./scripts/build-ffmpeg.sh
 
       - name: Cross-compile SynDirStat & assemble SPKs
+        env:
+          SKIP_WEB_BUILD: '1'
         run: |
           ./scripts/build-synology.sh
           ./scripts/package-synology.sh
 
       - name: Upload SPK artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: syndirstat-spks
           path: packages/syndirstat/*.spk
 
+      - name: Compute Docker image version tag
+        id: docker_meta
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
       - name: Set up QEMU & Buildx
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@v4
 
       - name: Set up Docker Buildx
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Login to GHCR
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -266,7 +296,7 @@ jobs:
 
       - name: Build & push multi-arch SynDirStat Docker image
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: packaging/synology/Dockerfile.ci
@@ -275,13 +305,22 @@ jobs:
           tags: |
             ghcr.io/cwmoriarty/dirstat/syndirstat:latest
             ghcr.io/cwmoriarty/dirstat/syndirstat:${{ github.ref_name }}
+            ghcr.io/cwmoriarty/dirstat/syndirstat:${{ steps.docker_meta.outputs.version }}
 
   build-linux:
-    name: Build LinDirStat (.deb & .tar.gz)
+    name: Build LinDirStat (${{ matrix.arch }})
     needs: test-linux
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Linux desktop dependencies
         run: |
@@ -293,9 +332,11 @@ jobs:
 
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.arch }}
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: npm
@@ -309,9 +350,9 @@ jobs:
         run: ./packaging/linux/package-linux.sh
 
       - name: Upload Linux artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: lindirstat-linux
+          name: lindirstat-linux-${{ matrix.arch }}
           path: |
             build/linux/*.deb
             build/linux/*.tar.gz
@@ -321,7 +362,7 @@ jobs:
     needs: test-macos
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -330,7 +371,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: npm
@@ -344,7 +385,7 @@ jobs:
         run: ./packaging/macos/package-macos.sh
 
       - name: Upload macOS artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: finderstat-macos
           path: build/macos/*.dmg
@@ -354,28 +395,31 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [build-windows, build-windows-classic, build-synology, build-linux, build-macos]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download Windows artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: dirstat-windows*
           path: dist/windows
           merge-multiple: true
 
       - name: Download macOS artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: finderstat-macos
           path: dist/macos
 
       - name: Download Linux artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
-          name: lindirstat-linux
+          pattern: lindirstat-linux-*
           path: dist/linux
+          merge-multiple: true
 
       - name: Download Synology artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: syndirstat-spks
           path: dist/synology
@@ -387,7 +431,7 @@ jobs:
           done
 
       - name: Publish Windows DirStat & Classic release on cwmoriarty/dirstat
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: dist/windows/*
           generate_release_notes: true
@@ -397,8 +441,9 @@ jobs:
           GH_TOKEN: ${{ secrets.RELEASE_DISPATCH_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
           if [ -z "$GH_TOKEN" ]; then
-            echo "RELEASE_DISPATCH_TOKEN secret not set; skipping cross-repo Option C mirror."
+            echo "::warning::RELEASE_DISPATCH_TOKEN secret is not set; skipping automatic cross-repo Option C mirror (manual sync to finderstat, lindirstat, and syndirstat is required)."
             exit 0
           fi
           publish_repo() {

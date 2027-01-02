@@ -31,7 +31,7 @@ function availableActions(product: ProductProfile): { key: RemediationAction; la
     });
   }
   list.push({ key: 'hardlink', label: 'Replace with hardlink' });
-  list.push({ key: 'delete', label: 'Permanent delete' });
+  list.push({ key: 'delete', label: 'Delete permanently' });
   return list;
 }
 
@@ -234,7 +234,7 @@ export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
 
   return (
     <>
-      <aside className="remediation-drawer" aria-label="Remediation plan">
+      <aside className="remediation-drawer" aria-label="Remediation">
         <div className="remediation-drawer-main">
           <div className="remediation-summary">
             <div className="remediation-count">
@@ -250,7 +250,7 @@ export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
                 onClick={onClearSelection}
                 disabled={executing}
               >
-                <X size={12} strokeWidth={1.75} aria-hidden="true" />
+                <X size={12} strokeWidth={1.5} aria-hidden="true" />
                 <span>Clear</span>
               </button>
             </div>
@@ -258,7 +258,7 @@ export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
             {plan && (
               <div className="remediation-metrics tabular">
                 <div className="remediation-metric">
-                  <span className="text-muted">Apparent saved</span>
+                  <span className="text-muted">Apparent</span>
                   <strong>{formatBytes(plan.apparent_bytes)}</strong>
                 </div>
                 <div className="remediation-metric">
@@ -300,7 +300,7 @@ export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
                   onChange={(e) => setCreateRecycleIfMissing(e.target.checked)}
                   disabled={executing}
                 />
-                <span>Create #recycle if missing</span>
+                <span>Create #recycle</span>
               </label>
             )}
 
@@ -312,7 +312,7 @@ export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
                   onChange={(e) => setConfirmPermanent(e.target.checked)}
                   disabled={executing}
                 />
-                <span>Confirm permanent delete</span>
+                <span>Confirm permanent</span>
               </label>
             )}
 
@@ -322,7 +322,7 @@ export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
               onClick={handleDryRun}
               disabled={planning || executing}
             >
-              <Eye size={14} strokeWidth={1.75} aria-hidden="true" />
+              <Eye size={14} strokeWidth={1.5} aria-hidden="true" />
               <span>Dry run</span>
             </button>
 
@@ -332,7 +332,7 @@ export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
               onClick={handleOpenConfirm}
               disabled={!canExecute}
             >
-              <Play size={14} strokeWidth={1.75} aria-hidden="true" />
+              <Play size={14} strokeWidth={1.5} aria-hidden="true" />
               <span>{executing ? 'Running' : 'Execute'}</span>
             </button>
           </div>
@@ -346,24 +346,22 @@ export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
           <div className="remediation-notices">
             {cloudSyncCount > 0 && (action === 'recycle' || action === 'delete') && (
               <span className="remediation-notice text-warn">
-                <AlertTriangle size={13} strokeWidth={1.75} aria-hidden="true" />
+                <AlertTriangle size={14} strokeWidth={1.5} aria-hidden="true" />
                 <span>
-                  {cloudSyncCount} {cloudSyncCount === 1 ? 'target is' : 'targets are'} inside a cloud-synced folder. Removing them also deletes synced copies in cloud storage.
+                  {cloudSyncCount} cloud-synced {cloudSyncCount === 1 ? 'target' : 'targets'} — deletion removes cloud copies
                 </span>
               </span>
             )}
-            {planning && <span className="text-muted">Calculating physical space freed…</span>}
+            {planning && <span className="text-muted">Calculating…</span>}
             {plan && plan.pinned_bytes > 0 && (
               <span className="remediation-notice text-warn">
-                <AlertTriangle size={13} strokeWidth={1.75} aria-hidden="true" />
-                <span>
-                  {formatBytes(plan.pinned_bytes)} pinned by snapshots or shared extents.
-                </span>
+                <AlertTriangle size={14} strokeWidth={1.5} aria-hidden="true" />
+                <span>{formatBytes(plan.pinned_bytes)} pinned by snapshots or shared extents</span>
               </span>
             )}
             {plan?.warnings.map((w, idx) => (
               <span key={idx} className="remediation-notice text-warn">
-                <AlertTriangle size={13} strokeWidth={1.75} aria-hidden="true" />
+                <AlertTriangle size={14} strokeWidth={1.5} aria-hidden="true" />
                 <span>{w}</span>
               </span>
             ))}
@@ -373,7 +371,6 @@ export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
         )}
       </aside>
 
-      {/* Bulk remediation confirmation modal */}
       <dialog
         ref={confirmDialogRef}
         aria-labelledby={confirmTitleId}
@@ -428,7 +425,7 @@ export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
             {plan && (
               <>
                 <div className="summary-row">
-                  <span>Apparent saved</span>
+                  <span>Apparent</span>
                   <strong className="tabular">{formatBytes(plan.apparent_bytes)}</strong>
                 </div>
                 <div className="summary-row">
@@ -444,26 +441,23 @@ export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
           {cloudSyncCount > 0 && (action === 'recycle' || action === 'delete') && (
             <div className="access-callout" style={{ marginTop: 0 }} role="alert">
               <div className="access-callout-title">
-                <AlertTriangle size={14} strokeWidth={1.75} aria-hidden="true" />
+                <AlertTriangle size={14} strokeWidth={1.5} aria-hidden="true" />
                 <span>
-                  {cloudSyncCount} {cloudSyncCount === 1 ? 'item is' : 'items are'} in a cloud-synced folder
+                  {cloudSyncCount} cloud-synced {cloudSyncCount === 1 ? 'item' : 'items'} — deletion removes cloud copies
                 </span>
               </div>
-              <p className="text-secondary" style={{ fontSize: '12px', marginTop: '4px' }}>
-                Removing synced files also deletes them from cloud storage and other synced devices.
-              </p>
             </div>
           )}
 
           {action === 'delete' && (
-            <p className="text-danger" style={{ fontSize: '12.5px' }}>
-              Permanent deletion cannot be undone.
+            <p className="text-danger" style={{ fontSize: '12px' }}>
+              Permanent deletion cannot be undone
             </p>
           )}
 
           {execOutcome && (
             <div className="collector-preview-box">
-              <strong>Completed with errors:</strong> {execOutcome.succeeded} succeeded, {execOutcome.failed} failed ·{' '}
+              <strong>Errors:</strong> {execOutcome.succeeded} succeeded, {execOutcome.failed} failed ·{' '}
               <span className="tabular">{formatBytes(execOutcome.physical_freed_bytes)}</span> freed
               {failedItems.length > 0 && (
                 <ul className="collector-err-list">
@@ -508,7 +502,6 @@ export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
         </div>
       </dialog>
 
-      {/* Dry-run preview modal */}
       <dialog
         ref={dryRunDialogRef}
         aria-labelledby={dryRunTitleId}
@@ -535,7 +528,7 @@ export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
       >
         <div className="dsm-dialog-head">
           <h1 id={dryRunTitleId} className="dsm-dialog-title">
-            Dry run preview
+            Dry run
           </h1>
           <form method="dialog">
             <button ref={dryRunCloseBtnRef} type="submit" className="dsm-btn dsm-btn-sm" autoFocus>
@@ -557,12 +550,10 @@ export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
               </div>
               <div className="diff-stat-item">
                 <span>Skipped / failed</span>
-                <strong className={notReadyCount > 0 ? 'text-warn' : ''}>
-                  {notReadyCount}
-                </strong>
+                <strong className={notReadyCount > 0 ? 'text-warn' : ''}>{notReadyCount}</strong>
               </div>
               <div className="diff-stat-item">
-                <span>Apparent saved</span>
+                <span>Apparent</span>
                 <strong>{formatBytes(dryRunOutcome.apparent_bytes)}</strong>
               </div>
               <div className="diff-stat-item">
@@ -585,10 +576,18 @@ export const RemediationDrawer: React.FC<RemediationDrawerProps> = ({
                 <tbody>
                   {dryRunOutcome.results.map((item) => (
                     <tr key={`${item.group_id}:${item.target_path}`}>
-                      <td className="mono" style={{ maxWidth: '280px', overflow: 'hidden', textOverflow: 'ellipsis' }} title={item.target_path}>
+                      <td
+                        className="mono"
+                        style={{ maxWidth: '280px', overflow: 'hidden', textOverflow: 'ellipsis' }}
+                        title={item.target_path}
+                      >
                         {item.target_path}
                       </td>
-                      <td className="mono text-secondary" style={{ maxWidth: '260px', overflow: 'hidden', textOverflow: 'ellipsis' }} title={item.dest_path || item.keeper_path}>
+                      <td
+                        className="mono text-secondary"
+                        style={{ maxWidth: '260px', overflow: 'hidden', textOverflow: 'ellipsis' }}
+                        title={item.dest_path || item.keeper_path}
+                      >
                         {item.dest_path || item.keeper_path}
                       </td>
                       <td className="num tabular">{formatBytes(item.apparent_bytes)}</td>

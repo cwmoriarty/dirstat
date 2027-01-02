@@ -53,5 +53,7 @@
   <string>FinderStat needs access to your Downloads folder to analyze disk usage and find duplicate files.</string>
   <key>NSRemovableVolumesUsageDescription</key>
   <string>FinderStat needs access to removable volumes to analyze disk usage and find duplicate files.</string>
+  <key>NSNetworkVolumesUsageDescription</key>
+  <string>FinderStat accesses network volumes to calculate disk usage and locate large files.</string>
 </dict>
 </plist>

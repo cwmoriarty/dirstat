@@ -19,6 +19,7 @@ use dirstat_scan::models::{
     ScanSnapshot, VideoDedupeParams, now_rfc3339,
 };
 use dirstat_scan::platform::{PlatformOps, PoolInfo, RealPlatform};
+use dirstat_scan::product::ProductKind;
 use dirstat_scan::remediate::{KeepPolicy, apply_keep_policy};
 use dirstat_scan::volumes::discover_volumes;
 use futures_util::stream;
@@ -318,6 +319,7 @@ pub(super) async fn run_scheduled_dedupe(
     mode: DedupeMode,
     dedupe_alert_gb: f64,
     allow_local_webhooks: bool,
+    product: ProductKind,
 ) -> ScheduledRunOutcome {
     if dedupe_active
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -404,6 +406,7 @@ pub(super) async fn run_scheduled_dedupe(
                 report.physical_reclaimable_bytes,
                 bloat_total_bytes,
                 allow_local_webhooks,
+                product,
             )
             .await
         {

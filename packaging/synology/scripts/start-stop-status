@@ -25,14 +25,22 @@ daemon_status() {
 start_daemon() {
     if daemon_status; then
         echo "SynDirStat is already running."
-        exit 0
+        return 0
     fi
     rm -f "${PID_FILE}"
 
     mkdir -p "${SYNOPKG_PKGVAR}"
     nohup "${BIN}" --host 0.0.0.0 --port 8742 --data-dir "${SYNOPKG_PKGVAR}" >"${LOG_FILE}" 2>&1 &
-    echo $! >"${PID_FILE}"
+    pid=$!
+    echo "${pid}" >"${PID_FILE}"
+    sleep 1
+    if ! kill -0 "${pid}" 2>/dev/null; then
+        rm -f "${PID_FILE}"
+        echo "SynDirStat failed to start; see ${LOG_FILE}." >&2
+        return 1
+    fi
     echo "SynDirStat started on port 8742."
+    return 0
 }
 
 stop_daemon() {
@@ -59,7 +67,7 @@ stop_daemon() {
 case "$1" in
     start)
         start_daemon
-        exit 0
+        exit $?
         ;;
     stop)
         stop_daemon
@@ -71,7 +79,7 @@ case "$1" in
             exit 0
         else
             echo "SynDirStat is stopped."
-            exit 1
+            exit 3
         fi
         ;;
     log)
@@ -82,7 +90,7 @@ case "$1" in
         stop_daemon
         sleep 1
         start_daemon
-        exit 0
+        exit $?
         ;;
     *)
         echo "Usage: $0 {start|stop|restart|status|log}"

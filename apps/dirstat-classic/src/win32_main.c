@@ -54,9 +54,40 @@
 #ifndef LVS_EX_DOUBLEBUFFER
 #define LVS_EX_DOUBLEBUFFER 0x00010000
 #endif
+#ifndef LVSICF_NOINVALIDATEALL
+#define LVSICF_NOINVALIDATEALL 0x00000001
+#endif
+#ifndef LVSICF_NOSCROLL
+#define LVSICF_NOSCROLL 0x00000002
+#endif
+#ifndef PBS_SMOOTH
+#define PBS_SMOOTH 0x01
+#endif
+#ifndef PBS_MARQUEE
+#define PBS_MARQUEE 0x08
+#endif
+#ifndef PBM_SETPOS
+#define PBM_SETPOS (WM_USER + 2)
+#endif
+#ifndef PBM_SETRANGE32
+#define PBM_SETRANGE32 (WM_USER + 6)
+#endif
+#ifndef PBM_SETMARQUEE
+#define PBM_SETMARQUEE (WM_USER + 10)
+#endif
+#ifndef SB_SETPARTS
+#define SB_SETPARTS (WM_USER + 4)
+#endif
+#ifndef SB_GETRECT
+#define SB_GETRECT (WM_USER + 10)
+#endif
 #ifndef IDI_APP_ICON
 #define IDI_APP_ICON 1
 #endif
+
+/* Compile-time ABI assertions for XP-safe 32-bit pointer InterlockedExchange & UTF-16 WCHAR */
+typedef char ds_static_assert_ptr32[(sizeof(void *) == sizeof(LONG)) ? 1 : -1];
+typedef char ds_static_assert_wchar16[(sizeof(WCHAR) == sizeof(uint16_t)) ? 1 : -1];
 
 /* ============================================================================
  * Zero-CRT compiler intrinsics & x86 Windows stack guard-page probes
@@ -311,6 +342,7 @@ static void format_u32_w(uint32_t val, WCHAR *out, int cap) {
 #define ID_EDIT_FILTER   109
 #define ID_LISTVIEW      110
 #define ID_STATUSBAR     111
+#define ID_PROGRESSBAR   112
 
 #define IDM_CTX_ZOOM     201
 #define IDM_CTX_REVEAL   202
@@ -324,9 +356,10 @@ static void format_u32_w(uint32_t val, WCHAR *out, int cap) {
 #define DS_MAX_RECTS     2048
 #define DS_SB_STACK_CAP  1024
 
-/* Hardlink check threshold: checking >= 4 MiB files captures large deduped data
- * while skipping ~99% of CreateFileW syscalls for 5-20x faster scans. */
-#define DS_HARDLINK_MIN_BYTES (4ULL * 1024ULL * 1024ULL)
+/* Hardlink dedupe thresholds: 64 KiB globally (4 KiB inside WinSxS) catches
+ * hardlinked Windows system DLLs without double-counting 2-5 GB. */
+#define DS_HARDLINK_MIN_BYTES        (64ULL * 1024ULL)
+#define DS_HARDLINK_WINSXS_MIN_BYTES (4ULL * 1024ULL)
 
 /* ============================================================================
  * Scan Arena & Dynamic Path Builders (Zero Fixed-Depth / Path Limits)
@@ -538,8 +571,26 @@ static int to_extended_path_into(const WCHAR *in, WCHAR **buf, size_t *cap) {
 }
 
 /* ============================================================================
- * Application State
+ * Live Scan Progress Packet & Application State
  * ============================================================================ */
+
+typedef struct {
+    int32_t node_idx;
+    int32_t branch_idx;
+    uint8_t in_winsxs;
+} ScanStackItem;
+
+typedef struct {
+    uint32_t gen;
+    uint32_t total_files;
+    uint32_t total_dirs;
+    uint64_t total_bytes;
+    uint64_t total_alloc;
+    uint64_t vol_used_bytes;
+    int32_t branch_count;
+    DsLiveBranchSnap branches[DS_LIVE_SNAP_MAX];
+    WCHAR cur_path[260];
+} LiveProgressPacket;
 
 typedef struct {
     HWND hwnd;
@@ -554,6 +605,7 @@ typedef struct {
     HWND edit_filter;
     HWND listview;
     HWND statusbar;
+    HWND progressbar;
 
     HFONT ui_font;
     HFONT bold_font;
@@ -566,8 +618,10 @@ typedef struct {
     WCHAR *queued_scan_path;
     volatile LONG cancel_flag;
     volatile LONG scan_running;
-    volatile LONG progress_files;
-    volatile LONG progress_dirs;
+    volatile LONG live_pkt;             /* Lock-free XP-safe 32-bit pointer handoff */
+    LiveProgressPacket *live_view_pkt;  /* UI-owned latest live progress snapshot */
+    int live_view_active;               /* 1 while ListView/Chart display live scan progress */
+    int progress_mode;                  /* 0 = hidden, 1 = marquee, 2 = determinate */
 
     int32_t current_dir;
     int32_t hovered_node;
@@ -585,6 +639,9 @@ typedef struct {
     DsRect *rects;
     int rect_count;
     DsSunburstFrame *sb_scratch;
+
+    DsNode live_nodes[DS_LIVE_SNAP_MAX + 1];
+    int32_t live_children[DS_LIVE_SNAP_MAX];
 
     int32_t *list_nodes;
     int list_count;
@@ -604,6 +661,15 @@ static void start_scan_path(const WCHAR *path);
 static void request_scan_path(const WCHAR *path);
 static void refresh_layout_and_list(void);
 static void recompute_chart_layout(void);
+
+static void drain_live_packets(void) {
+    LiveProgressPacket *pending = (LiveProgressPacket *)(uintptr_t)InterlockedExchange(&g_app.live_pkt, 0);
+    if (pending) ds_free(pending);
+    if (g_app.live_view_pkt) {
+        ds_free(g_app.live_view_pkt);
+        g_app.live_view_pkt = NULL;
+    }
+}
 
 static int sc(int px) {
     return MulDiv(px, (int)(g_app.dpi ? g_app.dpi : 96u), 96);
@@ -832,6 +898,75 @@ typedef HANDLE (WINAPI *FindFirstFileExWFn)(
     LPCWSTR, FINDEX_INFO_LEVELS, LPVOID, FINDEX_SEARCH_OPS, LPVOID, DWORD
 );
 
+static void emit_live_progress(
+    uint32_t gen,
+    const ScanArena *arena,
+    const DsLiveBranch *branches,
+    int active_branches,
+    uint32_t total_files,
+    uint32_t total_dirs,
+    uint64_t total_bytes,
+    uint64_t total_alloc,
+    uint64_t vol_used_bytes,
+    const WCHAR *cur_path
+) {
+    LiveProgressPacket *pkt = (LiveProgressPacket *)ds_alloc(sizeof(LiveProgressPacket));
+    if (!pkt) return;
+
+    pkt->gen = gen;
+    pkt->total_files = total_files;
+    pkt->total_dirs = total_dirs;
+    pkt->total_bytes = total_bytes;
+    pkt->total_alloc = total_alloc;
+    pkt->vol_used_bytes = vol_used_bytes;
+
+    if (branches && active_branches > 0) {
+        int top_idx[DS_LIVE_SNAP_MAX];
+        int n = ds_select_top_live_branches(branches, active_branches, top_idx, DS_LIVE_SNAP_MAX);
+        pkt->branch_count = n;
+        for (int i = 0; i < n; i++) {
+            const DsLiveBranch *src = &branches[top_idx[i]];
+            DsLiveBranchSnap *dst = &pkt->branches[i];
+            dst->size = src->size;
+            dst->allocated = src->allocated;
+            dst->files = src->files;
+            dst->is_dir = src->is_dir;
+            dst->is_overflow = src->is_overflow;
+            dst->color_idx = src->color_idx;
+            if (!src->is_overflow && src->name_len > 0 && arena->names) {
+                uint16_t copy_len = src->name_len;
+                if (copy_len >= DS_LIVE_NAME_MAX) copy_len = DS_LIVE_NAME_MAX - 1;
+                memcpy(dst->name, arena->names + src->name_off, (size_t)copy_len * sizeof(WCHAR));
+                dst->name[copy_len] = 0;
+                dst->name_len = copy_len;
+            } else {
+                dst->name[0] = 0;
+                dst->name_len = 0;
+            }
+        }
+    }
+
+    if (cur_path && cur_path[0]) {
+        WCHAR clean_path[260];
+        if (wlen(cur_path) < 260) {
+            ds_strip_extended_prefix_u16((const uint16_t *)cur_path, (uint16_t *)clean_path, 260);
+            ds_abbreviate_path_u16((const uint16_t *)clean_path, (uint16_t *)pkt->cur_path, 260);
+        } else {
+            ds_abbreviate_path_u16((const uint16_t *)cur_path, (uint16_t *)pkt->cur_path, 260);
+        }
+    }
+
+    LiveProgressPacket *old = (LiveProgressPacket *)(uintptr_t)InterlockedExchange(
+        &g_app.live_pkt, (LONG)(uintptr_t)pkt
+    );
+    if (old) {
+        ds_free(old);
+    } else if (!PostMessageW(g_app.hwnd, WM_SCAN_PROGRESS, (WPARAM)gen, 0)) {
+        LiveProgressPacket *reclaim = (LiveProgressPacket *)(uintptr_t)InterlockedExchange(&g_app.live_pkt, 0);
+        if (reclaim) ds_free(reclaim);
+    }
+}
+
 static DWORD WINAPI scan_worker_proc(LPVOID param) {
     ScanJob *job = (ScanJob *)param;
     uint32_t gen = job ? job->gen : 0u;
@@ -860,6 +995,23 @@ static DWORD WINAPI scan_worker_proc(LPVOID param) {
         }
     }
 
+    /* Obtain volume used bytes on drive roots (X:\) for determinate progress bar. */
+    uint64_t vol_used_bytes = 0;
+    {
+        uint16_t drv_letter = 0;
+        if (ds_is_drive_root_u16((const uint16_t *)arena->root_path, &drv_letter)) {
+            WCHAR drv[4] = { (WCHAR)drv_letter, L':', L'\\', 0 };
+            ULARGE_INTEGER free_avail, vol_total, vol_free;
+            if (GetDiskFreeSpaceExW(drv, &free_avail, &vol_total, &vol_free)) {
+                if (vol_total.QuadPart > vol_free.QuadPart) {
+                    vol_used_bytes = vol_total.QuadPart - vol_free.QuadPart;
+                } else if (vol_total.QuadPart > free_avail.QuadPart) {
+                    vol_used_bytes = vol_total.QuadPart - free_avail.QuadPart;
+                }
+            }
+        }
+    }
+
     /* Dynamically probe FindFirstFileExW ONLY on Win7+ (FindExInfoBasic + LARGE_FETCH).
      * Never appears in static ILT; falls back cleanly to FindFirstFileW on XP/Vista. */
     FindFirstFileExWFn pFindFirstFileExW = NULL;
@@ -875,8 +1027,17 @@ static DWORD WINAPI scan_worker_proc(LPVOID param) {
         }
     }
 
-    int32_t *stack = (int32_t *)ds_alloc_array(4096, sizeof(int32_t));
+    ScanStackItem *stack = (ScanStackItem *)ds_alloc_array(4096, sizeof(ScanStackItem));
     int32_t stack_cap = 4096, sp = 0;
+    DsLiveBranch *branches = (DsLiveBranch *)ds_alloc_array(DS_LIVE_MAX_BRANCHES + 1, sizeof(DsLiveBranch));
+    int32_t branch_count = 0;
+    int overflow_used = 0;
+    if (branches) {
+        branches[DS_LIVE_MAX_BRANCHES].is_dir = 1;
+        branches[DS_LIVE_MAX_BRANCHES].is_overflow = 1;
+        branches[DS_LIVE_MAX_BRANCHES].color_idx = 9;
+    }
+
     PathBuilder pb = { 0 };
     WCHAR *ext_pattern = NULL;
     size_t ext_pattern_cap = 0;
@@ -887,12 +1048,26 @@ static DWORD WINAPI scan_worker_proc(LPVOID param) {
     DsInodeSet seen_inodes = { 0 };
     int alloc_ok = (stack != NULL && arena_push_node(arena, -1, root_label, 1) == 0);
 
+    uint32_t total_files = 0;
+    uint32_t total_dirs = 0;
+    uint64_t total_bytes = 0;
+    uint64_t total_alloc = 0;
+
     if (alloc_ok) {
-        stack[sp++] = 0;
+        uint8_t root_winsxs = (uint8_t)ds_path_in_winsxs_u16((const uint16_t *)arena->root_path);
+        stack[sp].node_idx = 0;
+        stack[sp].branch_idx = -1;
+        stack[sp].in_winsxs = root_winsxs;
+        sp++;
         DWORD last_tick = GetTickCount();
+        uint32_t inner_iter = 0;
 
         while (sp > 0 && !g_app.cancel_flag) {
-            int32_t cur_idx = stack[--sp];
+            ScanStackItem cur_item = stack[--sp];
+            int32_t cur_idx = cur_item.node_idx;
+            int32_t cur_branch = cur_item.branch_idx;
+            uint64_t hl_min = cur_item.in_winsxs ? DS_HARDLINK_WINSXS_MIN_BYTES : DS_HARDLINK_MIN_BYTES;
+
             if (!path_builder_build(&pb, arena, cur_idx)) {
                 arena->skipped_dirs++;
                 continue;
@@ -947,15 +1122,50 @@ static DWORD WINAPI scan_worker_proc(LPVOID param) {
                 if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                     int32_t cid = arena_push_node(arena, cur_idx, fd.cFileName, 1);
                     if (cid >= 0) {
+                        int32_t child_branch = cur_branch;
+                        if (cur_branch < 0 && branches) {
+                            if (branch_count < DS_LIVE_MAX_BRANCHES) {
+                                child_branch = branch_count++;
+                                branches[child_branch].name_off = arena->nodes[cid].name_off;
+                                branches[child_branch].name_len = arena->nodes[cid].name_len;
+                                branches[child_branch].is_dir = 1;
+                                branches[child_branch].is_overflow = 0;
+                                branches[child_branch].color_idx = (uint8_t)(child_branch % 10);
+                            } else {
+                                child_branch = DS_LIVE_MAX_BRANCHES;
+                                overflow_used = 1;
+                            }
+                        }
+
+                        uint8_t child_winsxs = cur_item.in_winsxs;
+                        if (!child_winsxs &&
+                            ds_ieq_u16_ascii((const uint16_t *)fd.cFileName, wlen(fd.cFileName), "winsxs")) {
+                            child_winsxs = 1;
+                        }
+
                         if (sp >= stack_cap) {
                             if (stack_cap <= (INT32_MAX / 2)) {
                                 int32_t next_cap = stack_cap * 2;
-                                int32_t *ns = (int32_t *)ds_realloc_array(stack, (size_t)next_cap, sizeof(int32_t));
-                                if (ns) { stack = ns; stack_cap = next_cap; }
+                                ScanStackItem *ns = (ScanStackItem *)ds_realloc_array(
+                                    stack, (size_t)next_cap, sizeof(ScanStackItem)
+                                );
+                                if (ns) {
+                                    stack = ns;
+                                    stack_cap = next_cap;
+                                }
                             }
                         }
-                        if (sp < stack_cap) stack[sp++] = cid;
-                        InterlockedIncrement(&g_app.progress_dirs);
+                        if (sp < stack_cap) {
+                            stack[sp].node_idx = cid;
+                            stack[sp].branch_idx = child_branch;
+                            stack[sp].in_winsxs = child_winsxs;
+                            sp++;
+                            total_dirs++;
+                        } else {
+                            arena->skipped_dirs++;
+                        }
+                    } else {
+                        arena->skipped_dirs++;
                     }
                 } else {
                     uint64_t logical = ((uint64_t)fd.nFileSizeHigh << 32) | (uint64_t)fd.nFileSizeLow;
@@ -969,7 +1179,7 @@ static DWORD WINAPI scan_worker_proc(LPVOID param) {
                         arena->cloud_bytes += logical;
                     } else {
                         int need_comp = (fd.dwFileAttributes & (FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_COMPRESSED)) != 0;
-                        int need_hardlink = (logical >= DS_HARDLINK_MIN_BYTES);
+                        int need_hardlink = (logical >= hl_min);
 
                         if (need_comp || need_hardlink) {
                             size_t fn_len = wlen(fd.cFileName);
@@ -1017,7 +1227,44 @@ static DWORD WINAPI scan_worker_proc(LPVOID param) {
                         arena->nodes[cid].size = logical;
                         arena->nodes[cid].allocated = allocated;
                         arena->nodes[cid].is_cloud = is_cloud;
-                        InterlockedIncrement(&g_app.progress_files);
+
+                        if (branches) {
+                            int32_t b = cur_branch;
+                            if (b < 0) {
+                                if (branch_count < DS_LIVE_MAX_BRANCHES) {
+                                    b = branch_count++;
+                                    branches[b].name_off = arena->nodes[cid].name_off;
+                                    branches[b].name_len = arena->nodes[cid].name_len;
+                                    branches[b].is_dir = 0;
+                                    branches[b].is_overflow = 0;
+                                    branches[b].color_idx = (uint8_t)(b % 10);
+                                } else {
+                                    b = DS_LIVE_MAX_BRANCHES;
+                                    overflow_used = 1;
+                                }
+                            }
+                            if (b >= 0 && b <= DS_LIVE_MAX_BRANCHES) {
+                                branches[b].size += logical;
+                                branches[b].allocated += allocated;
+                                branches[b].files += 1u;
+                            }
+                        }
+                        total_bytes += logical;
+                        total_alloc += allocated;
+                        total_files += 1u;
+                    }
+                }
+
+                /* Periodic check inside huge flat directories (~every 512 entries). */
+                if ((++inner_iter & 511u) == 0u) {
+                    DWORD now = GetTickCount();
+                    if (now - last_tick >= 150u) {
+                        last_tick = now;
+                        int active_b = overflow_used ? (DS_LIVE_MAX_BRANCHES + 1) : branch_count;
+                        emit_live_progress(
+                            gen, arena, branches, active_b,
+                            total_files, total_dirs, total_bytes, total_alloc, vol_used_bytes, pb.buf
+                        );
                     }
                 }
             } while (FindNextFileW(hFind, &fd));
@@ -1025,9 +1272,13 @@ static DWORD WINAPI scan_worker_proc(LPVOID param) {
             FindClose(hFind);
 
             DWORD now = GetTickCount();
-            if (now - last_tick >= 120u) {
+            if (cur_idx == 0 || (now - last_tick >= 150u)) {
                 last_tick = now;
-                PostMessageW(g_app.hwnd, WM_SCAN_PROGRESS, (WPARAM)gen, 0);
+                int active_b = overflow_used ? (DS_LIVE_MAX_BRANCHES + 1) : branch_count;
+                emit_live_progress(
+                    gen, arena, branches, active_b,
+                    total_files, total_dirs, total_bytes, total_alloc, vol_used_bytes, pb.buf
+                );
             }
         }
     }
@@ -1062,6 +1313,7 @@ static DWORD WINAPI scan_worker_proc(LPVOID param) {
     ds_free(file_ext);
     ds_free(ext_pattern);
     path_builder_free(&pb);
+    ds_free(branches);
     ds_free(stack);
 
     InterlockedExchange(&g_app.scan_running, 0);
@@ -1164,17 +1416,134 @@ static void update_status_for_node(int32_t nid, int include_summary_stats) {
     ds_free(path);
 }
 
+static void layout_progress_bar(int client_w) {
+    if (!g_app.statusbar || !g_app.progressbar) return;
+    if (!g_app.scan_running && g_app.progress_mode == 0) {
+        int parts[1] = { -1 };
+        SendMessageW(g_app.statusbar, SB_SETPARTS, 1, (LPARAM)parts);
+        ShowWindow(g_app.progressbar, SW_HIDE);
+        return;
+    }
+
+    int pb_pane_w = sc(196);
+    if (pb_pane_w > client_w / 3) pb_pane_w = client_w / 3;
+    if (pb_pane_w < sc(80)) pb_pane_w = sc(80);
+    int split = client_w - pb_pane_w;
+    if (split < sc(120)) split = sc(120);
+
+    int parts[2] = { split, -1 };
+    SendMessageW(g_app.statusbar, SB_SETPARTS, 2, (LPARAM)parts);
+
+    RECT pr;
+    memset(&pr, 0, sizeof(pr));
+    if (SendMessageW(g_app.statusbar, SB_GETRECT, 1, (LPARAM)&pr)) {
+        int grip = sc(18);
+        int x = pr.left + sc(3);
+        int y = pr.top + sc(3);
+        int pw = (pr.right - pr.left) - sc(6) - grip;
+        int ph = (pr.bottom - pr.top) - sc(6);
+        if (pw < sc(24)) pw = (pr.right - pr.left) - sc(6);
+        if (pw > 0 && ph > 0) {
+            MoveWindow(g_app.progressbar, x, y, pw, ph, TRUE);
+        }
+    }
+    ShowWindow(g_app.progressbar, SW_SHOW);
+}
+
+static void set_progress_bar_hidden(void) {
+    if (!g_app.progressbar) return;
+    if (g_app.progress_mode == 1) {
+        SendMessageW(g_app.progressbar, PBM_SETMARQUEE, FALSE, 0);
+    }
+    g_app.progress_mode = 0;
+    RECT cr;
+    GetClientRect(g_app.hwnd, &cr);
+    layout_progress_bar(cr.right - cr.left);
+}
+
+static void set_progress_bar_state(uint64_t total_alloc, uint64_t vol_used_bytes) {
+    if (!g_app.progressbar) return;
+    int need_layout = (g_app.progress_mode == 0);
+    if (vol_used_bytes > 0) {
+        if (g_app.progress_mode != 2) {
+            if (g_app.progress_mode == 1) {
+                SendMessageW(g_app.progressbar, PBM_SETMARQUEE, FALSE, 0);
+            }
+            LONG style = GetWindowLongW(g_app.progressbar, GWL_STYLE);
+            if (style & PBS_MARQUEE) {
+                SetWindowLongW(g_app.progressbar, GWL_STYLE, style & ~PBS_MARQUEE);
+                InvalidateRect(g_app.progressbar, NULL, TRUE);
+            }
+            SendMessageW(g_app.progressbar, PBM_SETRANGE32, 0, 1000);
+            g_app.progress_mode = 2;
+        }
+        uint32_t pos = ds_calc_progress_permille(total_alloc, vol_used_bytes);
+        SendMessageW(g_app.progressbar, PBM_SETPOS, (WPARAM)pos, 0);
+    } else {
+        if (g_app.progress_mode != 1) {
+            LONG style = GetWindowLongW(g_app.progressbar, GWL_STYLE);
+            if (!(style & PBS_MARQUEE)) {
+                SetWindowLongW(g_app.progressbar, GWL_STYLE, style | PBS_MARQUEE);
+                InvalidateRect(g_app.progressbar, NULL, TRUE);
+            }
+            SendMessageW(g_app.progressbar, PBM_SETMARQUEE, TRUE, 35);
+            g_app.progress_mode = 1;
+        }
+    }
+    if (need_layout) {
+        RECT cr;
+        GetClientRect(g_app.hwnd, &cr);
+        layout_progress_bar(cr.right - cr.left);
+    }
+}
+
 static void recompute_chart_layout(void) {
     g_app.arc_count = 0;
     g_app.rect_count = 0;
-    if (g_app.arena.node_count <= 0 || g_app.current_dir < 0 || g_app.current_dir >= g_app.arena.node_count) {
-        InvalidateRect(g_app.hwnd, &g_app.chart_rect, FALSE);
-        return;
-    }
 
     int cw = g_app.chart_rect.right - g_app.chart_rect.left;
     int ch = g_app.chart_rect.bottom - g_app.chart_rect.top;
     if (cw <= 8 || ch <= 8) {
+        InvalidateRect(g_app.hwnd, &g_app.chart_rect, FALSE);
+        return;
+    }
+
+    if (g_app.live_view_active) {
+        const LiveProgressPacket *pkt = g_app.live_view_pkt;
+        if (!pkt || pkt->branch_count <= 0 || pkt->total_bytes == 0) {
+            InvalidateRect(g_app.hwnd, &g_app.chart_rect, FALSE);
+            return;
+        }
+        int ln = ds_build_live_nodes(
+            pkt->branches, pkt->branch_count, pkt->total_bytes,
+            g_app.live_nodes, g_app.live_children
+        );
+        if (ln > 0) {
+            if (g_app.view_mode == 0) {
+                g_app.arc_count = ds_layout_sunburst_with_scratch(
+                    g_app.live_nodes, 0, 1, 0.018,
+                    g_app.arcs, DS_MAX_ARCS, g_app.sb_scratch, DS_SB_STACK_CAP
+                );
+                int side = (cw < ch ? cw : ch) - sc(24);
+                if (side < sc(80)) side = sc(80);
+                g_app.sb_cx = g_app.chart_rect.left + cw * 0.5;
+                g_app.sb_cy = g_app.chart_rect.top + ch * 0.5;
+                g_app.sb_inner_r = side * 0.18;
+                g_app.sb_ring_w = side * 0.48 - g_app.sb_inner_r;
+            } else {
+                int pad = sc(8);
+                g_app.rect_count = ds_layout_treemap(
+                    g_app.live_nodes, g_app.live_children, ln,
+                    g_app.chart_rect.left + pad, g_app.chart_rect.top + pad,
+                    cw - pad * 2, ch - pad * 2, g_app.rects, DS_MAX_RECTS
+                );
+            }
+        }
+        InvalidateRect(g_app.hwnd, &g_app.chart_rect, FALSE);
+        return;
+    }
+
+    if (g_app.arena.node_count <= 0 || g_app.current_dir < 0 || g_app.current_dir >= g_app.arena.node_count) {
         InvalidateRect(g_app.hwnd, &g_app.chart_rect, FALSE);
         return;
     }
@@ -1206,11 +1575,14 @@ static void refresh_layout_and_list(void) {
     g_app.list_count = 0;
     g_app.chart_child_count = 0;
     g_app.suppressing_lv_notify = 1;
-    SendMessageW(g_app.listview, WM_SETREDRAW, FALSE, 0);
-    ListView_DeleteAllItems(g_app.listview);
+
+    int prev_sel = ListView_GetNextItem(g_app.listview, -1, LVNI_SELECTED);
+    if (prev_sel >= 0) {
+        ListView_SetItemState(g_app.listview, prev_sel, 0, LVIS_SELECTED | LVIS_FOCUSED);
+    }
 
     if (g_app.arena.node_count <= 0 || g_app.current_dir < 0 || g_app.current_dir >= g_app.arena.node_count) {
-        SendMessageW(g_app.listview, WM_SETREDRAW, TRUE, 0);
+        ListView_SetItemCountEx(g_app.listview, 0, 0);
         InvalidateRect(g_app.listview, NULL, TRUE);
         g_app.suppressing_lv_notify = 0;
         recompute_chart_layout();
@@ -1220,7 +1592,7 @@ static void refresh_layout_and_list(void) {
     const DsNode *root = &g_app.arena.nodes[g_app.current_dir];
     int has_filter = (g_app.filter_text[0] != 0);
 
-    /* Dynamically collect ALL matching non-deleted children (no 2048 cap). */
+    /* Dynamically collect ALL matching non-deleted children (O(1) virtual ListView display). */
     for (int32_t cid = root->first_child; cid >= 0; cid = g_app.arena.nodes[cid].next_sibling) {
         const DsNode *cn = &g_app.arena.nodes[cid];
         if (cn->deleted) continue;
@@ -1257,45 +1629,10 @@ static void refresh_layout_and_list(void) {
     }
     update_header_sort_indicator();
 
-    ListView_SetItemCount(g_app.listview, g_app.list_count);
-
-    WCHAR *label = NULL;
-    size_t label_cap = 0;
-
-    for (int i = 0; i < g_app.list_count; i++) {
-        int32_t cid = g_app.list_nodes[i];
-        const DsNode *cn = &g_app.arena.nodes[cid];
-        const WCHAR *name = g_app.arena.names + cn->name_off;
-        size_t need = cn->name_len + 24;
-        if (!ensure_wbuf(&label, &label_cap, need)) break;
-
-        wcopy(label, label_cap, cn->is_dir ? L"[DIR] " : L"");
-        wcat(label, label_cap, name);
-        if (cn->is_cloud) wcat(label, label_cap, L" (Cloud)");
-
-        LVITEMW it;
-        memset(&it, 0, sizeof(it));
-        it.mask = LVIF_TEXT;
-        it.iItem = i;
-        it.pszText = label;
-        ListView_InsertItem(g_app.listview, &it);
-
-        WCHAR sbuf[32], abuf[32], fbuf[24], pbuf[32];
-        format_bytes_w(cn->size, sbuf, 32);
-        format_bytes_w(cn->allocated, abuf, 32);
-        if (cn->is_dir) format_u32_w(cn->file_count, fbuf, 24);
-        else { fbuf[0] = L'1'; fbuf[1] = 0; }
-        uint32_t pct10 = root->size > 0 ? (uint32_t)((cn->size * 1000ULL) / root->size) : 0u;
-        wsprintfW(pbuf, L"%u.%u%%", pct10 / 10u, pct10 % 10u);
-
-        ListView_SetItemText(g_app.listview, i, 1, sbuf);
-        ListView_SetItemText(g_app.listview, i, 2, abuf);
-        ListView_SetItemText(g_app.listview, i, 3, fbuf);
-        ListView_SetItemText(g_app.listview, i, 4, pbuf);
+    ListView_SetItemCountEx(g_app.listview, g_app.list_count, 0);
+    if (g_app.list_count > 0) {
+        ListView_EnsureVisible(g_app.listview, 0, FALSE);
     }
-    ds_free(label);
-
-    SendMessageW(g_app.listview, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(g_app.listview, NULL, TRUE);
     g_app.suppressing_lv_notify = 0;
 
@@ -1360,13 +1697,20 @@ static void draw_sunburst_gdi(HDC hdc, int ox, int oy, int w, int h) {
     FillRect(hdc, &full, b_bg);
     DeleteObject(b_bg);
 
-    if (g_app.arena.node_count <= 0) {
-        draw_empty_state(hdc, w, h, muted, L"Select a drive or folder and click Scan.");
-        return;
-    }
-    if (g_app.arc_count == 0) {
-        draw_empty_state(hdc, w, h, muted, L"Empty folder.");
-        return;
+    if (g_app.live_view_active) {
+        if (!g_app.live_view_pkt || g_app.arc_count == 0) {
+            draw_empty_state(hdc, w, h, muted, L"Scanning...");
+            return;
+        }
+    } else {
+        if (g_app.arena.node_count <= 0) {
+            draw_empty_state(hdc, w, h, muted, L"Select a drive or folder and click Scan.");
+            return;
+        }
+        if (g_app.arc_count == 0) {
+            draw_empty_state(hdc, w, h, muted, L"Empty folder.");
+            return;
+        }
     }
 
     double cx = g_app.sb_cx - ox;
@@ -1399,9 +1743,14 @@ static void draw_sunburst_gdi(HDC hdc, int ox, int oy, int w, int h) {
             pn++;
         }
 
-        int is_hov = (a->node_idx == g_app.hovered_node);
-        int is_sel = (a->node_idx == g_app.selected_node);
-        COLORREF base = PALETTE_LIGHT[a->branch_idx % 10];
+        int is_hov = (!g_app.live_view_active && a->node_idx == g_app.hovered_node);
+        int is_sel = (!g_app.live_view_active && a->node_idx == g_app.selected_node);
+        uint8_t cidx = a->branch_idx;
+        if (g_app.live_view_active && g_app.live_view_pkt &&
+            a->node_idx >= 1 && a->node_idx <= g_app.live_view_pkt->branch_count) {
+            cidx = g_app.live_view_pkt->branches[a->node_idx - 1].color_idx;
+        }
+        COLORREF base = PALETTE_LIGHT[cidx % 10];
         COLORREF fill = shade_color(base, a->depth, g_app.dark_mode, is_hov, is_sel);
 
         SelectObject(hdc, is_sel ? sel_pen : pen);
@@ -1425,14 +1774,29 @@ static void draw_sunburst_gdi(HDC hdc, int ox, int oy, int w, int h) {
     DeleteObject(sel_pen);
     DeleteObject(hub_pen);
 
-    int32_t show_idx = (g_app.hovered_node >= 0 && g_app.hovered_node < g_app.arena.node_count)
-        ? g_app.hovered_node
-        : ((g_app.selected_node >= 0 && g_app.selected_node < g_app.arena.node_count)
-            ? g_app.selected_node
-            : g_app.current_dir);
-    const DsNode *sn = &g_app.arena.nodes[show_idx];
     WCHAR sz[32];
-    format_bytes_w(sn->size, sz, 32);
+    WCHAR sub_buf[48];
+    const WCHAR *sub_label = NULL;
+    if (g_app.live_view_active && g_app.live_view_pkt) {
+        const LiveProgressPacket *pkt = g_app.live_view_pkt;
+        format_bytes_w(pkt->total_bytes, sz, 32);
+        if (pkt->vol_used_bytes > 0) {
+            uint32_t pct = ds_calc_progress_permille(pkt->total_alloc, pkt->vol_used_bytes) / 10u;
+            wsprintfW(sub_buf, L"Scanning %u%%", pct);
+            sub_label = sub_buf;
+        } else {
+            sub_label = L"Scanning...";
+        }
+    } else {
+        int32_t show_idx = (g_app.hovered_node >= 0 && g_app.hovered_node < g_app.arena.node_count)
+            ? g_app.hovered_node
+            : ((g_app.selected_node >= 0 && g_app.selected_node < g_app.arena.node_count)
+                ? g_app.selected_node
+                : g_app.current_dir);
+        const DsNode *sn = &g_app.arena.nodes[show_idx];
+        format_bytes_w(sn->size, sz, 32);
+        sub_label = g_app.arena.names + sn->name_off;
+    }
 
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, ink);
@@ -1443,7 +1807,7 @@ static void draw_sunburst_gdi(HDC hdc, int ox, int oy, int w, int h) {
     SetTextColor(hdc, muted);
     SelectObject(hdc, g_app.ui_font);
     RECT tr2 = { (LONG)(cx - ir + sc(8)), (LONG)(cy + sc(2)), (LONG)(cx + ir - sc(8)), (LONG)(cy + sc(22)) };
-    DrawTextW(hdc, g_app.arena.names + sn->name_off, -1, &tr2, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    DrawTextW(hdc, sub_label, -1, &tr2, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
 static void draw_treemap_gdi(HDC hdc, int ox, int oy, int w, int h) {
@@ -1457,13 +1821,20 @@ static void draw_treemap_gdi(HDC hdc, int ox, int oy, int w, int h) {
     FillRect(hdc, &full, b_bg);
     DeleteObject(b_bg);
 
-    if (g_app.arena.node_count <= 0) {
-        draw_empty_state(hdc, w, h, muted, L"Select a drive or folder and click Scan.");
-        return;
-    }
-    if (g_app.rect_count == 0) {
-        draw_empty_state(hdc, w, h, muted, g_app.filter_text[0] ? L"No matching items." : L"Empty folder.");
-        return;
+    if (g_app.live_view_active) {
+        if (!g_app.live_view_pkt || g_app.rect_count == 0) {
+            draw_empty_state(hdc, w, h, muted, L"Scanning...");
+            return;
+        }
+    } else {
+        if (g_app.arena.node_count <= 0) {
+            draw_empty_state(hdc, w, h, muted, L"Select a drive or folder and click Scan.");
+            return;
+        }
+        if (g_app.rect_count == 0) {
+            draw_empty_state(hdc, w, h, muted, g_app.filter_text[0] ? L"No matching items." : L"Empty folder.");
+            return;
+        }
     }
 
     HPEN pen = CreatePen(PS_SOLID, 1, border);
@@ -1478,9 +1849,14 @@ static void draw_treemap_gdi(HDC hdc, int ox, int oy, int w, int h) {
         int rw = r->w;
         int rh = r->h;
 
-        int is_hov = (r->node_idx == g_app.hovered_node);
-        int is_sel = (r->node_idx == g_app.selected_node);
-        COLORREF fill = shade_color(PALETTE_LIGHT[r->branch_idx % 10], 1, g_app.dark_mode, is_hov, is_sel);
+        int is_hov = (!g_app.live_view_active && r->node_idx == g_app.hovered_node);
+        int is_sel = (!g_app.live_view_active && r->node_idx == g_app.selected_node);
+        uint8_t cidx = r->branch_idx;
+        if (g_app.live_view_active && g_app.live_view_pkt &&
+            r->node_idx >= 1 && r->node_idx <= g_app.live_view_pkt->branch_count) {
+            cidx = g_app.live_view_pkt->branches[r->node_idx - 1].color_idx;
+        }
+        COLORREF fill = shade_color(PALETTE_LIGHT[cidx % 10], 1, g_app.dark_mode, is_hov, is_sel);
 
         HBRUSH br = CreateSolidBrush(fill);
         HBRUSH old_br = (HBRUSH)SelectObject(hdc, br);
@@ -1531,12 +1907,27 @@ static void draw_treemap_gdi(HDC hdc, int ox, int oy, int w, int h) {
 
         /* Crisp name + size text labels on sufficiently large rectangles */
         if (rw >= sc(56) && rh >= sc(20)) {
-            const DsNode *cn = &g_app.arena.nodes[r->node_idx];
-            const WCHAR *name = g_app.arena.names + cn->name_off;
+            const WCHAR *name = L"";
+            uint64_t item_size = 0;
+            uint8_t item_is_dir = 0;
+            if (g_app.live_view_active && g_app.live_view_pkt) {
+                int bidx = r->node_idx - 1;
+                if (bidx < 0 || bidx >= g_app.live_view_pkt->branch_count) continue;
+                const DsLiveBranchSnap *b = &g_app.live_view_pkt->branches[bidx];
+                name = b->is_overflow ? L"(Other items)" : (const WCHAR *)b->name;
+                item_size = b->size;
+                item_is_dir = b->is_dir;
+            } else {
+                const DsNode *cn = &g_app.arena.nodes[r->node_idx];
+                name = g_app.arena.names + cn->name_off;
+                item_size = cn->size;
+                item_is_dir = cn->is_dir;
+            }
+
             int pad_x = sc(5), pad_y = sc(4);
             int line_h = sc(16);
 
-            SelectObject(hdc, cn->is_dir ? g_app.bold_font : g_app.ui_font);
+            SelectObject(hdc, item_is_dir ? g_app.bold_font : g_app.ui_font);
             RECT sr = { rx + pad_x + 1, ry + pad_y + 1, rx + rw - pad_x + 1, ry + pad_y + line_h + 1 };
             RECT lr = { rx + pad_x, ry + pad_y, rx + rw - pad_x, ry + pad_y + line_h };
             SetTextColor(hdc, RGB(0x10, 0x14, 0x18));
@@ -1546,7 +1937,7 @@ static void draw_treemap_gdi(HDC hdc, int ox, int oy, int w, int h) {
 
             if (rw >= sc(64) && rh >= sc(36)) {
                 WCHAR sz[32];
-                format_bytes_w(cn->size, sz, 32);
+                format_bytes_w(item_size, sz, 32);
                 SelectObject(hdc, g_app.small_font);
                 RECT s2 = { rx + pad_x + 1, ry + pad_y + line_h + 1, rx + rw - pad_x + 1, ry + rh - pad_y + 1 };
                 RECT l2 = { rx + pad_x, ry + pad_y + line_h, rx + rw - pad_x, ry + rh - pad_y };
@@ -1647,6 +2038,7 @@ static void layout_controls(int w, int h) {
 
     MoveWindow(g_app.listview, split_x + sc(4), top_h + sc(4), w - split_x - sc(12), body_h - sc(8), TRUE);
     SendMessageW(g_app.statusbar, WM_SIZE, 0, 0);
+    layout_progress_bar(w);
     recompute_chart_layout();
 }
 
@@ -1673,13 +2065,27 @@ static void start_scan_path(const WCHAR *path) {
         return;
     }
 
+    drain_live_packets();
     g_app.scan_gen++;
     job->gen = g_app.scan_gen;
 
     InterlockedExchange(&g_app.cancel_flag, 0);
-    InterlockedExchange(&g_app.progress_files, 0);
-    InterlockedExchange(&g_app.progress_dirs, 0);
     InterlockedExchange(&g_app.scan_running, 1);
+    g_app.live_view_active = 1;
+    g_app.hovered_node = -1;
+    g_app.selected_node = -1;
+
+    g_app.suppressing_lv_notify = 1;
+    int prev_sel = ListView_GetNextItem(g_app.listview, -1, LVNI_SELECTED);
+    if (prev_sel >= 0) {
+        ListView_SetItemState(g_app.listview, prev_sel, 0, LVIS_SELECTED | LVIS_FOCUSED);
+    }
+    ListView_SetItemCountEx(g_app.listview, 0, 0);
+    InvalidateRect(g_app.listview, NULL, TRUE);
+    g_app.suppressing_lv_notify = 0;
+
+    set_progress_bar_state(0, ds_is_drive_root_u16((const uint16_t *)path, NULL) ? 1ULL : 0ULL);
+    recompute_chart_layout();
     SetWindowTextW(g_app.btn_scan, L"Stop");
     update_status_text(L"Scanning...");
 
@@ -1688,7 +2094,10 @@ static void start_scan_path(const WCHAR *path) {
         ds_free(job->root_path);
         ds_free(job);
         InterlockedExchange(&g_app.scan_running, 0);
+        g_app.live_view_active = 0;
+        set_progress_bar_hidden();
         SetWindowTextW(g_app.btn_scan, L"Scan");
+        refresh_layout_and_list();
         update_status_text(L"Failed to start scan thread.");
         return;
     }
@@ -1718,6 +2127,7 @@ static WCHAR *get_window_text_alloc(HWND ctrl) {
 }
 
 static int32_t get_selected_list_node(void) {
+    if (g_app.live_view_active) return -1;
     int sel = ListView_GetNextItem(g_app.listview, -1, LVNI_SELECTED);
     if (sel >= 0 && sel < g_app.list_count) return g_app.list_nodes[sel];
     if (g_app.selected_node >= 0 && g_app.selected_node < g_app.arena.node_count) return g_app.selected_node;
@@ -1725,6 +2135,7 @@ static int32_t get_selected_list_node(void) {
 }
 
 static void navigate_up(void) {
+    if (g_app.live_view_active) return;
     if (g_app.arena.node_count > 0 && g_app.current_dir > 0) {
         g_app.current_dir = g_app.arena.nodes[g_app.current_dir].parent;
         if (g_app.current_dir < 0) g_app.current_dir = 0;
@@ -1735,6 +2146,7 @@ static void navigate_up(void) {
 }
 
 static void zoom_node(int32_t nid) {
+    if (g_app.live_view_active) return;
     if (nid >= 0 && nid < g_app.arena.node_count && g_app.arena.nodes[nid].is_dir) {
         g_app.current_dir = nid;
         g_app.hovered_node = -1;
@@ -1744,24 +2156,30 @@ static void zoom_node(int32_t nid) {
 }
 
 static void reveal_node(int32_t nid) {
-    if (nid < 0 || nid >= g_app.arena.node_count) return;
+    if (g_app.live_view_active || nid < 0 || nid >= g_app.arena.node_count) return;
     WCHAR *path = build_node_path_alloc(&g_app.arena, nid);
     if (!path) return;
     size_t plen = wlen(path);
-    size_t acap = plen + 20;
-    WCHAR *arg = (WCHAR *)ds_alloc_array(acap, sizeof(WCHAR));
-    if (arg) {
-        wcopy(arg, acap, L"/select,\"");
-        wcat(arg, acap, path);
-        wcat(arg, acap, L"\"");
-        ShellExecuteW(g_app.hwnd, L"open", L"explorer.exe", arg, NULL, SW_SHOWNORMAL);
-        ds_free(arg);
+    WCHAR *clean = (WCHAR *)ds_alloc_array(plen + 4, sizeof(WCHAR));
+    if (clean) {
+        ds_strip_extended_prefix_u16((const uint16_t *)path, (uint16_t *)clean, plen + 4);
+        size_t clen = wlen(clean);
+        size_t acap = clen + 20;
+        WCHAR *arg = (WCHAR *)ds_alloc_array(acap, sizeof(WCHAR));
+        if (arg) {
+            wcopy(arg, acap, L"/select,\"");
+            wcat(arg, acap, clean);
+            wcat(arg, acap, L"\"");
+            ShellExecuteW(g_app.hwnd, L"open", L"explorer.exe", arg, NULL, SW_SHOWNORMAL);
+            ds_free(arg);
+        }
+        ds_free(clean);
     }
     ds_free(path);
 }
 
 static void copy_path_node(int32_t nid) {
-    if (nid < 0 || nid >= g_app.arena.node_count) return;
+    if (g_app.live_view_active || nid < 0 || nid >= g_app.arena.node_count) return;
     WCHAR *path = build_node_path_alloc(&g_app.arena, nid);
     if (!path) return;
     size_t bytes = (wlen(path) + 1) * sizeof(WCHAR);
@@ -1804,7 +2222,7 @@ static int is_windows_root_match(const WCHAR *path) {
 }
 
 static void recycle_node(int32_t nid) {
-    if (nid <= 0 || nid >= g_app.arena.node_count) return;
+    if (g_app.live_view_active || nid <= 0 || nid >= g_app.arena.node_count) return;
     WCHAR *path = build_node_path_alloc(&g_app.arena, nid);
     if (!path) return;
 
@@ -1937,6 +2355,7 @@ static void handle_escape_action(void) {
 }
 
 static int32_t hit_test_chart(int mx, int my) {
+    if (g_app.live_view_active) return -1;
     if (mx < g_app.chart_rect.left || mx > g_app.chart_rect.right ||
         my < g_app.chart_rect.top || my > g_app.chart_rect.bottom) {
         return -1;
@@ -2071,7 +2490,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         SendMessageW(g_app.edit_filter, EM_SETCUEBANNER, FALSE, (LPARAM)L"Filter");
 
         g_app.listview = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, NULL,
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_OWNERDATA,
             0, 0, 0, 0, hwnd, (HMENU)ID_LISTVIEW, NULL, NULL);
         ListView_SetExtendedListViewStyle(g_app.listview, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
 
@@ -2085,7 +2504,11 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         col.fmt = LVCFMT_RIGHT; col.cx = sc(54);  col.pszText = (LPWSTR)L"Share";   ListView_InsertColumn(g_app.listview, 4, &col);
 
         g_app.statusbar = CreateWindowExW(0, STATUSCLASSNAMEW, L"DirStat Classic — Ready",
-            WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP, 0, 0, 0, 0, hwnd, (HMENU)ID_STATUSBAR, NULL, NULL);
+            WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | SBARS_SIZEGRIP,
+            0, 0, 0, 0, hwnd, (HMENU)ID_STATUSBAR, NULL, NULL);
+        g_app.progressbar = CreateWindowExW(0, PROGRESS_CLASSW, NULL,
+            WS_CHILD | PBS_SMOOTH,
+            0, 0, 0, 0, g_app.statusbar, (HMENU)ID_PROGRESSBAR, NULL, NULL);
 
         apply_fonts_to_controls();
         update_header_sort_indicator();
@@ -2175,7 +2598,9 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case ID_EDIT_FILTER:
             if (HIWORD(wp) == EN_CHANGE) {
                 GetWindowTextW(g_app.edit_filter, g_app.filter_text, 256);
-                refresh_layout_and_list();
+                if (!g_app.live_view_active) {
+                    refresh_layout_and_list();
+                }
             }
             return 0;
         }
@@ -2185,10 +2610,91 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         NMHDR *hdr = (NMHDR *)lp;
         if (hdr->idFrom == ID_LISTVIEW) {
             switch (hdr->code) {
+            case LVN_GETDISPINFOW: {
+                NMLVDISPINFOW *di = (NMLVDISPINFOW *)lp;
+                if (!(di->item.mask & LVIF_TEXT) || !di->item.pszText || di->item.cchTextMax <= 0) {
+                    return 0;
+                }
+                int row = di->item.iItem;
+                int col = di->item.iSubItem;
+                WCHAR *dst = di->item.pszText;
+                int cap = di->item.cchTextMax;
+                dst[0] = 0;
+
+                if (g_app.live_view_active) {
+                    const LiveProgressPacket *pkt = g_app.live_view_pkt;
+                    if (!pkt || row < 0 || row >= pkt->branch_count) return 0;
+                    const DsLiveBranchSnap *b = &pkt->branches[row];
+                    switch (col) {
+                    case 0:
+                        if (b->is_overflow) {
+                            wcopy(dst, (size_t)cap, L"(Other items)");
+                        } else {
+                            wcopy(dst, (size_t)cap, b->is_dir ? L"[DIR] " : L"");
+                            wcat(dst, (size_t)cap, (const WCHAR *)b->name);
+                        }
+                        break;
+                    case 1:
+                        format_bytes_w(b->size, dst, cap);
+                        break;
+                    case 2:
+                        format_bytes_w(b->allocated, dst, cap);
+                        break;
+                    case 3:
+                        format_u32_w(b->is_dir ? b->files : 1u, dst, cap);
+                        break;
+                    case 4: {
+                        uint32_t pct10 = ds_calc_share_permille(b->size, pkt->total_bytes);
+                        WCHAR pbuf[32];
+                        wsprintfW(pbuf, L"%u.%u%%", pct10 / 10u, pct10 % 10u);
+                        wcopy(dst, (size_t)cap, pbuf);
+                        break;
+                    }
+                    }
+                    return 0;
+                }
+
+                if (g_app.arena.node_count <= 0 || g_app.current_dir < 0 ||
+                    g_app.current_dir >= g_app.arena.node_count ||
+                    row < 0 || row >= g_app.list_count) {
+                    return 0;
+                }
+                int32_t cid = g_app.list_nodes[row];
+                if (cid < 0 || cid >= g_app.arena.node_count) return 0;
+                const DsNode *root = &g_app.arena.nodes[g_app.current_dir];
+                const DsNode *cn = &g_app.arena.nodes[cid];
+
+                switch (col) {
+                case 0:
+                    wcopy(dst, (size_t)cap, cn->is_dir ? L"[DIR] " : L"");
+                    wcat(dst, (size_t)cap, g_app.arena.names + cn->name_off);
+                    if (cn->is_cloud) wcat(dst, (size_t)cap, L" (Cloud)");
+                    break;
+                case 1:
+                    format_bytes_w(cn->size, dst, cap);
+                    break;
+                case 2:
+                    format_bytes_w(cn->allocated, dst, cap);
+                    break;
+                case 3:
+                    if (cn->is_dir) format_u32_w(cn->file_count, dst, cap);
+                    else wcopy(dst, (size_t)cap, L"1");
+                    break;
+                case 4: {
+                    uint32_t pct10 = ds_calc_share_permille(cn->size, root->size);
+                    WCHAR pbuf[32];
+                    wsprintfW(pbuf, L"%u.%u%%", pct10 / 10u, pct10 % 10u);
+                    wcopy(dst, (size_t)cap, pbuf);
+                    break;
+                }
+                }
+                return 0;
+            }
             case NM_DBLCLK:
                 zoom_node(get_selected_list_node());
                 return 0;
             case NM_RCLICK: {
+                if (g_app.live_view_active) return 0;
                 NMITEMACTIVATE *ia = (NMITEMACTIVATE *)lp;
                 int32_t nid = -1;
                 if (ia->iItem >= 0 && ia->iItem < g_app.list_count) {
@@ -2206,7 +2712,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 return 0;
             }
             case LVN_ITEMCHANGED:
-                if (!g_app.suppressing_lv_notify) {
+                if (!g_app.suppressing_lv_notify && !g_app.live_view_active) {
                     NMLISTVIEW *lv = (NMLISTVIEW *)lp;
                     if ((lv->uChanged & LVIF_STATE) && (lv->uNewState & LVIS_SELECTED) &&
                         lv->iItem >= 0 && lv->iItem < g_app.list_count) {
@@ -2225,7 +2731,11 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     g_app.sort_col = col;
                     g_app.sort_asc = (col == 0) ? 1 : 0; /* Name defaults asc; numbers default desc */
                 }
-                refresh_layout_and_list();
+                if (g_app.live_view_active) {
+                    update_header_sort_indicator();
+                } else {
+                    refresh_layout_and_list();
+                }
                 return 0;
             }
             case LVN_KEYDOWN: {
@@ -2348,12 +2858,43 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
 
     case WM_SCAN_PROGRESS: {
-        if ((uint32_t)wp != g_app.scan_gen) return 0;
-        WCHAR fbuf[24], dbuf[24], buf[128];
-        format_u32_w((uint32_t)g_app.progress_files, fbuf, 24);
-        format_u32_w((uint32_t)g_app.progress_dirs, dbuf, 24);
-        wsprintfW(buf, L"Scanning... %s files in %s folders", fbuf, dbuf);
-        update_status_text(buf);
+        LiveProgressPacket *pkt = (LiveProgressPacket *)(uintptr_t)InterlockedExchange(&g_app.live_pkt, 0);
+        if (!pkt) return 0;
+        if (pkt->gen != g_app.scan_gen || !g_app.scan_running) {
+            ds_free(pkt);
+            return 0;
+        }
+        ds_free(g_app.live_view_pkt);
+        g_app.live_view_pkt = pkt;
+        g_app.live_view_active = 1;
+
+        set_progress_bar_state(pkt->total_alloc, pkt->vol_used_bytes);
+
+        g_app.suppressing_lv_notify = 1;
+        ListView_SetItemCountEx(
+            g_app.listview, pkt->branch_count,
+            LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL
+        );
+        InvalidateRect(g_app.listview, NULL, FALSE);
+        g_app.suppressing_lv_notify = 0;
+
+        recompute_chart_layout();
+
+        WCHAR fbuf[24], sbuf[32], prefix[128], status[420];
+        format_u32_w(pkt->total_files, fbuf, 24);
+        format_bytes_w(pkt->total_bytes, sbuf, 32);
+        if (pkt->vol_used_bytes > 0) {
+            uint32_t pct = ds_calc_progress_permille(pkt->total_alloc, pkt->vol_used_bytes) / 10u;
+            wsprintfW(prefix, L"Scanning: %s files, %s (%u%%)", fbuf, sbuf, pct);
+        } else {
+            wsprintfW(prefix, L"Scanning: %s files, %s", fbuf, sbuf);
+        }
+        wcopy(status, 420, prefix);
+        if (pkt->cur_path[0]) {
+            wcat(status, 420, L" \x2014 ");
+            wcat(status, 420, pkt->cur_path);
+        }
+        update_status_text(status);
         return 0;
     }
 
@@ -2371,6 +2912,10 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             CloseHandle(g_app.scan_thread);
             g_app.scan_thread = NULL;
         }
+        InterlockedExchange(&g_app.scan_running, 0);
+        drain_live_packets();
+        g_app.live_view_active = 0;
+        set_progress_bar_hidden();
         SetWindowTextW(g_app.btn_scan, L"Scan");
 
         if (g_app.queued_scan_path) {
@@ -2394,6 +2939,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             g_app.selected_node = -1;
             refresh_layout_and_list();
         } else {
+            refresh_layout_and_list();
             update_status_text(L"Scan cancelled.");
         }
         return 0;
@@ -2441,7 +2987,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             CloseHandle(g_app.scan_thread);
             g_app.scan_thread = NULL;
         }
-        /* Drain any queued WM_SCAN_DONE so its heap arena is freed cleanly. */
+        /* Drain any queued WM_SCAN_DONE / WM_SCAN_PROGRESS and live packets cleanly. */
         MSG dm;
         while (PeekMessageW(&dm, hwnd, WM_SCAN_DONE, WM_SCAN_DONE, PM_REMOVE)) {
             ScanArena *stale = (ScanArena *)dm.lParam;
@@ -2450,6 +2996,9 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 ds_free(stale);
             }
         }
+        while (PeekMessageW(&dm, hwnd, WM_SCAN_PROGRESS, WM_SCAN_PROGRESS, PM_REMOVE)) {
+        }
+        drain_live_packets();
         arena_free(&g_app.arena);
         ds_free(g_app.list_nodes);
         ds_free(g_app.chart_children);
@@ -2533,7 +3082,7 @@ void __stdcall WinMainCRTStartup(void) {
         ExitProcess(1);
     }
 
-    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES };
+    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_PROGRESS_CLASS };
     InitCommonControlsEx(&icc);
 
     HICON big_icon = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED);

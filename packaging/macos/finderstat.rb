@@ -16,5 +16,7 @@ cask "finderstat" do
 
   zap trash: [
     "~/Library/Application Support/FinderStat",
+    "~/Library/Caches/com.cwmoriarty.finderstat",
+    "~/Library/WebKit/com.cwmoriarty.finderstat",
   ]
 end

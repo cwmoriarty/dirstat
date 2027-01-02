@@ -3,6 +3,8 @@ fn main() {
         println!("cargo:rerun-if-changed=../../packaging/windows/dirstat.rc");
         println!("cargo:rerun-if-changed=../../packaging/windows/dirstat.manifest");
         println!("cargo:rerun-if-changed=../../packaging/windows/dirstat.ico");
-        let _ = embed_resource::compile("../../packaging/windows/dirstat.rc", embed_resource::NONE);
+        embed_resource::compile("../../packaging/windows/dirstat.rc", embed_resource::NONE)
+            .manifest_required()
+            .unwrap();
     }
 }

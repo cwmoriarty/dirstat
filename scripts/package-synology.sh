@@ -7,7 +7,13 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 BUILD_DIR="${ROOT_DIR}/build"
 BUILD_BIN_DIR="${BUILD_DIR}/bin"
 PACKAGING_DIR="${ROOT_DIR}/packaging/synology"
-VERSION="4.0.0"
+CARGO_VERSION="$(grep -m1 '^version = ' "${ROOT_DIR}/Cargo.toml" | cut -d'"' -f2 || true)"
+VERSION="${1:-${CARGO_VERSION}}"
+if [ -z "${VERSION}" ]; then
+    echo "ERROR: Could not determine version from Cargo.toml or argument." >&2
+    exit 1
+fi
+SPK_VERSION="${VERSION}-0001"
 PACKAGES_OUTPUT="${ROOT_DIR}/packages/syndirstat"
 
 mkdir -p "${PACKAGES_OUTPUT}"
@@ -79,8 +85,8 @@ build_spk() {
 
     # 1b. Include LICENSE and third-party notices (MIT + Apache-2.0 + LGPLv2.1)
     cp "${ROOT_DIR}/LICENSE" "${WORK_DIR}/package/LICENSE"
-    cp "${ROOT_DIR}/THIRD_PARTY_NOTICES.md" "${WORK_DIR}/package/THIRD_PARTY_LICENSES.txt"
-    chmod 644 "${WORK_DIR}/package/LICENSE" "${WORK_DIR}/package/THIRD_PARTY_LICENSES.txt"
+    cp "${ROOT_DIR}/THIRD_PARTY_NOTICES.md" "${WORK_DIR}/package/THIRD_PARTY_NOTICES.md"
+    chmod 644 "${WORK_DIR}/package/LICENSE" "${WORK_DIR}/package/THIRD_PARTY_NOTICES.md"
 
     # 2. UI config and icons
     cp "${PACKAGING_DIR}/ui/config" "${WORK_DIR}/package/ui/config"
@@ -101,6 +107,7 @@ make_package_tgz('${WORK_DIR}/package', '${WORK_DIR}/package.tgz')
     echo "    package.tgz checksum: ${PKG_CHECKSUM}"
 
     sed \
+        -e "s/^version=.*/version=\"${SPK_VERSION}\"/" \
         -e "s/{{ARCH}}/${SPK_ARCH_STRING}/g" \
         -e "s/{{CHECKSUM}}/${PKG_CHECKSUM}/g" \
         "${PACKAGING_DIR}/INFO.template" > "${WORK_DIR}/INFO"
@@ -117,7 +124,7 @@ make_package_tgz('${WORK_DIR}/package', '${WORK_DIR}/package.tgz')
     file "${OUTPUT_SPK}"
 }
 
-X86_ARCHS="x86_64 apollolake avoton braswell broadwell broadwellnk bromolow cedarview denverton dockerx64 geminilake grantley purley kvmx64 v1000 r1000 epydc epydc_7002"
+X86_ARCHS="x86_64 apollolake avoton braswell broadwell broadwellnk broadwellnkv2 broadwellntbap bromolow cedarview denverton dockerx64 epyc7002 geminilake geminilakenk grantley kvmx64 purley r1000 r1000nk v1000 v1000nk"
 build_spk "x86_64" "amd64" "${X86_ARCHS}"
 
 ARM64_ARCHS="arm64 aarch64 rtd1296 rtd1619 rtd1619b armada37xx"

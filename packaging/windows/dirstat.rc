@@ -15,12 +15,25 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName",      "cwmoriarty\0"
+#ifdef DIRSTAT_CLASSIC
+            VALUE "FileDescription",  "DirStat Classic Disk Space Analyzer\0"
+#else
             VALUE "FileDescription",  "DirStat Disk Space Analyzer\0"
+#endif
             VALUE "FileVersion",      "4.0.0.0\0"
+#ifdef DIRSTAT_CLASSIC
+            VALUE "InternalName",     "DirStat Classic\0"
+#else
             VALUE "InternalName",     "DirStat\0"
+#endif
             VALUE "LegalCopyright",   "Copyright (c) cwmoriarty\0"
+#ifdef DIRSTAT_CLASSIC
             VALUE "OriginalFilename", "dirstat-classic.exe\0"
+            VALUE "ProductName",      "DirStat Classic\0"
+#else
+            VALUE "OriginalFilename", "dirstat.exe\0"
             VALUE "ProductName",      "DirStat\0"
+#endif
             VALUE "ProductVersion",   "4.0.0.0\0"
         END
     END

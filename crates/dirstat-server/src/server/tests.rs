@@ -2983,12 +2983,22 @@ async fn reveal_endpoint_rejects_traversal_symlinks_and_out_of_scope_paths() {
     std::fs::create_dir_all(&db_dir).unwrap();
     std::fs::create_dir_all(&root).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
+    let inside_file = root.join("notes.txt");
+    std::fs::write(&inside_file, b"hello").unwrap();
     let secret = outside.join("secret.txt");
     std::fs::write(&secret, b"secret").unwrap();
     #[cfg(unix)]
     let link = root.join("escape");
     #[cfg(unix)]
     std::os::unix::fs::symlink(&secret, &link).unwrap();
+    #[cfg(unix)]
+    let dir_link = root.join("escape_dir");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, &dir_link).unwrap();
+    #[cfg(unix)]
+    let outside_link = outside.join("link_in");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&inside_file, &outside_link).unwrap();
 
     let db = Arc::new(Database::new_unchecked_for_test(&db_dir).unwrap());
     let scanner = Arc::new(Scanner::new(Arc::new(RealPlatform)));
@@ -3004,7 +3014,7 @@ async fn reveal_endpoint_rejects_traversal_symlinks_and_out_of_scope_paths() {
         true,
         "4.0.0",
     );
-    let router = build_router(state);
+    let router = build_router(Arc::clone(&state));
 
     // Out-of-scope file -> 403
     let (st_out, _, _) = send_json(
@@ -3017,19 +3027,50 @@ async fn reveal_endpoint_rejects_traversal_symlinks_and_out_of_scope_paths() {
     .await;
     assert_eq!(st_out, StatusCode::FORBIDDEN);
 
-    // Symlink inside scope -> 403
+    // Traversal through a directory symlink -> 403, and symlink living outside scope -> 403.
+    // Meanwhile, an in-scope leaf symlink resolves safely WITHOUT following the target.
     #[cfg(unix)]
     {
-        let (st_sym, _, _) = send_json(
+        let escaped_via_dir = dir_link.join("secret.txt");
+        let (st_dir_esc, _, _) = send_json(
             &router,
             Method::POST,
             "/api/reveal",
-            Some(json!({ "path": link.to_string_lossy() })),
+            Some(json!({ "path": escaped_via_dir.to_string_lossy() })),
             None,
         )
         .await;
-        assert_eq!(st_sym, StatusCode::FORBIDDEN);
+        assert_eq!(st_dir_esc, StatusCode::FORBIDDEN);
+
+        let (st_out_link, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/reveal",
+            Some(json!({ "path": outside_link.to_string_lossy() })),
+            None,
+        )
+        .await;
+        assert_eq!(st_out_link, StatusCode::FORBIDDEN);
+
+        let allowed = super::system::collect_allowed_ui_action_roots(&state);
+        let (target, allow_leaf_symlink) =
+            super::system::resolve_reveal_target(&link.to_string_lossy(), &allowed)
+                .expect("in-scope leaf symlink should resolve safely");
+        assert!(allow_leaf_symlink);
+        assert_eq!(target.file_name(), link.file_name());
+        assert_ne!(
+            target.file_name(),
+            secret.file_name(),
+            "leaf symlink must not be dereferenced to out-of-scope target"
+        );
     }
+
+    // Exact allowed root itself resolves cleanly without leaf-symlink mode.
+    let allowed = super::system::collect_allowed_ui_action_roots(&state);
+    let (_root_target, root_is_link) =
+        super::system::resolve_reveal_target(&root.to_string_lossy(), &allowed)
+            .expect("exact allowed root should resolve");
+    assert!(!root_is_link);
 
     // Relative path -> 400
     let (st_rel, _, _) = send_json(
@@ -3041,6 +3082,31 @@ async fn reveal_endpoint_rejects_traversal_symlinks_and_out_of_scope_paths() {
     )
     .await;
     assert_eq!(st_rel, StatusCode::BAD_REQUEST);
+
+    // Pre-scan volume reveal fallback: when base_scan_roots is empty and no scans exist yet,
+    // collect_allowed_ui_action_roots includes discovered volumes while remediation roots stay empty.
+    let empty_db = Arc::new(Database::new_unchecked_for_test(&dir.path().join("db2")).unwrap());
+    let empty_state = AppState::with_full_config(
+        empty_db,
+        Arc::new(Scanner::new(Arc::new(RealPlatform))),
+        None,
+        None,
+        Vec::new(),
+        false,
+        ProductKind::FinderStat,
+        None,
+        false,
+        "4.0.0",
+    );
+    assert!(
+        super::system::collect_allowed_action_roots(&empty_state).is_empty(),
+        "remediation roots must stay empty before any scan"
+    );
+    let ui_roots = super::system::collect_allowed_ui_action_roots(&empty_state);
+    assert!(
+        !ui_roots.is_empty(),
+        "UI action roots must include discovered volumes before first scan"
+    );
 }
 
 #[tokio::test]
@@ -3705,4 +3771,423 @@ async fn scan_save_error_surfaces_in_status_and_sse_and_csv_preserves_windows_pa
         csv_out.contains(r"C:\Users\alice\report.pdf"),
         "CSV export must preserve Windows backslashes: {csv_out}"
     );
+}
+
+#[test]
+fn scan_estimate_follows_four_tier_priority_cascade() {
+    let dir = TempDir::new().unwrap();
+    let db_dir = dir.path().join("db");
+    let parent = dir.path().join("parent");
+    let child = parent.join("media");
+    fs::create_dir_all(&db_dir).unwrap();
+    fs::create_dir_all(&child).unwrap();
+    fs::write(child.join("movie.mkv"), vec![0x11u8; 8192]).unwrap();
+    fs::write(parent.join("other.bin"), vec![0x22u8; 1024]).unwrap();
+
+    let db = Database::new_unchecked_for_test(&db_dir).unwrap();
+    let scanner = Scanner::new(Arc::new(RealPlatform));
+
+    // Tier 4: Subfolder with no prior snapshots -> indeterminate estimate + volume_used_bytes context.
+    let est_t4 = super::scan::compute_scan_estimate(&db, &child);
+    assert_eq!(est_t4.estimated_bytes, 0);
+    assert_eq!(est_t4.estimated_allocated, 0);
+    assert_eq!(est_t4.estimate_source, None);
+    assert!(
+        est_t4.volume_used_bytes > 0,
+        "subfolder fallback should still report volume_used_bytes"
+    );
+
+    // Tier 2: Mount root with no prior snapshot -> volume_used.
+    #[cfg(unix)]
+    {
+        let mount_path = std::path::Path::new("/");
+        let est_t2 = super::scan::compute_scan_estimate(&db, mount_path);
+        assert_eq!(est_t2.estimate_source, Some("volume_used"));
+        assert!(est_t2.estimated_bytes > 0);
+        assert!(est_t2.estimated_allocated > 0);
+        assert_eq!(est_t2.volume_used_bytes, est_t2.estimated_bytes);
+    }
+
+    // Tier 3: Parent snapshot top_children seeds child subfolder estimate.
+    let parent_snap = scanner.scan_path(&parent, ScanOptions::default()).unwrap();
+    db.save_snapshot(&parent_snap).unwrap();
+    let est_t3 = super::scan::compute_scan_estimate(&db, &child);
+    assert_eq!(est_t3.estimate_source, Some("parent_snapshot"));
+    assert_eq!(est_t3.estimated_bytes, 8192);
+    assert!(est_t3.estimated_allocated > 0);
+
+    // Tier 1: Exact previous snapshot for child takes top priority over parent_snapshot.
+    fs::write(child.join("extra.bin"), vec![0x33u8; 4096]).unwrap();
+    let child_snap = scanner.scan_path(&child, ScanOptions::default()).unwrap();
+    db.save_snapshot(&child_snap).unwrap();
+    let est_t1 = super::scan::compute_scan_estimate(&db, &child);
+    assert_eq!(est_t1.estimate_source, Some("previous_scan"));
+    assert_eq!(est_t1.estimated_bytes, child_snap.total_bytes);
+    assert_eq!(est_t1.estimated_allocated, child_snap.total_allocated);
+}
+
+#[tokio::test]
+async fn scan_launch_race_reports_active_scanning_in_status_post_and_sse() {
+    use std::sync::atomic::Ordering;
+
+    let (dir, state, router) = test_app();
+    let target = dir.path().join("race_root");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("a.bin"), vec![1u8; 256]).unwrap();
+
+    // Simulate the launch window where scan_launch_active is true before scanner sets active=true.
+    state.scan_launch_active.store(true, Ordering::Release);
+    *state.active_scan_root.lock().unwrap() = Some(target.clone());
+
+    let (st, _, status_body) =
+        send_json(&router, Method::GET, "/api/scan/status", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(status_body["active"], true);
+    assert_eq!(status_body["phase"], "scanning");
+    assert_eq!(status_body["root_path"], target.to_string_lossy().as_ref());
+
+    let sse_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/scan/events")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let frame = sse_resp
+        .into_body()
+        .frame()
+        .await
+        .expect("initial SSE frame")
+        .expect("valid frame");
+    let sse_text = String::from_utf8_lossy(frame.data_ref().unwrap());
+    assert!(
+        sse_text.contains("\"active\":true"),
+        "SSE frame: {sse_text}"
+    );
+    assert!(
+        sse_text.contains("\"phase\":\"scanning\""),
+        "SSE frame: {sse_text}"
+    );
+
+    // Clear simulated launch lock and verify POST /api/scan returns active=true + phase="scanning".
+    state.scan_launch_active.store(false, Ordering::Release);
+    *state.active_scan_root.lock().unwrap() = None;
+    let (st_post, _, post_body) = send_json(
+        &router,
+        Method::POST,
+        "/api/scan",
+        Some(json!({ "path": target })),
+        None,
+    )
+    .await;
+    assert_eq!(st_post, StatusCode::OK);
+    assert_eq!(post_body["status"]["active"], true);
+    assert_eq!(post_body["status"]["phase"], "scanning");
+    wait_for_scan_done(&router, None, None).await;
+}
+
+#[tokio::test]
+async fn terminal_and_quicklook_endpoints_enforce_capabilities_scope_and_errors() {
+    let dir = TempDir::new().unwrap();
+    let db_dir = dir.path().join("db");
+    let root = dir.path().join("allowed");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&db_dir).unwrap();
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    let file_in = root.join("doc.txt");
+    fs::write(&file_in, b"doc").unwrap();
+    let file_out = outside.join("secret.txt");
+    fs::write(&file_out, b"secret").unwrap();
+    #[cfg(unix)]
+    let link_in = root.join("sym.txt");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&file_out, &link_in).unwrap();
+
+    // SynDirStat rejects both /api/terminal and /api/quicklook with 400.
+    let (_d_syn, _st_syn, syn_router) = test_app();
+    let (st_t_syn, _, _) = send_json(
+        &syn_router,
+        Method::POST,
+        "/api/terminal",
+        Some(json!({ "path": root })),
+        None,
+    )
+    .await;
+    assert_eq!(st_t_syn, StatusCode::BAD_REQUEST);
+    let (st_q_syn, _, _) = send_json(
+        &syn_router,
+        Method::POST,
+        "/api/quicklook",
+        Some(json!({ "path": file_in })),
+        None,
+    )
+    .await;
+    assert_eq!(st_q_syn, StatusCode::BAD_REQUEST);
+
+    // LinDirStat / DirStat reject /api/quicklook with 400.
+    let lin_state = AppState::with_full_config(
+        Arc::new(Database::new_unchecked_for_test(&dir.path().join("db_lin")).unwrap()),
+        Arc::new(Scanner::new(Arc::new(RealPlatform))),
+        None,
+        None,
+        vec![root.clone()],
+        false,
+        ProductKind::LinDirStat,
+        None,
+        false,
+        "4.0.0",
+    );
+    let lin_router = build_router(lin_state);
+    let (st_q_lin, _, _) = send_json(
+        &lin_router,
+        Method::POST,
+        "/api/quicklook",
+        Some(json!({ "path": file_in })),
+        None,
+    )
+    .await;
+    assert_eq!(st_q_lin, StatusCode::BAD_REQUEST);
+
+    // FinderStat enforces scope, symlinks, file-to-parent for terminal, and regular-file for quicklook.
+    let mac_state = AppState::with_full_config(
+        Arc::new(Database::new_unchecked_for_test(&db_dir).unwrap()),
+        Arc::new(Scanner::new(Arc::new(RealPlatform))),
+        None,
+        None,
+        vec![root.clone()],
+        false,
+        ProductKind::FinderStat,
+        None,
+        false,
+        "4.0.0",
+    );
+    let mac_router = build_router(Arc::clone(&mac_state));
+
+    let (st_t_out, _, _) = send_json(
+        &mac_router,
+        Method::POST,
+        "/api/terminal",
+        Some(json!({ "path": file_out })),
+        None,
+    )
+    .await;
+    assert_eq!(st_t_out, StatusCode::FORBIDDEN);
+
+    let (st_q_out, _, _) = send_json(
+        &mac_router,
+        Method::POST,
+        "/api/quicklook",
+        Some(json!({ "path": file_out })),
+        None,
+    )
+    .await;
+    assert_eq!(st_q_out, StatusCode::FORBIDDEN);
+
+    let (st_q_dir, _, _) = send_json(
+        &mac_router,
+        Method::POST,
+        "/api/quicklook",
+        Some(json!({ "path": root })),
+        None,
+    )
+    .await;
+    assert_eq!(st_q_dir, StatusCode::BAD_REQUEST);
+
+    #[cfg(unix)]
+    {
+        let (st_t_sym, _, _) = send_json(
+            &mac_router,
+            Method::POST,
+            "/api/terminal",
+            Some(json!({ "path": link_in })),
+            None,
+        )
+        .await;
+        assert_eq!(st_t_sym, StatusCode::FORBIDDEN);
+
+        let (st_q_sym, _, _) = send_json(
+            &mac_router,
+            Method::POST,
+            "/api/quicklook",
+            Some(json!({ "path": link_in })),
+            None,
+        )
+        .await;
+        assert_eq!(st_q_sym, StatusCode::FORBIDDEN);
+    }
+
+    // Helper checks without spawning OS GUI processes during tests.
+    let allowed = super::system::collect_allowed_ui_action_roots(&mac_state);
+    let resolved_dir = super::system::resolve_terminal_dir(&file_in.to_string_lossy(), &allowed)
+        .expect("file path should resolve to parent dir");
+    assert_eq!(
+        resolved_dir,
+        dirstat_scan::platform::normalize_macos_firmlink_path(&fs::canonicalize(&root).unwrap())
+    );
+
+    let resolved_ql = super::system::resolve_quicklook_target(&file_in.to_string_lossy(), &allowed)
+        .expect("in-scope regular file should resolve for quicklook");
+    assert_eq!(
+        resolved_ql,
+        dirstat_scan::platform::normalize_macos_firmlink_path(&fs::canonicalize(&file_in).unwrap())
+    );
+
+    let (cloud_status, cloud_msg) = super::system::map_quicklook_io_error(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Cloud-only file cannot be previewed without downloading",
+    ));
+    assert_eq!(cloud_status, StatusCode::CONFLICT);
+    assert!(cloud_msg.contains("Cloud-only"));
+}
+
+#[tokio::test]
+async fn start_server_uses_product_db_naming_initial_theme_and_reset_password() {
+    let dir = TempDir::new().unwrap();
+
+    // Fresh desktop install creates dirstat.db (not syndirstat.db) and reads default dark theme.
+    let desktop_dir = dir.path().join("desktop_fresh");
+    let bound = crate::start_server(crate::ServerConfig {
+        product: ProductKind::FinderStat,
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        data_dir: desktop_dir.clone(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(bound.initial_theme, "dark");
+    assert!(desktop_dir.join("dirstat.db").exists());
+    assert!(!desktop_dir.join("syndirstat.db").exists());
+    let _ = bound.shutdown_tx.send(());
+    bound.handle.await.unwrap().unwrap();
+
+    // Saving light theme + setting a password persists in dirstat.db; reset_password clears it.
+    {
+        let db =
+            Arc::new(Database::open_for_product(&desktop_dir, ProductKind::FinderStat).unwrap());
+        let mut settings = db.get_settings().unwrap();
+        settings.theme = "light".to_string();
+        db.save_settings(&settings).unwrap();
+        let auth = crate::auth::AuthManager::new(Some(Arc::clone(&db)));
+        auth.set_password("secret123").unwrap();
+        assert!(auth.enabled());
+    }
+    crate::reset_password(&desktop_dir).unwrap();
+    assert!(!desktop_dir.join("syndirstat.db").exists());
+    {
+        let db =
+            Arc::new(Database::open_for_product(&desktop_dir, ProductKind::FinderStat).unwrap());
+        let auth = crate::auth::AuthManager::new(Some(db));
+        assert!(
+            !auth.enabled(),
+            "reset_password must clear dirstat.db password"
+        );
+    }
+    let bound_light = crate::start_server(crate::ServerConfig {
+        product: ProductKind::FinderStat,
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        data_dir: desktop_dir.clone(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(bound_light.initial_theme, "light");
+    let _ = bound_light.shutdown_tx.send(());
+    bound_light.handle.await.unwrap().unwrap();
+
+    // Existing legacy syndirstat.db is opened in-place by desktop products without creating dirstat.db.
+    let legacy_dir = dir.path().join("desktop_legacy");
+    {
+        let db =
+            Arc::new(Database::open_for_product(&legacy_dir, ProductKind::SynDirStat).unwrap());
+        let auth = crate::auth::AuthManager::new(Some(db));
+        auth.set_password("legacy123").unwrap();
+    }
+    let bound_legacy = crate::start_server(crate::ServerConfig {
+        product: ProductKind::FinderStat,
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        data_dir: legacy_dir.clone(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert!(legacy_dir.join("syndirstat.db").exists());
+    assert!(!legacy_dir.join("dirstat.db").exists());
+    let _ = bound_legacy.shutdown_tx.send(());
+    bound_legacy.handle.await.unwrap().unwrap();
+
+    crate::reset_password(&legacy_dir).unwrap();
+    let db_leg =
+        Arc::new(Database::open_for_product(&legacy_dir, ProductKind::SynDirStat).unwrap());
+    assert!(!crate::auth::AuthManager::new(Some(db_leg)).enabled());
+}
+
+#[tokio::test]
+async fn env_fallbacks_and_gzip_streaming_large_payload() {
+    use std::ffi::OsStr;
+
+    assert!(super::middleware::dev_cors_from_values(Some("1"), None));
+    assert!(super::middleware::dev_cors_from_values(None, Some("1")));
+    assert!(super::middleware::dev_cors_from_values(Some(""), Some("1")));
+    assert!(!super::middleware::dev_cors_from_values(
+        Some("0"),
+        Some("1")
+    ));
+
+    let root_a = std::env::temp_dir();
+    let roots = super::parse_scan_roots_from_values(Some(root_a.as_os_str()), None);
+    assert_eq!(roots.len(), 1);
+    let fallback_roots =
+        super::parse_scan_roots_from_values(Some(OsStr::new("")), Some(root_a.as_os_str()));
+    assert_eq!(fallback_roots.len(), 1);
+
+    // Stream a large snapshot (>128 KiB JSON) through gzip_middleware and confirm clean decompression.
+    let (dir, _state, router) = test_app();
+    let big_root = dir.path().join("big_gzip");
+    fs::create_dir_all(&big_root).unwrap();
+    for i in 0..800 {
+        fs::write(
+            big_root.join(format!("payload_entry_long_filename_{i:04}.dat")),
+            b"x",
+        )
+        .unwrap();
+    }
+    let (st, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/scan",
+        Some(json!({ "path": big_root })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    wait_for_scan_done(&router, None, None).await;
+
+    let req_gz = Request::builder()
+        .method(Method::GET)
+        .uri("/api/scan/latest?max_children=2000")
+        .header(header::HOST, "localhost:8742")
+        .header(header::ACCEPT_ENCODING, "gzip")
+        .body(Body::empty())
+        .unwrap();
+    let (st_gz, hdr_gz, body_gz) = send(&router, req_gz).await;
+    assert_eq!(st_gz, StatusCode::OK);
+    assert_eq!(hdr_gz.get(header::CONTENT_ENCODING).unwrap(), "gzip");
+    let mut decoded = String::new();
+    GzDecoder::new(body_gz.as_slice())
+        .read_to_string(&mut decoded)
+        .expect("gzipped large stream must decompress cleanly");
+    assert!(
+        decoded.len() > 80_000,
+        "expected large JSON payload, got {} bytes",
+        decoded.len()
+    );
+    let parsed: Value = serde_json::from_str(&decoded).expect("valid JSON");
+    assert_eq!(parsed["total_files"], 800);
 }

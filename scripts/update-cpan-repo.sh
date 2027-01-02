@@ -3,15 +3,19 @@ set -euo pipefail
 
 # Generate Synology Package Center index and landing page for cpan.zip (cwmoriarty/cwmoriarty).
 # IMPORTANT: Never touches README.md in the destination repository.
-DEST_ROOT="${1:-/Users/cwm/Documents/dev/cwmoriarty}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+DEST_ROOT="${1:-${ROOT_DIR}/../cwmoriarty}"
 SRC_PACKAGES="${ROOT_DIR}/packages/syndirstat"
 PACKAGES_DIR="${DEST_ROOT}/packages/syndirstat"
 REPO_DIR="${DEST_ROOT}/repository"
 
-VERSION="4.0.0"
-SPK_VERSION="4.0.0-0001"
+VERSION="$(grep -m1 '^version = ' "${ROOT_DIR}/Cargo.toml" | cut -d'"' -f2 || true)"
+if [ -z "${VERSION}" ]; then
+    echo "ERROR: Could not determine version from Cargo.toml." >&2
+    exit 1
+fi
+SPK_VERSION="${VERSION}-0001"
 BASE_URL="https://cpan.zip"
 RELEASE_BASE="https://github.com/cwmoriarty/syndirstat/releases/download/v${VERSION}"
 
@@ -95,15 +99,32 @@ cat <<EOF > "${REPO_DIR}/packages.json"
         "all",
         "x86_64",
         "arm64",
+        "aarch64",
         "rtd1296",
+        "rtd1619",
         "rtd1619b",
-        "geminilake",
+        "armada37xx",
         "apollolake",
-        "denverton",
+        "avoton",
+        "braswell",
         "broadwell",
         "broadwellnk",
+        "broadwellnkv2",
+        "broadwellntbap",
+        "bromolow",
+        "cedarview",
+        "denverton",
+        "dockerx64",
+        "epyc7002",
+        "geminilake",
+        "geminilakenk",
+        "grantley",
+        "kvmx64",
+        "purley",
+        "r1000",
+        "r1000nk",
         "v1000",
-        "r1000"
+        "v1000nk"
       ]
     }
   ]

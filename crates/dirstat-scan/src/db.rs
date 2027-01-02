@@ -14,6 +14,7 @@ use crate::models::{
 };
 pub use crate::models::{CachedHashRow, JournalEntry, MediaSignatureRow};
 use crate::platform::ensure_local_db_dir;
+use crate::product::ProductKind;
 use crate::tree_json::{read_tree_gzip, write_tree_gzip};
 
 const DEFAULT_LIST_LIMIT: usize = 100;
@@ -303,11 +304,44 @@ pub struct Database {
 
 impl Database {
     pub fn new(data_dir: &Path) -> Result<Self, DbError> {
-        Self::open_internal(data_dir, true)
+        Self::open_for_product(data_dir, ProductKind::SynDirStat)
+    }
+
+    pub fn open(data_dir: &Path) -> Result<Self, DbError> {
+        Self::new(data_dir)
+    }
+
+    /// Opens the database for a specific `ProductKind`:
+    /// - `SynDirStat` uses `syndirstat.db`.
+    /// - Desktop products (`FinderStat`, `LinDirStat`, `DirStat`) keep using an existing
+    ///   `syndirstat.db` in-place (avoiding WAL/migration risk), or open `dirstat.db` otherwise.
+    pub fn open_for_product(data_dir: &Path, product: ProductKind) -> Result<Self, DbError> {
+        Self::open_internal(data_dir, product, true)
     }
 
     pub fn new_unchecked_for_test(data_dir: &Path) -> Result<Self, DbError> {
-        Self::open_internal(data_dir, false)
+        Self::open_internal(data_dir, ProductKind::SynDirStat, false)
+    }
+
+    pub fn open_for_product_unchecked_for_test(
+        data_dir: &Path,
+        product: ProductKind,
+    ) -> Result<Self, DbError> {
+        Self::open_internal(data_dir, product, false)
+    }
+
+    fn resolve_db_path(data_dir: &Path, product: ProductKind) -> PathBuf {
+        let legacy = data_dir.join("syndirstat.db");
+        match product {
+            ProductKind::SynDirStat => legacy,
+            ProductKind::FinderStat | ProductKind::LinDirStat | ProductKind::DirStat => {
+                if legacy.exists() {
+                    legacy
+                } else {
+                    data_dir.join("dirstat.db")
+                }
+            }
+        }
     }
 
     fn is_corruption_error(err: &DbError) -> bool {
@@ -321,6 +355,26 @@ impl Database {
         }
     }
 
+    fn run_quick_check(conn: &Connection) -> Result<(), DbError> {
+        let quick_check: String = conn.query_row("PRAGMA quick_check(1);", [], |r| r.get(0))?;
+        if !quick_check.eq_ignore_ascii_case("ok") {
+            return Err(DbError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error {
+                    code: rusqlite::ErrorCode::DatabaseCorrupt,
+                    extended_code: rusqlite::ffi::SQLITE_CORRUPT,
+                },
+                Some(format!("PRAGMA quick_check failed: {quick_check}")),
+            )));
+        }
+        Ok(())
+    }
+
+    /// Explicitly runs `PRAGMA quick_check(1)` against the SQLite database.
+    pub fn check_integrity(&self) -> Result<(), DbError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        Self::run_quick_check(&conn)
+    }
+
     fn open_and_init_conn(db_path: &Path) -> Result<Connection, DbError> {
         let conn = Connection::open(db_path)?;
         conn.execute_batch(
@@ -332,15 +386,11 @@ impl Database {
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
-        let quick_check: String = conn.query_row("PRAGMA quick_check(1);", [], |r| r.get(0))?;
-        if !quick_check.eq_ignore_ascii_case("ok") {
-            return Err(DbError::Sqlite(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error {
-                    code: rusqlite::ErrorCode::DatabaseCorrupt,
-                    extended_code: rusqlite::ffi::SQLITE_CORRUPT,
-                },
-                Some(format!("PRAGMA quick_check failed: {quick_check}")),
-            )));
+        let schema_probe: rusqlite::Result<i64> =
+            conn.query_row("SELECT count(*) FROM sqlite_master;", [], |r| r.get(0));
+        if let Err(probe_err) = schema_probe {
+            Self::run_quick_check(&conn)?;
+            return Err(DbError::Sqlite(probe_err));
         }
         Self::migrate(&conn)?;
         Ok(conn)
@@ -358,12 +408,16 @@ impl Database {
         }
     }
 
-    fn open_internal(data_dir: &Path, check_local_fs: bool) -> Result<Self, DbError> {
+    fn open_internal(
+        data_dir: &Path,
+        product: ProductKind,
+        check_local_fs: bool,
+    ) -> Result<Self, DbError> {
         if check_local_fs {
             ensure_local_db_dir(data_dir).map_err(DbError::NetworkFilesystem)?;
         }
         std::fs::create_dir_all(data_dir)?;
-        let db_path = data_dir.join("syndirstat.db");
+        let db_path = Self::resolve_db_path(data_dir, product);
         let conn = match Self::open_and_init_conn(&db_path) {
             Ok(c) => c,
             Err(err) if Self::is_corruption_error(&err) => {
@@ -1501,6 +1555,7 @@ mod tests {
                     allocated_bytes: 4096,
                     file_count: 1,
                     paths: vec![format!("{root_path}/#recycle")],
+                    reclaim_safety: "safe".to_string(),
                 }],
                 stale_bytes: 2048,
                 stale_files: 3,
@@ -2459,5 +2514,40 @@ mod tests {
             .query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))
             .unwrap();
         assert_eq!(auto_vacuum, 2); // INCREMENTAL
+    }
+
+    #[test]
+    fn open_for_product_uses_dirstat_db_for_fresh_desktop_and_reuses_existing_syndirstat_db() {
+        // Fresh FinderStat dir opens dirstat.db
+        let fresh_dir = tempfile::tempdir().unwrap();
+        let desktop_db = Database::open_for_product_unchecked_for_test(
+            fresh_dir.path(),
+            ProductKind::FinderStat,
+        )
+        .unwrap();
+        assert_eq!(desktop_db.db_path(), fresh_dir.path().join("dirstat.db"));
+        desktop_db.check_integrity().unwrap();
+
+        // SynDirStat always opens syndirstat.db
+        let syno_dir = tempfile::tempdir().unwrap();
+        let syno_db =
+            Database::open_for_product_unchecked_for_test(syno_dir.path(), ProductKind::SynDirStat)
+                .unwrap();
+        assert_eq!(syno_db.db_path(), syno_dir.path().join("syndirstat.db"));
+        syno_db.set_kv("legacy_key", "kept").unwrap();
+        drop(syno_db);
+
+        // Existing syndirstat.db is opened in-place by desktop products (zero migration risk)
+        let migrated_desktop =
+            Database::open_for_product_unchecked_for_test(syno_dir.path(), ProductKind::LinDirStat)
+                .unwrap();
+        assert_eq!(
+            migrated_desktop.db_path(),
+            syno_dir.path().join("syndirstat.db")
+        );
+        assert_eq!(
+            migrated_desktop.get_kv("legacy_key").unwrap().as_deref(),
+            Some("kept")
+        );
     }
 }

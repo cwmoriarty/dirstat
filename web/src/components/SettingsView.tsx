@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Bell, Check, Copy, Plus, Send, Trash2, X } from 'lucide-react';
+import { Check, Copy, Plus, Send, Trash2, X } from 'lucide-react';
 import { AppSettings, ProductProfile, TreemapColorBy } from '../types';
 import { pruneHistory, sendTestAlert } from '../api/client';
 import { AccessPanel } from './AccessPanel';
@@ -39,12 +39,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [pruneResult, setPruneResult] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
-  // Path exclusions
   const [newPattern, setNewPattern] = useState('');
   const excludes = settings.exclude_patterns || [];
   const staleAccessDays = settings.stale_access_days ?? 365;
 
-  // Threshold alerts
   const [webhookUrl, setWebhookUrl] = useState(settings.alerts?.webhook_url || '');
   const [volThreshold, setVolThreshold] = useState(settings.alerts?.volume_percent_threshold || 0);
   const [growthThreshold, setGrowthThreshold] = useState(settings.alerts?.growth_gb_threshold || 0);
@@ -60,7 +58,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const handlePrune = async () => {
     try {
       const deleted = await pruneHistory(settings.retention_days, settings.max_snapshots);
-      setPruneResult(`Removed ${deleted} old ${deleted === 1 ? 'snapshot' : 'snapshots'}`);
+      setPruneResult(`Removed ${deleted} ${deleted === 1 ? 'snapshot' : 'snapshots'}`);
     } catch (err: unknown) {
       setPruneResult(err instanceof Error ? err.message : 'Prune failed');
     }
@@ -94,7 +92,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         growth_gb_threshold: growthThreshold,
       },
     });
-    setAlertStatus({ kind: 'ok', text: 'Alert settings saved' });
+    setAlertStatus({ kind: 'ok', text: 'Saved' });
   };
 
   const handleTestAlert = async () => {
@@ -102,7 +100,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setTestingAlert(true);
     try {
       await sendTestAlert(webhookUrl.trim());
-      setAlertStatus({ kind: 'ok', text: 'Test notification delivered' });
+      setAlertStatus({ kind: 'ok', text: 'Test sent' });
     } catch (err: unknown) {
       setAlertStatus({ kind: 'error', text: err instanceof Error ? err.message : 'Webhook test failed' });
     } finally {
@@ -114,257 +112,255 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     <div className="settings-container">
       <div className="settings-stack">
         <div className="settings-grid">
-          <div className="panel-box">
-            <h3>Treemap</h3>
+          <div className="settings-col">
+            <div className="panel-box">
+              <h3>Treemap</h3>
 
-            <div className="setting-row">
-              <div className="setting-title">Shading</div>
-              <select
-                className="dsm-select"
-                aria-label="Treemap shading"
-                value={settings.treemap_shading}
-                onChange={(e) => onUpdateSettings({ treemap_shading: e.target.value as 'cushion' | 'flat' })}
-              >
-                <option value="cushion">Cushion</option>
-                <option value="flat">Flat</option>
-              </select>
+              <div className="setting-row">
+                <div className="setting-title">Shading</div>
+                <select
+                  className="dsm-select"
+                  aria-label="Treemap shading"
+                  value={settings.treemap_shading}
+                  onChange={(e) => onUpdateSettings({ treemap_shading: e.target.value as 'cushion' | 'flat' })}
+                >
+                  <option value="cushion">Cushion</option>
+                  <option value="flat">Flat</option>
+                </select>
+              </div>
+
+              <div className="setting-row">
+                <div className="setting-title">Color</div>
+                <select
+                  className="dsm-select"
+                  aria-label="Color scheme"
+                  value={settings.treemap_color_by}
+                  onChange={(e) =>
+                    onUpdateSettings({ treemap_color_by: e.target.value as TreemapColorBy })
+                  }
+                >
+                  <option value="extension">Extension</option>
+                  <option value="class">File class</option>
+                  <option value="folder">Branch</option>
+                  <option value="depth">Depth</option>
+                </select>
+              </div>
+
+              <div className="setting-row">
+                <div className="setting-title">Min tile</div>
+                <select
+                  className="dsm-select"
+                  aria-label="Minimum tile area"
+                  value={settings.min_rect_size}
+                  onChange={(e) => onUpdateSettings({ min_rect_size: Number(e.target.value) })}
+                >
+                  <option value={1}>1 px²</option>
+                  <option value={4}>4 px²</option>
+                  <option value={16}>16 px²</option>
+                </select>
+              </div>
             </div>
 
-            <div className="setting-row">
-              <div className="setting-title">Color</div>
-              <select
-                className="dsm-select"
-                aria-label="Color scheme"
-                value={settings.treemap_color_by}
-                onChange={(e) =>
-                  onUpdateSettings({ treemap_color_by: e.target.value as TreemapColorBy })
-                }
-              >
-                <option value="extension">Extension</option>
-                <option value="class">File class</option>
-                <option value="folder">Folder branch</option>
-                <option value="depth">Depth</option>
-              </select>
-            </div>
+            <div className="panel-box">
+              <h3>Exclusions</h3>
 
-            <div className="setting-row">
-              <div className="setting-title">Min tile</div>
-              <select
-                className="dsm-select"
-                aria-label="Minimum tile area"
-                value={settings.min_rect_size}
-                onChange={(e) => onUpdateSettings({ min_rect_size: Number(e.target.value) })}
+              <form
+                className="exclude-form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  addExclude(newPattern);
+                }}
               >
-                <option value={1}>1 px²</option>
-                <option value={4}>4 px²</option>
-                <option value={16}>16 px²</option>
-              </select>
+                <input
+                  type="text"
+                  className="dsm-input mono"
+                  style={{ flex: 1 }}
+                  placeholder="Name, glob, or path"
+                  aria-label="Add exclusion"
+                  value={newPattern}
+                  onChange={(e) => setNewPattern(e.target.value)}
+                />
+                <button type="submit" className="dsm-btn" disabled={!newPattern.trim()}>
+                  <Plus size={14} strokeWidth={1.5} aria-hidden="true" />
+                  <span>Add</span>
+                </button>
+              </form>
+
+              <div className="chip-row" aria-label="Preset exclusions">
+                {excludePresets
+                  .filter((p) => !excludes.includes(p))
+                  .map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      className="chip chip-preset mono"
+                      onClick={() => addExclude(preset)}
+                    >
+                      + {preset}
+                    </button>
+                  ))}
+              </div>
+
+              {excludes.length > 0 && (
+                <div className="chip-row" style={{ marginTop: '12px' }} aria-label="Active exclusions">
+                  {excludes.map((pat) => (
+                    <span key={pat} className="chip chip-active mono">
+                      <span>{pat}</span>
+                      <button
+                        type="button"
+                        className="chip-remove"
+                        onClick={() => removeExclude(pat)}
+                        aria-label={`Remove ${pat}`}
+                      >
+                        <X size={12} strokeWidth={1.5} aria-hidden="true" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
 
-          <div className="panel-box">
-            <h3>Scanner</h3>
+          <div className="settings-col">
+            <div className="panel-box">
+              <h3>Scanner</h3>
 
-            <div className="setting-row">
-              <div className="setting-title">Skip snapshots</div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={settings.skip_snapshots}
-                aria-label="Skip snapshots"
-                className="toggle-switch"
-                onClick={() => onUpdateSettings({ skip_snapshots: !settings.skip_snapshots })}
-              >
-                <span className="toggle-thumb" />
-              </button>
-            </div>
+              <div className="setting-row">
+                <div className="setting-title">Skip snapshots</div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={settings.skip_snapshots}
+                  aria-label="Skip snapshots"
+                  className="toggle-switch"
+                  onClick={() => onUpdateSettings({ skip_snapshots: !settings.skip_snapshots })}
+                >
+                  <span className="toggle-thumb" />
+                </button>
+              </div>
 
-            <div className="setting-row">
-              <div className="setting-title">Single filesystem</div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={settings.one_filesystem}
-                aria-label="Stay on single filesystem"
-                className="toggle-switch"
-                onClick={() => onUpdateSettings({ one_filesystem: !settings.one_filesystem })}
-              >
-                <span className="toggle-thumb" />
-              </button>
+              <div className="setting-row">
+                <div className="setting-title">Single filesystem</div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={settings.one_filesystem}
+                  aria-label="Stay on single filesystem"
+                  className="toggle-switch"
+                  onClick={() => onUpdateSettings({ one_filesystem: !settings.one_filesystem })}
+                >
+                  <span className="toggle-thumb" />
+                </button>
+              </div>
+
+              {isSynology && (
+                <div className="setting-row">
+                  <div className="setting-title">DSM internals</div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={settings.scan_dsm_internals ?? true}
+                    aria-label="Include DSM system folders"
+                    className="toggle-switch"
+                    onClick={() =>
+                      onUpdateSettings({ scan_dsm_internals: !(settings.scan_dsm_internals ?? true) })
+                    }
+                  >
+                    <span className="toggle-thumb" />
+                  </button>
+                </div>
+              )}
+
+              <div className="setting-row">
+                <label htmlFor="stale-access-days-select" className="setting-title">
+                  Stale age
+                </label>
+                <select
+                  id="stale-access-days-select"
+                  className="dsm-select"
+                  aria-label="Stale file age"
+                  value={staleAccessDays}
+                  onChange={(e) => onUpdateSettings({ stale_access_days: Number(e.target.value) })}
+                >
+                  {![90, 180, 365, 730].includes(staleAccessDays) && (
+                    <option value={staleAccessDays}>{staleAccessDays} days</option>
+                  )}
+                  <option value={90}>90 days</option>
+                  <option value={180}>180 days</option>
+                  <option value={365}>365 days</option>
+                  <option value={730}>730 days</option>
+                </select>
+              </div>
+
+              <div className="setting-row">
+                <div className="setting-title">Max snapshots</div>
+                <select
+                  className="dsm-select"
+                  aria-label="Maximum snapshots kept"
+                  value={settings.max_snapshots}
+                  onChange={(e) => onUpdateSettings({ max_snapshots: Number(e.target.value) })}
+                >
+                  <option value={10}>10</option>
+                  <option value={25}>25</option>
+                  <option value={50}>50</option>
+                  <option value={100}>100</option>
+                </select>
+              </div>
+
+              <div className="setting-row">
+                <div className="setting-title">Retention</div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <select
+                    className="dsm-select"
+                    aria-label="Retention window"
+                    value={settings.retention_days}
+                    onChange={(e) => onUpdateSettings({ retention_days: Number(e.target.value) })}
+                  >
+                    <option value={7}>7 days</option>
+                    <option value={30}>30 days</option>
+                    <option value={90}>90 days</option>
+                    <option value={365}>365 days</option>
+                  </select>
+                  <button type="button" className="dsm-btn" onClick={handlePrune}>
+                    <Trash2 size={14} strokeWidth={1.5} aria-hidden="true" />
+                    <span>Prune</span>
+                  </button>
+                </div>
+              </div>
+
+              {pruneResult && (
+                <div className="text-secondary" style={{ fontSize: '12px', marginTop: '8px' }}>
+                  {pruneResult}
+                </div>
+              )}
             </div>
 
             {isSynology && (
-              <div className="setting-row">
-                <label htmlFor="scan-dsm-internals-checkbox" className="setting-title">
-                  DSM internals
-                </label>
-                <input
-                  id="scan-dsm-internals-checkbox"
-                  type="checkbox"
-                  className="dsm-checkbox"
-                  aria-label="Include DSM system folders"
-                  checked={settings.scan_dsm_internals ?? true}
-                  onChange={(e) => onUpdateSettings({ scan_dsm_internals: e.target.checked })}
-                />
-              </div>
-            )}
-
-            <div className="setting-row">
-              <label htmlFor="stale-access-days-select" className="setting-title">
-                Stale age
-              </label>
-              <select
-                id="stale-access-days-select"
-                className="dsm-select"
-                aria-label="Stale file age"
-                value={staleAccessDays}
-                onChange={(e) => onUpdateSettings({ stale_access_days: Number(e.target.value) })}
-              >
-                {![90, 180, 365, 730].includes(staleAccessDays) && (
-                  <option value={staleAccessDays}>{staleAccessDays} days</option>
-                )}
-                <option value={90}>90 days</option>
-                <option value={180}>180 days</option>
-                <option value={365}>365 days</option>
-                <option value={730}>730 days</option>
-              </select>
-            </div>
-
-            <div className="setting-row">
-              <div className="setting-title">Max snapshots</div>
-              <select
-                className="dsm-select"
-                aria-label="Maximum snapshots kept"
-                value={settings.max_snapshots}
-                onChange={(e) => onUpdateSettings({ max_snapshots: Number(e.target.value) })}
-              >
-                <option value={10}>10</option>
-                <option value={25}>25</option>
-                <option value={50}>50</option>
-                <option value={100}>100</option>
-              </select>
-            </div>
-
-            <div className="setting-row">
-              <div className="setting-title">Retention</div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <select
-                  className="dsm-select"
-                  aria-label="Retention window"
-                  value={settings.retention_days}
-                  onChange={(e) => onUpdateSettings({ retention_days: Number(e.target.value) })}
-                >
-                  <option value={7}>7 days</option>
-                  <option value={30}>30 days</option>
-                  <option value={90}>90 days</option>
-                  <option value={365}>365 days</option>
-                </select>
-                <button type="button" className="dsm-btn" onClick={handlePrune}>
-                  <Trash2 size={14} strokeWidth={1.5} />
-                  <span>Prune</span>
-                </button>
-              </div>
-            </div>
-
-            {pruneResult && (
-              <div className="text-secondary" style={{ fontSize: '12px', marginTop: '8px' }}>
-                {pruneResult}
+              <div className="panel-box">
+                <h3>Package source</h3>
+                <div className="repo-url-display">
+                  <code>https://cpan.zip</code>
+                  <button type="button" className="dsm-btn dsm-btn-sm" onClick={handleCopyRepo}>
+                    {copied ? (
+                      <Check size={14} strokeWidth={1.5} aria-hidden="true" />
+                    ) : (
+                      <Copy size={14} strokeWidth={1.5} aria-hidden="true" />
+                    )}
+                    <span>{copied ? 'Copied' : 'Copy'}</span>
+                  </button>
+                </div>
               </div>
             )}
           </div>
         </div>
 
-        <div className="settings-grid">
-          <div className="panel-box">
-            <h3>Exclusions</h3>
-            <p className="text-secondary" style={{ fontSize: '12px', marginBottom: '12px' }}>
-              Skip folders during scans. Enter a name, glob (<code>*.sparsebundle</code>), or path (
-              <code>
-                {product.platform === 'macos'
-                  ? '/Users/you/Library/Caches'
-                  : product.platform === 'linux'
-                    ? '/var/cache'
-                    : product.platform === 'windows'
-                      ? 'C:\\Users\\you\\AppData\\Local\\Temp'
-                      : '/volume1/Plex/Cache'}
-              </code>
-              ).
-            </p>
-
-            <form
-              className="exclude-form"
-              onSubmit={(e) => {
-                e.preventDefault();
-                addExclude(newPattern);
-              }}
-            >
-              <input
-                type="text"
-                className="dsm-input mono"
-                style={{ flex: 1 }}
-                placeholder={
-                  product.platform === 'macos'
-                    ? 'node_modules or /Users/you/Caches'
-                    : product.platform === 'linux'
-                      ? 'node_modules or /var/cache'
-                      : product.platform === 'windows'
-                        ? 'node_modules or C:\\Temp'
-                        : 'node_modules or /volume1/cache'
-                }
-                aria-label="Add exclude pattern or path"
-                value={newPattern}
-                onChange={(e) => setNewPattern(e.target.value)}
-              />
-              <button type="submit" className="dsm-btn" disabled={!newPattern.trim()}>
-                <Plus size={14} strokeWidth={1.75} aria-hidden="true" />
-                <span>Add</span>
-              </button>
-            </form>
-
-            <div className="chip-row" aria-label="Quick add common exclusions">
-              {excludePresets.filter((p) => !excludes.includes(p)).map((preset) => (
-                <button
-                  key={preset}
-                  type="button"
-                  className="chip chip-preset mono"
-                  onClick={() => addExclude(preset)}
-                >
-                  + {preset}
-                </button>
-              ))}
-            </div>
-
-            {excludes.length > 0 && (
-              <div className="chip-row" style={{ marginTop: '12px' }} aria-label="Active exclusions">
-                {excludes.map((pat) => (
-                  <span key={pat} className="chip chip-active mono">
-                    <span>{pat}</span>
-                    <button
-                      type="button"
-                      className="chip-remove"
-                      onClick={() => removeExclude(pat)}
-                      aria-label={`Remove exclusion ${pat}`}
-                    >
-                      <X size={12} strokeWidth={1.75} aria-hidden="true" />
-                    </button>
-                  </span>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {product.daemon_features && (
+        {product.daemon_features && (
+          <div className="settings-grid">
             <div className="panel-box">
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '12px' }}>
-                <Bell size={16} strokeWidth={1.5} className="text-secondary" aria-hidden="true" />
-                <h3 style={{ margin: 0 }}>Alerts</h3>
-              </div>
-              <p className="text-secondary" style={{ fontSize: '12px', marginBottom: '12px' }}>
-                Post to a webhook when a scheduled scan crosses a threshold.
-              </p>
+              <h3>Alerts</h3>
 
               <form onSubmit={handleSaveAlerts}>
-                <div className="setting-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: '6px' }}>
+                <div className="setting-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: '8px' }}>
                   <label htmlFor="webhook-url-input" className="setting-title">Webhook URL</label>
                   <input
                     id="webhook-url-input"
@@ -377,10 +373,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
 
                 <div className="setting-row">
-                  <div>
-                    <div className="setting-title">Volume capacity alert</div>
-                    <div className="setting-desc">Notify when volume usage reaches this level</div>
-                  </div>
+                  <div className="setting-title">Volume alert</div>
                   <select
                     className="dsm-select"
                     aria-label="Volume capacity alert threshold"
@@ -397,13 +390,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
 
                 <div className="setting-row">
-                  <div>
-                    <div className="setting-title">Single-scan growth alert</div>
-                    <div className="setting-desc">Notify when scanned size jumps since previous run</div>
-                  </div>
+                  <div className="setting-title">Growth alert</div>
                   <select
                     className="dsm-select"
-                    aria-label="Single-scan growth alert threshold"
+                    aria-label="Growth alert threshold"
                     value={growthThreshold}
                     onChange={(e) => setGrowthThreshold(Number(e.target.value))}
                   >
@@ -418,7 +408,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
                 <div className="summary-actions" style={{ marginTop: '12px' }}>
                   <button type="submit" className="dsm-btn dsm-btn-primary">
-                    Save alerts
+                    Save
                   </button>
                   <button
                     type="button"
@@ -426,8 +416,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     disabled={!webhookUrl.trim() || testingAlert}
                     onClick={handleTestAlert}
                   >
-                    <Send size={13} strokeWidth={1.5} aria-hidden="true" />
-                    <span>{testingAlert ? 'Sending' : 'Send test'}</span>
+                    <Send size={14} strokeWidth={1.5} aria-hidden="true" />
+                    <span>{testingAlert ? 'Sending' : 'Test'}</span>
                   </button>
                 </div>
 
@@ -442,27 +432,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 )}
               </form>
             </div>
-          )}
-        </div>
 
-        {product.daemon_features && (
-          <AccessPanel product={product} enabled={authEnabled} onChanged={onAuthChanged} onSignedOut={onSignedOut} />
-        )}
-
-        {isSynology && (
-          <div className="panel-box">
-            <h3>Package Center source</h3>
-            <p className="text-secondary" style={{ fontSize: '13px' }}>
-              Add the community source in DSM Package Center under Settings ➔ Package Sources:
-            </p>
-
-            <div className="repo-url-display">
-              <code>https://cpan.zip</code>
-              <button type="button" className="dsm-btn dsm-btn-sm" onClick={handleCopyRepo}>
-                {copied ? <Check size={14} strokeWidth={1.5} /> : <Copy size={14} strokeWidth={1.5} />}
-                <span>{copied ? 'Copied' : 'Copy'}</span>
-              </button>
-            </div>
+            <AccessPanel
+              product={product}
+              enabled={authEnabled}
+              onChanged={onAuthChanged}
+              onSignedOut={onSignedOut}
+            />
           </div>
         )}
       </div>

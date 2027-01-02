@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use dirstat_scan::platform::strip_extended_win_path;
 use dirstat_scan::product::ProductKind;
-use dirstat_server::{ServerConfig, reset_password, shutdown_signal, start_server};
+use dirstat_server::{ServerConfig, reset_password_for_product, shutdown_signal, start_server};
 #[cfg(any(feature = "desktop", test))]
 use serde::{Deserialize, Serialize};
 
@@ -20,8 +20,73 @@ const DEFAULT_WIN_HEIGHT: u32 = 780;
 const MIN_WIN_WIDTH: u32 = 860;
 #[cfg(any(feature = "desktop", test))]
 const MIN_WIN_HEIGHT: u32 = 560;
+#[cfg(any(feature = "desktop", test))]
+const DARK_BG_RGBA: (u8, u8, u8, u8) = (20, 20, 21, 255);
+#[cfg(any(feature = "desktop", test))]
+const LIGHT_BG_RGBA: (u8, u8, u8, u8) = (250, 250, 250, 255);
 #[cfg(feature = "desktop")]
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[cfg(any(feature = "desktop", test))]
+fn bg_color_for_theme(is_dark: bool) -> (u8, u8, u8, u8) {
+    if is_dark { DARK_BG_RGBA } else { LIGHT_BG_RGBA }
+}
+
+#[cfg(any(feature = "desktop", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DesktopUserEvent {
+    DropPath(PathBuf),
+    SetTheme(bool),
+    SetProgress { active: bool, pct: Option<u64> },
+    PageLoaded,
+}
+
+#[cfg(any(feature = "desktop", test))]
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum DesktopIpcPayload {
+    Theme {
+        theme: String,
+    },
+    Progress {
+        active: bool,
+        #[serde(default)]
+        pct: Option<f64>,
+    },
+}
+
+#[cfg(any(feature = "desktop", test))]
+fn parse_desktop_ipc_message(body: &str) -> Option<DesktopUserEvent> {
+    let payload: DesktopIpcPayload = serde_json::from_str(body).ok()?;
+    match payload {
+        DesktopIpcPayload::Theme { theme } => match theme.as_str() {
+            "dark" => Some(DesktopUserEvent::SetTheme(true)),
+            "light" => Some(DesktopUserEvent::SetTheme(false)),
+            _ => None,
+        },
+        DesktopIpcPayload::Progress { active, pct } => {
+            let clamped = pct
+                .filter(|v| v.is_finite())
+                .map(|v| v.round().clamp(0.0, 100.0) as u64);
+            Some(DesktopUserEvent::SetProgress {
+                active,
+                pct: clamped,
+            })
+        }
+    }
+}
+
+#[cfg(any(feature = "desktop", test))]
+fn is_app_page_loaded_url(url: &str, allowed_origin: &str) -> bool {
+    if url == "about:blank" || url.contains("launch_token=") {
+        return false;
+    }
+    if url == allowed_origin {
+        return true;
+    }
+    url.strip_prefix(allowed_origin)
+        .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#'))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesktopCli {
@@ -356,7 +421,7 @@ pub fn run_app(product: ProductKind, cli: DesktopCli) -> Result<(), String> {
     let profile = product.profile();
 
     if cli.reset_password {
-        reset_password(&cli.data_dir)?;
+        reset_password_for_product(&cli.data_dir, product)?;
         eprintln!(
             "[{}] Access password cleared in {}.",
             profile.name,
@@ -468,12 +533,6 @@ fn run_server_mode(product: ProductKind, cli: DesktopCli) -> Result<(), String> 
 }
 
 #[cfg(feature = "desktop")]
-#[derive(Debug)]
-enum DesktopUserEvent {
-    DropPath(PathBuf),
-}
-
-#[cfg(feature = "desktop")]
 fn monitor_to_logical_rect(mon: &tao::monitor::MonitorHandle) -> MonitorRect {
     let scale = mon.scale_factor().max(0.1);
     let pos = mon.position();
@@ -487,7 +546,7 @@ fn monitor_to_logical_rect(mon: &tao::monitor::MonitorHandle) -> MonitorRect {
 }
 
 #[cfg(all(feature = "desktop", target_os = "windows"))]
-fn apply_windows_dark_titlebar(window: &tao::window::Window) {
+fn apply_windows_titlebar_theme(window: &tao::window::Window, is_dark: bool) {
     use tao::platform::windows::WindowExtWindows;
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 
@@ -495,7 +554,7 @@ fn apply_windows_dark_titlebar(window: &tao::window::Window) {
     const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 
     let hwnd = window.hwnd() as windows_sys::Win32::Foundation::HWND;
-    let enabled: i32 = 1;
+    let enabled: i32 = if is_dark { 1 } else { 0 };
     let size = std::mem::size_of::<i32>() as u32;
     // SAFETY: `hwnd` is a valid HWND owned by `window`, and `enabled` is a 4-byte Win32 BOOL.
     let hr = unsafe {
@@ -518,6 +577,94 @@ fn apply_windows_dark_titlebar(window: &tao::window::Window) {
     }
 }
 
+#[cfg(all(feature = "desktop", target_os = "linux"))]
+fn configure_linux_app_identity(app_id: &str, app_name: &str) {
+    use std::ffi::CString;
+
+    unsafe extern "C" {
+        fn g_set_prgname(prgname: *const std::ffi::c_char);
+        fn g_set_application_name(application_name: *const std::ffi::c_char);
+    }
+
+    if let Ok(c_id) = CString::new(app_id) {
+        // SAFETY: `c_id` is a valid NUL-terminated string; GLib copies it internally.
+        // Setting `prgname` sets both Wayland `xdg_toplevel.app_id` and X11 `WM_CLASS`
+        // to match `lindirstat.desktop` (`StartupWMClass=lindirstat`) without triggering
+        // GLib's reverse-DNS dot requirement or single-instance D-Bus lock.
+        unsafe {
+            g_set_prgname(c_id.as_ptr());
+        }
+    }
+    if let Ok(c_name) = CString::new(app_name) {
+        // SAFETY: `c_name` is a valid NUL-terminated string; GLib copies it internally.
+        unsafe {
+            g_set_application_name(c_name.as_ptr());
+        }
+    }
+}
+
+#[cfg(all(feature = "desktop", target_os = "linux"))]
+fn configure_linux_default_icon(icon_name: &str) {
+    use std::ffi::CString;
+
+    unsafe extern "C" {
+        fn gtk_window_set_default_icon_name(name: *const std::ffi::c_char);
+    }
+
+    if let Ok(c_icon) = CString::new(icon_name) {
+        // SAFETY: Called after `gtk_init` (done by `EventLoopBuilder::build`); `c_icon` is NUL-terminated.
+        unsafe {
+            gtk_window_set_default_icon_name(c_icon.as_ptr());
+        }
+    }
+}
+
+#[cfg(feature = "desktop")]
+fn build_progress_bar_state(
+    product: ProductKind,
+    active: bool,
+    pct: Option<u64>,
+) -> tao::window::ProgressBarState {
+    use tao::window::{ProgressBarState, ProgressState};
+
+    #[cfg(target_os = "linux")]
+    let desktop_filename = Some(format!("{}.desktop", product.as_id()));
+    #[cfg(not(target_os = "linux"))]
+    let desktop_filename = {
+        let _ = product;
+        None
+    };
+
+    if !active {
+        // On macOS, reset the dock bar's doubleValue to 0 before hiding so a future
+        // indeterminate scan doesn't flash a stale completion percentage.
+        // On Windows, `progress` MUST be `None` because `SetProgressValue` after
+        // `TBPF_NOPROGRESS` implicitly restores `TBPF_NORMAL`.
+        #[cfg(target_os = "macos")]
+        let clear_progress = Some(0);
+        #[cfg(not(target_os = "macos"))]
+        let clear_progress = None;
+
+        ProgressBarState {
+            state: Some(ProgressState::None),
+            progress: clear_progress,
+            desktop_filename,
+        }
+    } else if let Some(p) = pct {
+        ProgressBarState {
+            state: Some(ProgressState::Normal),
+            progress: Some(p.min(100)),
+            desktop_filename,
+        }
+    } else {
+        ProgressBarState {
+            state: Some(ProgressState::Indeterminate),
+            progress: None,
+            desktop_filename,
+        }
+    }
+}
+
 #[cfg(feature = "desktop")]
 fn run_desktop_window(product: ProductKind, cli: DesktopCli) -> Result<(), String> {
     use std::sync::{Arc, Mutex};
@@ -526,8 +673,8 @@ fn run_desktop_window(product: ProductKind, cli: DesktopCli) -> Result<(), Strin
     use tao::dpi::{LogicalPosition, LogicalSize};
     use tao::event::{Event, WindowEvent};
     use tao::event_loop::{ControlFlow, EventLoopBuilder};
-    use tao::window::WindowBuilder;
-    use wry::{DragDropEvent, NewWindowResponse, WebContext, WebViewBuilder};
+    use tao::window::{Theme, WindowBuilder};
+    use wry::{DragDropEvent, NewWindowResponse, PageLoadEvent, WebContext, WebViewBuilder};
 
     #[cfg(target_os = "linux")]
     {
@@ -545,11 +692,9 @@ fn run_desktop_window(product: ProductKind, cli: DesktopCli) -> Result<(), Strin
     let profile = product.profile();
     let launch_token = generate_launch_token()?;
     let data_dir = cli.data_dir.clone();
-    let webview_data_dir = data_dir.join("webview2");
-    let _ = std::fs::create_dir_all(&webview_data_dir);
 
     let (ready_tx, ready_rx) =
-        mpsc::channel::<Result<(u16, tokio::sync::oneshot::Sender<()>), String>>();
+        mpsc::channel::<Result<(u16, String, tokio::sync::oneshot::Sender<()>), String>>();
     let (done_tx, done_rx) = mpsc::channel::<()>();
 
     let server_cfg = ServerConfig {
@@ -582,7 +727,10 @@ fn run_desktop_window(product: ProductKind, cli: DesktopCli) -> Result<(), Strin
                 match start_server(server_cfg).await {
                     Ok(bound) => {
                         let port = bound.addr.port();
-                        if ready_tx.send(Ok((port, bound.shutdown_tx))).is_err() {
+                        if ready_tx
+                            .send(Ok((port, bound.initial_theme, bound.shutdown_tx)))
+                            .is_err()
+                        {
                             return;
                         }
                         let _ = bound.handle.await;
@@ -595,16 +743,36 @@ fn run_desktop_window(product: ProductKind, cli: DesktopCli) -> Result<(), Strin
         })
         .map_err(|e| format!("failed to spawn server thread: {e}"))?;
 
-    let (port, shutdown_tx) = ready_rx
+    let (port, initial_theme, shutdown_tx) = ready_rx
         .recv()
         .map_err(|_| "embedded server thread terminated before binding".to_string())??;
+
+    let initial_is_dark = initial_theme != "light";
+    let initial_tao_theme = if initial_is_dark {
+        Theme::Dark
+    } else {
+        Theme::Light
+    };
 
     let origin_prefix = format!("http://127.0.0.1:{port}");
     let blob_prefix = format!("blob:{origin_prefix}/");
     let start_url = format!("{origin_prefix}/?launch_token={launch_token}");
 
-    let event_loop = EventLoopBuilder::<DesktopUserEvent>::with_user_event().build();
+    #[cfg(target_os = "linux")]
+    configure_linux_app_identity(product.as_id(), &profile.name);
+
+    #[allow(unused_mut)]
+    let mut event_loop_builder = EventLoopBuilder::<DesktopUserEvent>::with_user_event();
+    #[cfg(target_os = "windows")]
+    {
+        use tao::platform::windows::EventLoopBuilderExtWindows;
+        event_loop_builder.with_theme(Some(initial_tao_theme));
+    }
+    let event_loop = event_loop_builder.build();
     let event_proxy = event_loop.create_proxy();
+
+    #[cfg(target_os = "linux")]
+    configure_linux_default_icon(product.as_id());
 
     #[cfg(target_os = "macos")]
     let _macos_menu = install_macos_menu_bar(&profile.name);
@@ -621,6 +789,7 @@ fn run_desktop_window(product: ProductKind, cli: DesktopCli) -> Result<(), Strin
 
     let mut win_builder = WindowBuilder::new()
         .with_title(&profile.name)
+        .with_theme(Some(initial_tao_theme))
         .with_inner_size(LogicalSize::new(
             f64::from(initial_geom.width),
             f64::from(initial_geom.height),
@@ -639,25 +808,56 @@ fn run_desktop_window(product: ProductKind, cli: DesktopCli) -> Result<(), Strin
         .map_err(|e| format!("failed to create native window: {e}"))?;
 
     #[cfg(target_os = "windows")]
-    apply_windows_dark_titlebar(&window);
+    apply_windows_titlebar_theme(&window, initial_is_dark);
 
     let allowed_origin = origin_prefix.clone();
     let allowed_blob = blob_prefix.clone();
+    let ipc_origin = origin_prefix.clone();
+    let ipc_blob = blob_prefix.clone();
+    let load_origin = origin_prefix;
+    let proxy_drop = event_proxy.clone();
+    let proxy_ipc = event_proxy.clone();
+    let proxy_load = event_proxy;
+
     let last_download_dest: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
     let dest_for_start = Arc::clone(&last_download_dest);
     let dest_for_done = Arc::clone(&last_download_dest);
 
-    let mut web_context = WebContext::new(Some(webview_data_dir));
+    #[cfg(target_os = "windows")]
+    let mut web_context = {
+        let webview_data_dir = data_dir.join("webview2");
+        let _ = std::fs::create_dir_all(&webview_data_dir);
+        WebContext::new(Some(webview_data_dir))
+    };
+    #[cfg(not(target_os = "windows"))]
+    let mut web_context = WebContext::default();
+
     let builder = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_url(&start_url)
-        .with_background_color((20, 20, 21, 255))
+        .with_background_color(bg_color_for_theme(initial_is_dark))
         .with_clipboard(true)
         .with_hotkeys_zoom(true)
+        .with_ipc_handler(move |req| {
+            let uri = req.uri().to_string();
+            if !uri.is_empty() && !is_allowed_navigation_uri(&uri, &ipc_origin, &ipc_blob) {
+                return;
+            }
+            if let Some(ev) = parse_desktop_ipc_message(req.body()) {
+                let _ = proxy_ipc.send_event(ev);
+            }
+        })
+        .with_on_page_load_handler(move |event, url| {
+            if matches!(event, PageLoadEvent::Finished)
+                && is_app_page_loaded_url(&url, &load_origin)
+            {
+                let _ = proxy_load.send_event(DesktopUserEvent::PageLoaded);
+            }
+        })
         .with_drag_drop_handler(move |event| {
             if let DragDropEvent::Drop { paths, .. } = event
                 && let Some(dir) = resolve_dropped_directory(&paths)
             {
-                let _ = event_proxy.send_event(DesktopUserEvent::DropPath(dir));
+                let _ = proxy_drop.send_event(DesktopUserEvent::DropPath(dir));
                 return true;
             }
             false
@@ -707,6 +907,17 @@ fn run_desktop_window(product: ProductKind, cli: DesktopCli) -> Result<(), Strin
                 }
             },
         );
+
+    #[cfg(target_os = "windows")]
+    let builder = {
+        use wry::WebViewBuilderExtWindows;
+        let wry_theme = if initial_is_dark {
+            wry::Theme::Dark
+        } else {
+            wry::Theme::Light
+        };
+        builder.with_theme(wry_theme)
+    };
 
     #[cfg(target_os = "windows")]
     let webview = match builder.build(&window) {
@@ -767,14 +978,70 @@ fn run_desktop_window(product: ProductKind, cli: DesktopCli) -> Result<(), Strin
     let mut server_thread = Some(server_thread);
     let mut last_normal_geom = initial_geom;
     let mut geom_saved = false;
+    let mut page_loaded = false;
+    let mut pending_open_dir: Option<PathBuf> = None;
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
-            Event::UserEvent(DesktopUserEvent::DropPath(dir)) => {
-                if let Some(ref wv) = webview {
+            Event::UserEvent(DesktopUserEvent::PageLoaded) => {
+                page_loaded = true;
+                if let Some(dir) = pending_open_dir.take()
+                    && let Some(ref wv) = webview
+                {
                     let js = build_drop_path_script(&dir);
                     let _ = wv.evaluate_script(&js);
+                }
+            }
+            Event::UserEvent(DesktopUserEvent::DropPath(dir)) => {
+                if page_loaded {
+                    if let Some(ref wv) = webview {
+                        let js = build_drop_path_script(&dir);
+                        let _ = wv.evaluate_script(&js);
+                    }
+                } else {
+                    pending_open_dir = Some(dir);
+                }
+            }
+            Event::UserEvent(DesktopUserEvent::SetTheme(is_dark)) => {
+                let tao_theme = if is_dark { Theme::Dark } else { Theme::Light };
+                window.set_theme(Some(tao_theme));
+                if let Some(ref wv) = webview {
+                    let _ = wv.set_background_color(bg_color_for_theme(is_dark));
+                    #[cfg(target_os = "windows")]
+                    {
+                        use wry::WebViewExtWindows;
+                        let wry_theme = if is_dark {
+                            wry::Theme::Dark
+                        } else {
+                            wry::Theme::Light
+                        };
+                        let _ = wv.set_theme(wry_theme);
+                    }
+                }
+                #[cfg(target_os = "windows")]
+                apply_windows_titlebar_theme(&window, is_dark);
+            }
+            Event::UserEvent(DesktopUserEvent::SetProgress { active, pct }) => {
+                window.set_progress_bar(build_progress_bar_state(product, active, pct));
+            }
+            Event::Opened { urls } => {
+                let paths: Vec<PathBuf> = urls
+                    .into_iter()
+                    .filter_map(|u| u.to_file_path().ok())
+                    .collect();
+                if let Some(dir) = resolve_dropped_directory(&paths) {
+                    if page_loaded {
+                        if let Some(ref wv) = webview {
+                            let js = build_drop_path_script(&dir);
+                            let _ = wv.evaluate_script(&js);
+                        }
+                    } else {
+                        pending_open_dir = Some(dir);
+                    }
+                    window.set_visible(true);
+                    window.set_minimized(false);
+                    window.set_focus();
                 }
             }
             Event::Reopen { .. } => {
@@ -1058,5 +1325,75 @@ mod tests {
         ));
         assert!(start.elapsed() < Duration::from_secs(1));
         let _ = release_tx.send(());
+    }
+
+    #[test]
+    fn parse_desktop_ipc_message_handles_theme_and_progress() {
+        assert_eq!(
+            parse_desktop_ipc_message(r#"{"type":"theme","theme":"dark"}"#),
+            Some(DesktopUserEvent::SetTheme(true))
+        );
+        assert_eq!(
+            parse_desktop_ipc_message(r#"{"type":"theme","theme":"light"}"#),
+            Some(DesktopUserEvent::SetTheme(false))
+        );
+        assert_eq!(
+            parse_desktop_ipc_message(r#"{"type":"theme","theme":"invalid"}"#),
+            None
+        );
+
+        assert_eq!(
+            parse_desktop_ipc_message(r#"{"type":"progress","active":true,"pct":42}"#),
+            Some(DesktopUserEvent::SetProgress {
+                active: true,
+                pct: Some(42),
+            })
+        );
+        assert_eq!(
+            parse_desktop_ipc_message(r#"{"type":"progress","active":true,"pct":150.4}"#),
+            Some(DesktopUserEvent::SetProgress {
+                active: true,
+                pct: Some(100),
+            })
+        );
+        assert_eq!(
+            parse_desktop_ipc_message(r#"{"type":"progress","active":true,"pct":-5}"#),
+            Some(DesktopUserEvent::SetProgress {
+                active: true,
+                pct: Some(0),
+            })
+        );
+        assert_eq!(
+            parse_desktop_ipc_message(r#"{"type":"progress","active":true,"pct":null}"#),
+            Some(DesktopUserEvent::SetProgress {
+                active: true,
+                pct: None,
+            })
+        );
+        assert_eq!(
+            parse_desktop_ipc_message(r#"{"type":"progress","active":false,"pct":null}"#),
+            Some(DesktopUserEvent::SetProgress {
+                active: false,
+                pct: None,
+            })
+        );
+        assert_eq!(parse_desktop_ipc_message(r#"{"type":"unknown"}"#), None);
+        assert_eq!(parse_desktop_ipc_message("not json"), None);
+    }
+
+    #[test]
+    fn theme_background_and_page_load_url_helpers_behave_as_expected() {
+        assert_eq!(bg_color_for_theme(true), (20, 20, 21, 255));
+        assert_eq!(bg_color_for_theme(false), (250, 250, 250, 255));
+
+        let origin = "http://127.0.0.1:8742";
+        assert!(is_app_page_loaded_url("http://127.0.0.1:8742/", origin));
+        assert!(is_app_page_loaded_url("http://127.0.0.1:8742", origin));
+        assert!(!is_app_page_loaded_url(
+            "http://127.0.0.1:8742/?launch_token=abc",
+            origin
+        ));
+        assert!(!is_app_page_loaded_url("about:blank", origin));
+        assert!(!is_app_page_loaded_url("https://example.com/", origin));
     }
 }

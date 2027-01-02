@@ -24,8 +24,26 @@ WRAPPER_DIR="${CACHE_DIR}/wrappers"
 
 FFMPEG_VERSION="7.1.1"
 FFMPEG_TARBALL="ffmpeg-${FFMPEG_VERSION}.tar.xz"
+FFMPEG_SHA256="733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1"
 FFMPEG_URL="https://ffmpeg.org/releases/${FFMPEG_TARBALL}"
 SRC_DIR="${CACHE_DIR}/ffmpeg-${FFMPEG_VERSION}"
+
+verify_sha256() {
+    local FILE="$1"
+    local EXPECTED="$2"
+    local ACTUAL
+    if command -v sha256sum >/dev/null 2>&1; then
+        ACTUAL="$(sha256sum "${FILE}" | awk '{print $1}')"
+    else
+        ACTUAL="$(shasum -a 256 "${FILE}" | awk '{print $1}')"
+    fi
+    if [ "${ACTUAL}" != "${EXPECTED}" ]; then
+        echo "ERROR: SHA-256 checksum mismatch for ${FILE}" >&2
+        echo "  expected: ${EXPECTED}" >&2
+        echo "  actual:   ${ACTUAL}" >&2
+        return 1
+    fi
+}
 
 if command -v nproc >/dev/null 2>&1; then
     JOBS="$(nproc)"
@@ -40,9 +58,11 @@ mkdir -p "${BUILD_BIN_DIR}" "${CACHE_DIR}" "${WRAPPER_DIR}"
 if [ ! -f "${CACHE_DIR}/${FFMPEG_TARBALL}" ]; then
     echo ">>> Downloading FFmpeg ${FFMPEG_VERSION}..."
     curl -fSL -o "${CACHE_DIR}/${FFMPEG_TARBALL}.tmp" "${FFMPEG_URL}"
+    verify_sha256 "${CACHE_DIR}/${FFMPEG_TARBALL}.tmp" "${FFMPEG_SHA256}"
     mv "${CACHE_DIR}/${FFMPEG_TARBALL}.tmp" "${CACHE_DIR}/${FFMPEG_TARBALL}"
 else
     echo ">>> Reusing cached ${CACHE_DIR}/${FFMPEG_TARBALL}"
+    verify_sha256 "${CACHE_DIR}/${FFMPEG_TARBALL}" "${FFMPEG_SHA256}"
 fi
 
 if [ ! -f "${SRC_DIR}/configure" ]; then

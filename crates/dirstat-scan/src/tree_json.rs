@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 
@@ -7,11 +8,18 @@ use flate2::write::GzEncoder;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 
 use crate::models::ScanSnapshot;
-use crate::tree::{ArenaNode, DirCounts, NodeId, ScanTree, ScanTreeBuilder, extract_extension};
+use crate::tree::{
+    ArenaNode, CHILD_COUNT_MASK, DirCounts, NodeId, ScanTree, ScanTreeBuilder, extract_extension,
+};
 
 pub const MAX_CHILDREN_PER_DIR: usize = 2000;
 pub const DEFAULT_INITIAL_TREE_DEPTH: usize = 5;
 pub const LARGE_TREE_NODE_THRESHOLD: usize = 15_000;
+
+const DST1_MAGIC: &[u8; 4] = b"DST1";
+const DST1_VERSION: u16 = 1;
+const DST1_PREALLOC_CAP: usize = 65_536;
+const DST1_MAX_ERROR_BYTES: usize = 64 * 1024;
 
 pub fn write_snapshot_json(
     w: impl Write,
@@ -175,14 +183,226 @@ fn resolve_path_in_tree(
     Some((current, built))
 }
 
+fn write_tree_dst1(w: &mut impl Write, tree: &ScanTree) -> io::Result<()> {
+    let node_count = u32::try_from(tree.nodes.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "node count exceeds u32"))?;
+    let children_count = u32::try_from(tree.children_ids.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "children count exceeds u32"))?;
+    let names_len = u32::try_from(tree.names.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "names blob exceeds u32"))?;
+    let devices_count = u32::try_from(tree.devices.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "devices count exceeds u32"))?;
+    let dir_counts_len = u32::try_from(tree.dir_counts.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "dir_counts len exceeds u32"))?;
+    let errors_len = u32::try_from(tree.errors.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "errors len exceeds u32"))?;
+
+    let mut header = [0u8; 32];
+    header[0..4].copy_from_slice(DST1_MAGIC);
+    header[4..6].copy_from_slice(&DST1_VERSION.to_le_bytes());
+    header[6..8].copy_from_slice(&0u16.to_le_bytes());
+    header[8..12].copy_from_slice(&node_count.to_le_bytes());
+    header[12..16].copy_from_slice(&children_count.to_le_bytes());
+    header[16..20].copy_from_slice(&names_len.to_le_bytes());
+    header[20..24].copy_from_slice(&devices_count.to_le_bytes());
+    header[24..28].copy_from_slice(&dir_counts_len.to_le_bytes());
+    header[28..32].copy_from_slice(&errors_len.to_le_bytes());
+    w.write_all(&header)?;
+
+    let mut rec = [0u8; 57];
+    for node in &tree.nodes {
+        rec[0..8].copy_from_slice(&node.size.to_le_bytes());
+        rec[8..16].copy_from_slice(&node.allocated.to_le_bytes());
+        rec[16..24].copy_from_slice(&node.mtime.to_le_bytes());
+        rec[24..32].copy_from_slice(&node.ino.to_le_bytes());
+        rec[32..36].copy_from_slice(&node.name_off.to_le_bytes());
+        rec[36..40].copy_from_slice(&node.first_child.to_le_bytes());
+        rec[40..44].copy_from_slice(&node.parent.to_le_bytes());
+        rec[44..48].copy_from_slice(&node.child_count().to_le_bytes());
+        rec[48..52].copy_from_slice(&node.mtime_nsec.to_le_bytes());
+        let dev_idx = if usize::from(node.dev_idx) < tree.devices.len() {
+            node.dev_idx
+        } else {
+            u16::MAX
+        };
+        rec[52..54].copy_from_slice(&node.name_len.to_le_bytes());
+        rec[54..56].copy_from_slice(&dev_idx.to_le_bytes());
+        rec[56] = node.flags_byte();
+        w.write_all(&rec)?;
+    }
+
+    for &cid in &tree.children_ids {
+        w.write_all(&cid.0.to_le_bytes())?;
+    }
+
+    w.write_all(&tree.names)?;
+
+    for &dev in &tree.devices {
+        w.write_all(&dev.to_le_bytes())?;
+    }
+
+    let mut dc_rec = [0u8; 20];
+    for (&nid, counts) in &tree.dir_counts {
+        dc_rec[0..4].copy_from_slice(&nid.to_le_bytes());
+        dc_rec[4..12].copy_from_slice(&counts.files.to_le_bytes());
+        dc_rec[12..20].copy_from_slice(&counts.dirs.to_le_bytes());
+        w.write_all(&dc_rec)?;
+    }
+
+    for (&nid, msg) in &tree.errors {
+        let msg_bytes = msg.as_bytes();
+        let clamped_len = msg_bytes.len().min(DST1_MAX_ERROR_BYTES);
+        w.write_all(&nid.to_le_bytes())?;
+        w.write_all(&(clamped_len as u32).to_le_bytes())?;
+        w.write_all(&msg_bytes[..clamped_len])?;
+    }
+
+    Ok(())
+}
+
+fn read_tree_dst1_body(r: &mut impl Read) -> io::Result<ScanTree> {
+    let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidData, msg);
+
+    let mut hdr = [0u8; 28];
+    r.read_exact(&mut hdr)?;
+    let version = u16::from_le_bytes([hdr[0], hdr[1]]);
+    let flags = u16::from_le_bytes([hdr[2], hdr[3]]);
+    if version != DST1_VERSION || flags != 0 {
+        return Err(invalid("unsupported DST1 tree header version or flags"));
+    }
+    let node_count = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    let children_count = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+    let names_len = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
+    let devices_count = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
+    let dir_counts_len = u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
+    let errors_len = u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
+
+    if children_count > node_count
+        || devices_count > u32::from(u16::MAX) + 1
+        || dir_counts_len > node_count
+        || errors_len > node_count
+    {
+        return Err(invalid("invalid DST1 section counts"));
+    }
+
+    let mut nodes = Vec::with_capacity((node_count as usize).min(DST1_PREALLOC_CAP));
+    let mut rec = [0u8; 57];
+    for _ in 0..node_count {
+        r.read_exact(&mut rec)?;
+        let size = u64::from_le_bytes(rec[0..8].try_into().unwrap());
+        let allocated = u64::from_le_bytes(rec[8..16].try_into().unwrap());
+        let mtime = i64::from_le_bytes(rec[16..24].try_into().unwrap());
+        let ino = u64::from_le_bytes(rec[24..32].try_into().unwrap());
+        let name_off = u32::from_le_bytes(rec[32..36].try_into().unwrap());
+        let first_child = u32::from_le_bytes(rec[36..40].try_into().unwrap());
+        let parent = u32::from_le_bytes(rec[40..44].try_into().unwrap());
+        let child_count = u32::from_le_bytes(rec[44..48].try_into().unwrap());
+        let mtime_nsec = u32::from_le_bytes(rec[48..52].try_into().unwrap());
+        let name_len = u16::from_le_bytes(rec[52..54].try_into().unwrap());
+        let dev_idx = u16::from_le_bytes(rec[54..56].try_into().unwrap());
+        let node_flags = rec[56];
+
+        if child_count > CHILD_COUNT_MASK
+            || u64::from(name_off) + u64::from(name_len) > u64::from(names_len)
+            || u64::from(first_child) + u64::from(child_count) > u64::from(children_count)
+            || (parent != NodeId::NONE.0 && parent >= node_count)
+            || (dev_idx != u16::MAX && u32::from(dev_idx) >= devices_count)
+        {
+            return Err(invalid("DST1 node field out of bounds"));
+        }
+
+        nodes.push(ArenaNode::from_dst1_parts(
+            size,
+            allocated,
+            mtime,
+            ino,
+            name_off,
+            first_child,
+            parent,
+            child_count,
+            mtime_nsec,
+            name_len,
+            dev_idx,
+            node_flags,
+        ));
+    }
+
+    let mut children_ids = Vec::with_capacity((children_count as usize).min(DST1_PREALLOC_CAP));
+    let mut u32_buf = [0u8; 4];
+    for _ in 0..children_count {
+        r.read_exact(&mut u32_buf)?;
+        let cid = u32::from_le_bytes(u32_buf);
+        if cid >= node_count {
+            return Err(invalid("DST1 child NodeId out of bounds"));
+        }
+        children_ids.push(NodeId(cid));
+    }
+
+    let mut names = Vec::with_capacity((names_len as usize).min(DST1_PREALLOC_CAP * 16));
+    let read_names = r.take(u64::from(names_len)).read_to_end(&mut names)?;
+    if read_names != names_len as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated DST1 names blob",
+        ));
+    }
+
+    let mut devices = Vec::with_capacity((devices_count as usize).min(DST1_PREALLOC_CAP));
+    let mut u64_buf = [0u8; 8];
+    for _ in 0..devices_count {
+        r.read_exact(&mut u64_buf)?;
+        devices.push(u64::from_le_bytes(u64_buf));
+    }
+
+    let mut dir_counts = HashMap::with_capacity((dir_counts_len as usize).min(DST1_PREALLOC_CAP));
+    let mut dc_rec = [0u8; 20];
+    for _ in 0..dir_counts_len {
+        r.read_exact(&mut dc_rec)?;
+        let nid = u32::from_le_bytes(dc_rec[0..4].try_into().unwrap());
+        if nid >= node_count {
+            return Err(invalid("DST1 dir_counts NodeId out of bounds"));
+        }
+        let files = u64::from_le_bytes(dc_rec[4..12].try_into().unwrap());
+        let dirs = u64::from_le_bytes(dc_rec[12..20].try_into().unwrap());
+        dir_counts.insert(nid, DirCounts { files, dirs });
+    }
+
+    let mut errors = HashMap::with_capacity((errors_len as usize).min(DST1_PREALLOC_CAP));
+    let mut err_hdr = [0u8; 8];
+    for _ in 0..errors_len {
+        r.read_exact(&mut err_hdr)?;
+        let nid = u32::from_le_bytes(err_hdr[0..4].try_into().unwrap());
+        let msg_len = u32::from_le_bytes(err_hdr[4..8].try_into().unwrap()) as usize;
+        if nid >= node_count || msg_len > DST1_MAX_ERROR_BYTES {
+            return Err(invalid("DST1 error record out of bounds"));
+        }
+        let mut msg_bytes = Vec::with_capacity(msg_len.min(4096));
+        let got = r.take(msg_len as u64).read_to_end(&mut msg_bytes)?;
+        if got != msg_len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated DST1 error message",
+            ));
+        }
+        let msg = String::from_utf8(msg_bytes)
+            .map_err(|_| invalid("DST1 error message is not valid UTF-8"))?;
+        errors.insert(nid, msg);
+    }
+
+    Ok(ScanTree {
+        nodes,
+        children_ids,
+        names,
+        devices,
+        dir_counts,
+        errors,
+    })
+}
+
 pub fn write_tree_gzip(w: impl Write, tree: &ScanTree) -> io::Result<()> {
     let bw = BufWriter::with_capacity(64 * 1024, w);
     let mut gz = GzEncoder::new(bw, Compression::fast());
-    if tree.is_empty() {
-        gz.write_all(b"null")?;
-    } else {
-        stream_tree_json(&mut gz, tree, tree.root_id(), "", 0, None, false, true)?;
-    }
+    write_tree_dst1(&mut gz, tree)?;
     let mut bw = gz.finish()?;
     bw.flush()
 }
@@ -190,7 +410,24 @@ pub fn write_tree_gzip(w: impl Write, tree: &ScanTree) -> io::Result<()> {
 pub fn read_tree_gzip(r: impl Read) -> io::Result<ScanTree> {
     let br = BufReader::with_capacity(64 * 1024, r);
     let gz = GzDecoder::new(br);
-    let mut de = serde_json::Deserializer::from_reader(BufReader::with_capacity(64 * 1024, gz));
+    let mut reader = BufReader::with_capacity(64 * 1024, gz);
+
+    let mut prefix = [0u8; 4];
+    let mut prefix_len = 0usize;
+    while prefix_len < 4 {
+        let n = reader.read(&mut prefix[prefix_len..])?;
+        if n == 0 {
+            break;
+        }
+        prefix_len += n;
+    }
+
+    if prefix_len == 4 && &prefix == DST1_MAGIC {
+        return read_tree_dst1_body(&mut reader);
+    }
+
+    let combined = io::Cursor::new(prefix[..prefix_len].to_vec()).chain(reader);
+    let mut de = serde_json::Deserializer::from_reader(combined);
     de.disable_recursion_limit();
 
     let mut builder = ScanTreeBuilder::default();
@@ -1196,5 +1433,84 @@ mod tests {
         assert_eq!(tree.len(), 1);
         assert_eq!(tree.name_lossy(tree.root_id()), "empty");
         assert!(tree.children(tree.root_id()).is_empty());
+    }
+
+    #[test]
+    fn dst1_codec_writes_magic_round_trips_deep_tree_and_rejects_corrupt_headers() {
+        // Build a 1,500-level deep tree (exceeds MAX_TREE_JSON_DEPTH = 1024) with errors & raw bytes.
+        let mut b = ScanTreeBuilder::default();
+        let dev_idx = b.intern_device(Some(999));
+        let mut parent = NodeId::NONE;
+        for depth in 0..1500u32 {
+            let name = if depth == 1499 {
+                b"leaf_\xff.bin".as_slice()
+            } else {
+                b"d".as_slice()
+            };
+            let (off, len) = b.push_name(name);
+            let is_dir = depth < 1499;
+            let nid = NodeId(b.nodes.len() as u32);
+            b.nodes.push(ArenaNode::new(
+                is_dir,
+                512,
+                4096,
+                1_700_000_000 + i64::from(depth),
+                42,
+                u64::from(depth + 1),
+                dev_idx,
+                off,
+                len,
+                parent,
+                depth == 1,
+                depth == 2,
+                depth == 0,
+                depth == 3,
+            ));
+            if is_dir {
+                b.dir_counts.insert(
+                    nid.0,
+                    DirCounts {
+                        files: 1,
+                        dirs: u64::from(1498 - depth),
+                    },
+                );
+            }
+            if depth == 3 {
+                b.errors.insert(nid.0, "permission denied".to_string());
+            }
+            parent = nid;
+        }
+        let tree = b.finish();
+
+        let mut gz = Vec::new();
+        write_tree_gzip(&mut gz, &tree).unwrap();
+
+        // Confirm DST1 magic prefix inside gzip stream.
+        let mut raw = Vec::new();
+        GzDecoder::new(gz.as_slice()).read_to_end(&mut raw).unwrap();
+        assert_eq!(&raw[..4], b"DST1");
+
+        let decoded = read_tree_gzip(gz.as_slice()).unwrap();
+        assert_eq!(decoded.len(), 1500);
+        assert_eq!(decoded.name_bytes(NodeId(1499)), b"leaf_\xff.bin");
+        assert!(decoded.node(NodeId(1)).is_recycle());
+        assert!(decoded.node(NodeId(2)).is_syno_meta());
+        assert!(decoded.node(NodeId(0)).has_skipped_children());
+        assert!(decoded.node(NodeId(3)).has_error());
+        assert_eq!(decoded.node_error(NodeId(3)), Some("permission denied"));
+        assert_eq!(decoded.dev(NodeId(1499)), Some(999));
+
+        // Corrupt/truncated header claiming huge counts must fail cleanly without OOM.
+        let mut bad_hdr = [0u8; 32];
+        bad_hdr[0..4].copy_from_slice(b"DST1");
+        bad_hdr[4..6].copy_from_slice(&1u16.to_le_bytes());
+        bad_hdr[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut bad_gz = Vec::new();
+        {
+            let mut enc = GzEncoder::new(&mut bad_gz, Compression::fast());
+            enc.write_all(&bad_hdr).unwrap();
+            enc.finish().unwrap();
+        }
+        assert!(read_tree_gzip(bad_gz.as_slice()).is_err());
     }
 }

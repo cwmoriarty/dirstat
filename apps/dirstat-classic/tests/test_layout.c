@@ -151,6 +151,105 @@ int main(void) {
     assert(ds_mul_overflow_size((size_t)-1, 2, &prod) == 1);
     assert(ds_mul_overflow_size(1024, 64, &prod) == 0 && prod == 65536);
 
-    printf("dirstat-classic layout tests: ALL PASSED (10/10 suites)\n");
+    /* 11. Drive root detection & WinSxS component detection */
+    uint16_t drv = 0;
+    ascii_to_u16("C:\\", pbuf, 256);
+    assert(ds_is_drive_root_u16(pbuf, &drv) == 1 && drv == 'C');
+    ascii_to_u16("d:", pbuf, 256);
+    assert(ds_is_drive_root_u16(pbuf, &drv) == 1 && drv == 'D');
+    ascii_to_u16("\\\\?\\e:\\", pbuf, 256);
+    assert(ds_is_drive_root_u16(pbuf, &drv) == 1 && drv == 'E');
+    ascii_to_u16("C:\\Windows", pbuf, 256);
+    assert(ds_is_drive_root_u16(pbuf, &drv) == 0);
+    ascii_to_u16("\\\\server\\share", pbuf, 256);
+    assert(ds_is_drive_root_u16(pbuf, &drv) == 0);
+
+    ascii_to_u16("C:\\Windows\\WinSxS", pbuf, 256);
+    assert(ds_path_in_winsxs_u16(pbuf) == 1);
+    ascii_to_u16("\\\\?\\C:\\WINDOWS\\winsxs\\amd64_foo", pbuf, 256);
+    assert(ds_path_in_winsxs_u16(pbuf) == 1);
+    ascii_to_u16("C:\\Windows\\System32", pbuf, 256);
+    assert(ds_path_in_winsxs_u16(pbuf) == 0);
+    ascii_to_u16("C:\\MyWinSxSBackup\\file.dll", pbuf, 256);
+    assert(ds_path_in_winsxs_u16(pbuf) == 0);
+
+    /* 12. Extended-path prefix stripping & path abbreviation */
+    uint16_t out16[256];
+    uint16_t exp16[256];
+    ascii_to_u16("\\\\?\\C:\\Users\\Alice\\file.bin", pbuf, 256);
+    ds_strip_extended_prefix_u16(pbuf, out16, 256);
+    ascii_to_u16("C:\\Users\\Alice\\file.bin", exp16, 256);
+    assert(memcmp(out16, exp16, 24 * sizeof(uint16_t)) == 0);
+
+    ascii_to_u16("\\\\?\\UNC\\nas\\share\\movie.mkv", pbuf, 256);
+    ds_strip_extended_prefix_u16(pbuf, out16, 256);
+    ascii_to_u16("\\\\nas\\share\\movie.mkv", exp16, 256);
+    assert(memcmp(out16, exp16, 22 * sizeof(uint16_t)) == 0);
+
+    ascii_to_u16("C:\\Normal\\Path.txt", pbuf, 256);
+    ds_strip_extended_prefix_u16(pbuf, out16, 256);
+    assert(memcmp(out16, pbuf, 19 * sizeof(uint16_t)) == 0);
+
+    ascii_to_u16("C:\\Very\\Long\\Directory\\Name\\Here", pbuf, 256);
+    ds_abbreviate_path_u16(pbuf, out16, 16);
+    ascii_to_u16("...ry\\Name\\Here", exp16, 256);
+    assert(memcmp(out16, exp16, 16 * sizeof(uint16_t)) == 0);
+
+    /* 13. Overflow-safe progress & share permille calculations */
+    assert(ds_calc_progress_permille(0, 1000) == 0);
+    assert(ds_calc_progress_permille(500, 0) == 0);
+    assert(ds_calc_progress_permille(250, 1000) == 250);
+    assert(ds_calc_progress_permille(999, 1000) == 990);
+    assert(ds_calc_progress_permille(5000, 1000) == 990);
+    assert(ds_calc_progress_permille(UINT64_MAX / 2, UINT64_MAX) == 500);
+
+    assert(ds_calc_share_permille(0, 1000) == 0);
+    assert(ds_calc_share_permille(250, 1000) == 250);
+    assert(ds_calc_share_permille(1000, 1000) == 1000);
+    assert(ds_calc_share_permille(1500, 1000) == 1000);
+    assert(ds_calc_share_permille(UINT64_MAX / 4, UINT64_MAX) == 250);
+
+    /* 14. LiveBranch top-K selection + live treemap/sunburst rendering */
+    DsLiveBranch live_b[100];
+    memset(live_b, 0, sizeof(live_b));
+    for (int i = 0; i < 100; i++) {
+        live_b[i].size = (uint64_t)((i * 37) % 100) * 1024ULL;
+        live_b[i].allocated = live_b[i].size;
+        live_b[i].files = (uint32_t)(i + 1);
+        live_b[i].is_dir = (uint8_t)(i % 2);
+        live_b[i].color_idx = (uint8_t)(i % 10);
+    }
+    int top_idx[DS_LIVE_SNAP_MAX];
+    int top_n = ds_select_top_live_branches(live_b, 100, top_idx, DS_LIVE_SNAP_MAX);
+    assert(top_n == DS_LIVE_SNAP_MAX);
+    assert(live_b[top_idx[0]].size == 99ULL * 1024ULL);
+    for (int i = 1; i < top_n; i++) {
+        assert(live_b[top_idx[i - 1]].size >= live_b[top_idx[i]].size);
+    }
+
+    DsLiveBranchSnap snaps[3];
+    memset(snaps, 0, sizeof(snaps));
+    snaps[0].size = 6000; snaps[0].allocated = 6000; snaps[0].files = 10; snaps[0].is_dir = 1;
+    snaps[1].size = 3000; snaps[1].allocated = 3000; snaps[1].files = 5;  snaps[1].is_dir = 1;
+    snaps[2].size = 1000; snaps[2].allocated = 1000; snaps[2].files = 1;  snaps[2].is_dir = 0;
+    DsNode live_nodes[DS_LIVE_SNAP_MAX + 1];
+    int32_t live_children[DS_LIVE_SNAP_MAX];
+    int ln = ds_build_live_nodes(snaps, 3, 10000, live_nodes, live_children);
+    assert(ln == 3);
+    assert(live_nodes[0].size == 10000 && live_nodes[1].size == 6000);
+    DsRect live_rects[8];
+    int lnr = ds_layout_treemap(live_nodes, live_children, ln, 0, 0, 500, 300, live_rects, 8);
+    assert(lnr == 3);
+    assert(live_rects[0].node_idx == 1 && live_rects[0].w > 0 && live_rects[0].h > 0);
+
+    DsArc live_arcs[8];
+    DsSunburstFrame *sb_scratch2 = (DsSunburstFrame *)calloc(64, sizeof(DsSunburstFrame));
+    assert(sb_scratch2 != NULL);
+    int lna = ds_layout_sunburst_with_scratch(live_nodes, 0, 1, 0.01, live_arcs, 8, sb_scratch2, 64);
+    free(sb_scratch2);
+    assert(lna == 3);
+    assert(live_arcs[0].node_idx == 1);
+
+    printf("dirstat-classic layout tests: ALL PASSED (14/14 suites)\n");
     return 0;
 }

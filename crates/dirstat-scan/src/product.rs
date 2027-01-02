@@ -29,6 +29,10 @@ pub struct ProductProfile {
     pub trash_label: String,
     pub reveal_label: String,
     pub can_reveal_in_os: bool,
+    #[serde(default)]
+    pub can_quick_look: bool,
+    #[serde(default)]
+    pub can_open_terminal: bool,
     pub supports_desktop_window: bool,
     #[serde(default)]
     pub supports_video_dedupe: bool,
@@ -66,6 +70,8 @@ impl ProductKind {
                 trash_label: "#recycle".to_string(),
                 reveal_label: "Copy Path".to_string(),
                 can_reveal_in_os: false,
+                can_quick_look: false,
+                can_open_terminal: false,
                 supports_desktop_window: false,
                 supports_video_dedupe: true,
                 supports_reflink: true,
@@ -110,6 +116,8 @@ impl ProductKind {
                 trash_label: "Trash".to_string(),
                 reveal_label: "Open in File Manager".to_string(),
                 can_reveal_in_os: true,
+                can_quick_look: false,
+                can_open_terminal: true,
                 supports_desktop_window: true,
                 supports_video_dedupe: false,
                 supports_reflink: true,
@@ -129,14 +137,19 @@ impl ProductKind {
                         filter: "cache".to_string(),
                     },
                     BloatCategorySpec {
+                        category: BloatCategory::DeveloperData,
+                        label: "Developer & Build".to_string(),
+                        filter: "node_modules".to_string(),
+                    },
+                    BloatCategorySpec {
                         category: BloatCategory::Docker,
                         label: "Containers".to_string(),
                         filter: "docker".to_string(),
                     },
                     BloatCategorySpec {
                         category: BloatCategory::PackageCaches,
-                        label: "Packages".to_string(),
-                        filter: "flatpak".to_string(),
+                        label: "Package Caches".to_string(),
+                        filter: "cache".to_string(),
                     },
                     BloatCategorySpec {
                         category: BloatCategory::Snapshots,
@@ -154,6 +167,8 @@ impl ProductKind {
                 trash_label: "Trash".to_string(),
                 reveal_label: "Reveal in Finder".to_string(),
                 can_reveal_in_os: true,
+                can_quick_look: true,
+                can_open_terminal: true,
                 supports_desktop_window: true,
                 supports_video_dedupe: false,
                 supports_reflink: false,
@@ -174,7 +189,7 @@ impl ProductKind {
                     },
                     BloatCategorySpec {
                         category: BloatCategory::DeveloperData,
-                        label: "Xcode / Dev".to_string(),
+                        label: "Developer & Build".to_string(),
                         filter: "DerivedData".to_string(),
                     },
                     BloatCategorySpec {
@@ -184,7 +199,7 @@ impl ProductKind {
                     },
                     BloatCategorySpec {
                         category: BloatCategory::PackageCaches,
-                        label: "Homebrew / Packages".to_string(),
+                        label: "Package Caches".to_string(),
                         filter: "Homebrew".to_string(),
                     },
                 ],
@@ -198,6 +213,8 @@ impl ProductKind {
                 trash_label: "Recycle Bin".to_string(),
                 reveal_label: "Show in Explorer".to_string(),
                 can_reveal_in_os: true,
+                can_quick_look: false,
+                can_open_terminal: true,
                 supports_desktop_window: true,
                 supports_video_dedupe: false,
                 supports_reflink: false,
@@ -253,16 +270,41 @@ mod tests {
         assert!(syn.daemon_features);
         assert!(syn.supports_video_dedupe);
         assert!(syn.supports_reflink);
+        assert!(!syn.can_quick_look);
+        assert!(!syn.can_open_terminal);
 
         assert_eq!(lin.id, "lindirstat");
         assert_eq!(lin.trash_label, "Trash");
         assert!(lin.supports_reflink);
         assert!(!lin.daemon_features);
+        assert!(!lin.can_quick_look);
+        assert!(lin.can_open_terminal);
+        assert!(
+            lin.bloat_categories
+                .iter()
+                .any(|c| c.category == BloatCategory::DeveloperData)
+        );
 
         assert_eq!(mac.id, "finderstat");
         assert_eq!(mac.reveal_label, "Reveal in Finder");
         assert!(!mac.supports_reflink);
         assert!(!mac.daemon_features);
+        assert!(mac.can_quick_look);
+        assert!(mac.can_open_terminal);
+        assert_eq!(
+            mac.bloat_categories
+                .iter()
+                .find(|c| c.category == BloatCategory::DeveloperData)
+                .map(|c| c.label.as_str()),
+            Some("Developer & Build")
+        );
+        assert_eq!(
+            mac.bloat_categories
+                .iter()
+                .find(|c| c.category == BloatCategory::PackageCaches)
+                .map(|c| c.label.as_str()),
+            Some("Package Caches")
+        );
 
         assert_eq!(win.id, "dirstat");
         assert_eq!(win.platform, "windows");
@@ -270,6 +312,8 @@ mod tests {
         assert_eq!(win.reveal_label, "Show in Explorer");
         assert!(!win.supports_reflink);
         assert!(!win.daemon_features);
+        assert!(!win.can_quick_look);
+        assert!(win.can_open_terminal);
 
         for p in [&syn, &lin, &mac, &win] {
             assert_eq!(p.initial_path, None);

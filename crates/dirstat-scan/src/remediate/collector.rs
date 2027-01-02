@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::{Database, JournalEntry};
 use crate::platform::{
-    is_cloud_placeholder, is_windows_link_reparse_point, strip_extended_win_path,
-    to_extended_win_path,
+    is_cloud_placeholder_meta, is_path_strictly_in_allowed_roots, is_windows_link_reparse_point,
+    strip_extended_win_path, to_extended_win_path,
 };
 use crate::volumes::lexical_clean;
 
@@ -38,7 +38,11 @@ impl CollectorAction {
 pub struct CollectorItemResult {
     pub path: String,
     pub bytes: u64,
+    #[serde(default)]
+    pub freed_bytes: u64,
     pub succeeded: bool,
+    #[serde(default)]
+    pub skipped: bool,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dest_path: Option<String>,
@@ -66,7 +70,7 @@ fn dir_or_file_local_size(path: &Path) -> u64 {
         return 0;
     }
     if meta.is_file() {
-        return if is_cloud_placeholder(path) {
+        return if is_cloud_placeholder_meta(&meta) {
             0
         } else {
             meta.len()
@@ -91,7 +95,7 @@ fn dir_or_file_local_size(path: &Path) -> u64 {
                 continue;
             }
             if m.is_file() {
-                if !is_cloud_placeholder(&p) {
+                if !is_cloud_placeholder_meta(&m) {
                     total = total.saturating_add(m.len());
                 }
             } else if m.is_dir() {
@@ -104,8 +108,9 @@ fn dir_or_file_local_size(path: &Path) -> u64 {
 }
 
 /// Validates and executes a Collector Tray batch (`Trash` -> OS Trash on macOS/Linux/Windows or
-/// Synology `#recycle` on SynDirStat; `Delete` -> direct removal), rejecting symlinks/junctions,
-/// protected/system roots, DSM internals, out-of-scope paths, duplicates, and parent/child overlaps.
+/// Synology `#recycle` on SynDirStat; `Delete` -> direct removal).
+/// Per-item validation errors (missing path, symlink, out-of-scope, protected, duplicate, overlap)
+/// are recorded inside `outcome.results` rather than aborting unrelated valid items in the batch.
 pub fn remediate_collector_paths(
     paths: &[PathBuf],
     action: CollectorAction,
@@ -137,99 +142,182 @@ pub fn remediate_collector_paths(
         })
         .collect();
 
-    let mut validated: Vec<(PathBuf, bool, u64)> = Vec::with_capacity(paths.len());
-    let mut seen: HashSet<PathBuf> = HashSet::with_capacity(paths.len());
-
-    for raw in paths {
-        if raw.as_os_str().is_empty() || !raw.is_absolute() {
-            return Err(format!("invalid collector path: {}", raw.display()));
-        }
-        let clean = strip_extended_win_path(&lexical_clean(raw));
-        let clean_str = clean.to_string_lossy();
-        if is_dsm_forbidden_path(&clean_str) {
-            return Err(format!(
-                "refusing protected DSM system/snapshot path: {}",
-                clean.display()
-            ));
-        }
-        check_protected_root_target(&clean, "", action.as_str())?;
-        if clean == Path::new("/") || clean.parent().is_none() {
-            return Err(format!(
-                "refusing to remediate root path: {}",
-                clean.display()
-            ));
-        }
-        let meta = fs::symlink_metadata(to_extended_win_path(&clean))
-            .map_err(|e| format!("unable to stat {}: {e}", clean.display()))?;
-        if meta.file_type().is_symlink() || is_windows_link_reparse_point(&clean, &meta) {
-            return Err(format!(
-                "refusing to remediate symlink: {}",
-                clean.display()
-            ));
-        }
-        let parent = clean
-            .parent()
-            .ok_or_else(|| format!("refusing to remediate root path: {}", clean.display()))?;
-        let canon_parent = fs::canonicalize(to_extended_win_path(parent))
-            .map(|p| strip_extended_win_path(&p))
-            .map_err(|e| format!("unable to resolve parent of {}: {e}", clean.display()))?;
-        let fname = clean
-            .file_name()
-            .ok_or_else(|| format!("invalid file name: {}", clean.display()))?;
-        let resolved = strip_extended_win_path(&canon_parent.join(fname));
-
-        check_protected_root_target(&resolved, "", action.as_str())?;
-        if is_dsm_forbidden_path(&resolved.to_string_lossy()) {
-            return Err(format!(
-                "refusing protected DSM system/snapshot path: {}",
-                resolved.display()
-            ));
-        }
-
-        // Must be strictly inside one of the scanned allowed roots (never the root itself).
-        let strictly_inside = canon_roots
-            .iter()
-            .any(|root| resolved.starts_with(root) && resolved != *root);
-        if !strictly_inside {
-            return Err(format!(
-                "path {} is outside allowed scan roots or is a scan root itself",
-                clean.display()
-            ));
-        }
-
-        if !seen.insert(resolved.clone()) {
-            return Err(format!("duplicate collector path: {}", resolved.display()));
-        }
-
-        let size = dir_or_file_local_size(&resolved);
-        validated.push((resolved, meta.is_dir(), size));
-    }
-
-    // Reject parent/child overlaps inside the same collector batch.
-    for i in 0..validated.len() {
-        for j in (i + 1)..validated.len() {
-            let a = &validated[i].0;
-            let b = &validated[j].0;
-            if a.starts_with(b) || b.starts_with(a) {
-                return Err(format!(
-                    "overlapping collector paths: {} and {}",
-                    a.display(),
-                    b.display()
-                ));
-            }
-        }
-    }
-
     let mut outcome = CollectorOutcome {
         action,
         dry_run,
         succeeded: 0,
         failed: 0,
         freed_bytes: 0,
-        results: Vec::with_capacity(validated.len()),
+        results: Vec::with_capacity(paths.len()),
     };
 
-    for (path, is_dir, bytes) in validated {
+    let mut record_validation_failure = |path_display: String, err: String| {
+        outcome.failed += 1;
+        outcome.results.push(CollectorItemResult {
+            path: path_display,
+            bytes: 0,
+            freed_bytes: 0,
+            succeeded: false,
+            skipped: true,
+            status: "skipped".to_string(),
+            dest_path: None,
+            error: Some(err),
+        });
+    };
+
+    let mut validated: Vec<(PathBuf, bool, u64)> = Vec::with_capacity(paths.len());
+    let mut seen: HashSet<PathBuf> = HashSet::with_capacity(paths.len());
+
+    for raw in paths {
+        let raw_display = strip_extended_win_path(raw).to_string_lossy().into_owned();
+        if raw.as_os_str().is_empty() || !raw.is_absolute() {
+            record_validation_failure(
+                raw_display,
+                format!("invalid collector path: {}", raw.display()),
+            );
+            continue;
+        }
+        let clean = strip_extended_win_path(&lexical_clean(raw));
+        let clean_str = clean.to_string_lossy().into_owned();
+        if is_dsm_forbidden_path(&clean_str) {
+            record_validation_failure(
+                clean_str,
+                format!(
+                    "refusing protected DSM system/snapshot path: {}",
+                    clean.display()
+                ),
+            );
+            continue;
+        }
+        if let Err(err) = check_protected_root_target(&clean, "", action.as_str()) {
+            record_validation_failure(clean_str, err);
+            continue;
+        }
+        if clean == Path::new("/") || clean.parent().is_none() {
+            record_validation_failure(
+                clean_str,
+                format!("refusing to remediate root path: {}", clean.display()),
+            );
+            continue;
+        }
+        let meta = match fs::symlink_metadata(to_extended_win_path(&clean)) {
+            Ok(m) => m,
+            Err(e) => {
+                record_validation_failure(
+                    clean_str,
+                    format!("unable to stat {}: {e}", clean.display()),
+                );
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() || is_windows_link_reparse_point(&clean, &meta) {
+            record_validation_failure(
+                clean_str,
+                format!("refusing to remediate symlink: {}", clean.display()),
+            );
+            continue;
+        }
+        let Some(parent) = clean.parent() else {
+            record_validation_failure(
+                clean_str,
+                format!("refusing to remediate root path: {}", clean.display()),
+            );
+            continue;
+        };
+        let canon_parent = match fs::canonicalize(to_extended_win_path(parent)) {
+            Ok(p) => strip_extended_win_path(&p),
+            Err(e) => {
+                record_validation_failure(
+                    clean_str,
+                    format!("unable to resolve parent of {}: {e}", clean.display()),
+                );
+                continue;
+            }
+        };
+        let Some(fname) = clean.file_name() else {
+            record_validation_failure(clean_str, format!("invalid file name: {}", clean.display()));
+            continue;
+        };
+        let resolved = strip_extended_win_path(&canon_parent.join(fname));
+        let resolved_str = resolved.to_string_lossy().into_owned();
+
+        if let Err(err) = check_protected_root_target(&resolved, "", action.as_str()) {
+            record_validation_failure(resolved_str, err);
+            continue;
+        }
+        if is_dsm_forbidden_path(&resolved_str) {
+            record_validation_failure(
+                resolved_str,
+                format!(
+                    "refusing protected DSM system/snapshot path: {}",
+                    resolved.display()
+                ),
+            );
+            continue;
+        }
+
+        // Must be strictly inside one of the scanned allowed roots (never the root itself),
+        // handling macOS `/System/Volumes/Data/...` firmlink equivalence.
+        if !is_path_strictly_in_allowed_roots(&resolved, allowed_roots) {
+            record_validation_failure(
+                clean_str,
+                format!(
+                    "path {} is outside allowed scan roots or is a scan root itself",
+                    clean.display()
+                ),
+            );
+            continue;
+        }
+
+        if !seen.insert(resolved.clone()) {
+            record_validation_failure(
+                resolved_str,
+                format!("duplicate collector path: {}", resolved.display()),
+            );
+            continue;
+        }
+
+        let size = dir_or_file_local_size(&resolved);
+        validated.push((resolved, meta.is_dir(), size));
+    }
+
+    // Reject parent/child overlaps inside the same collector batch without aborting unrelated items.
+    let mut overlap_errors: Vec<Option<String>> = vec![None; validated.len()];
+    for i in 0..validated.len() {
+        for j in (i + 1)..validated.len() {
+            let a = &validated[i].0;
+            let b = &validated[j].0;
+            if a.starts_with(b) || b.starts_with(a) {
+                let msg = format!(
+                    "overlapping collector paths: {} and {}",
+                    a.display(),
+                    b.display()
+                );
+                if overlap_errors[i].is_none() {
+                    overlap_errors[i] = Some(msg.clone());
+                }
+                if overlap_errors[j].is_none() {
+                    overlap_errors[j] = Some(msg);
+                }
+            }
+        }
+    }
+
+    let mut executable: Vec<(PathBuf, bool, u64)> = Vec::with_capacity(validated.len());
+    for ((path, is_dir, size), overlap_err) in validated.into_iter().zip(overlap_errors) {
+        if let Some(err) = overlap_err {
+            record_validation_failure(
+                strip_extended_win_path(&path)
+                    .to_string_lossy()
+                    .into_owned(),
+                err,
+            );
+        } else {
+            executable.push((path, is_dir, size));
+        }
+    }
+
+    for (path, is_dir, bytes) in executable {
         let display_path = strip_extended_win_path(&path);
         let path_str = display_path.to_string_lossy().into_owned();
         if dry_run {
@@ -252,7 +340,9 @@ pub fn remediate_collector_paths(
             outcome.results.push(CollectorItemResult {
                 path: path_str,
                 bytes,
+                freed_bytes: bytes,
                 succeeded: true,
+                skipped: false,
                 status: "dry_run".to_string(),
                 dest_path: None,
                 error: None,
@@ -319,7 +409,9 @@ pub fn remediate_collector_paths(
                 outcome.results.push(CollectorItemResult {
                     path: path_str,
                     bytes,
+                    freed_bytes: bytes,
                     succeeded: true,
+                    skipped: false,
                     status: "ok".to_string(),
                     dest_path,
                     error: None,
@@ -344,7 +436,9 @@ pub fn remediate_collector_paths(
                 outcome.results.push(CollectorItemResult {
                     path: path_str,
                     bytes,
+                    freed_bytes: 0,
                     succeeded: false,
+                    skipped: false,
                     status: "error".to_string(),
                     dest_path: None,
                     error: Some(err),

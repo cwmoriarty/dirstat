@@ -232,7 +232,7 @@ pub(super) fn copy_verify_remove_file(src: &Path, dest: &Path) -> Result<(), Str
         .parent()
         .ok_or_else(|| format!("invalid dest parent for {}", dest.display()))?;
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_dest = dest_parent.join(format!(".syndirstat-mv-{}-{seq}.tmp", std::process::id()));
+    let tmp_dest = dest_parent.join(format!(".dirstat-mv-{}-{seq}.tmp", std::process::id()));
 
     let src_hash = blake3_file(src).map_err(|e| {
         format!(
@@ -327,10 +327,7 @@ where
         .parent()
         .ok_or_else(|| format!("invalid dest parent for {}", dest.display()))?;
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_dest = dest_parent.join(format!(
-        ".syndirstat-mvdir-{}-{seq}.tmp",
-        std::process::id()
-    ));
+    let tmp_dest = dest_parent.join(format!(".dirstat-mvdir-{}-{seq}.tmp", std::process::id()));
 
     let copy_res = (|| -> Result<(), String> {
         fs::create_dir_all(to_extended_win_path(&tmp_dest))

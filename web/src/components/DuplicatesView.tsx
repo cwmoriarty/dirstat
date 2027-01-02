@@ -5,15 +5,18 @@ import {
   Columns2,
   Copy,
   ExternalLink,
+  Eye,
   FileText,
   Film,
   Folder,
   History,
   Image as ImageIcon,
+  ListChecks,
+  MoreHorizontal,
   Search,
   Shield,
-  Sparkles,
   Square,
+  Terminal,
   X,
 } from 'lucide-react';
 import {
@@ -61,6 +64,8 @@ interface DuplicatesViewProps {
   onClearScope?: () => void;
   onPathsRemoved?: (paths: string[]) => void;
   onRevealPath?: (path: string) => void;
+  onOpenInTerminal?: (path: string) => void;
+  onQuickLook?: (path: string) => void;
   onCopyPath?: (path: string) => void;
 }
 
@@ -72,10 +77,10 @@ const ALL_MODE_OPTIONS: { value: DedupeMode; label: string }[] = [
 
 const SIZE_OPTIONS = [
   { label: 'Any (> 0 B)', bytes: 1 },
-  { label: 'Over 64 KB', bytes: 65536 },
-  { label: 'Over 1 MB', bytes: 1024 * 1024 },
-  { label: 'Over 10 MB', bytes: 10 * 1024 * 1024 },
-  { label: 'Over 100 MB', bytes: 100 * 1024 * 1024 },
+  { label: '> 64 KB', bytes: 65536 },
+  { label: '> 1 MB', bytes: 1024 * 1024 },
+  { label: '> 10 MB', bytes: 10 * 1024 * 1024 },
+  { label: '> 100 MB', bytes: 100 * 1024 * 1024 },
 ];
 
 const HASH_OPTIONS: { value: HashAlgo; label: string }[] = [
@@ -128,7 +133,7 @@ function parseRoots(raw: string): string[] {
 
 function formatPoolMode(mode: string): string {
   if (mode === 'parallel_ssd' || mode === 'ssd_parallel') return 'SSD parallel';
-  if (mode === 'rotational_lba' || mode === 'hdd_sequential') return 'HDD sequential (LBA)';
+  if (mode === 'rotational_lba' || mode === 'hdd_sequential') return 'HDD sequential';
   if (mode === 'mixed') return 'Mixed HDD + SSD';
   return mode || '';
 }
@@ -185,7 +190,7 @@ const ImageRowThumb: React.FC<{ path: string; name: string; onClick?: () => void
       className="dup-thumb-btn"
       onClick={onClick}
       aria-label={`Compare ${name}`}
-      title="Open Image Diff Loupe"
+      title="Compare images"
     >
       {img}
     </button>
@@ -210,7 +215,7 @@ const VideoStoryboardStrip: React.FC<{ path: string; onClick?: () => void }> = (
       loading="lazy"
       decoding="async"
       src={getMediaVideoStoryboardUrl(path, 5)}
-      alt={`5-frame video storyboard preview for ${path}`}
+      alt={`Video storyboard for ${path}`}
       onError={() => setHidden(true)}
     />
   );
@@ -222,8 +227,8 @@ const VideoStoryboardStrip: React.FC<{ path: string; onClick?: () => void }> = (
           type="button"
           className="dup-storyboard-btn"
           onClick={onClick}
-          aria-label={`Open Dual Video Reviewer for ${path}`}
-          title="Open Dual Video Reviewer"
+          aria-label={`Compare video ${path}`}
+          title="Compare videos"
         >
           {img}
         </button>
@@ -237,13 +242,13 @@ const VideoStoryboardStrip: React.FC<{ path: string; onClick?: () => void }> = (
 function groupKindBadge(kind: DedupeGroupKind): { label: string; icon: React.ReactNode } {
   switch (kind) {
     case 'folder':
-      return { label: 'Folder', icon: <Folder size={12} strokeWidth={1.75} aria-hidden="true" /> };
+      return { label: 'Folder', icon: <Folder size={12} strokeWidth={1.5} aria-hidden="true" /> };
     case 'image':
-      return { label: 'Image', icon: <ImageIcon size={12} strokeWidth={1.75} aria-hidden="true" /> };
+      return { label: 'Image', icon: <ImageIcon size={12} strokeWidth={1.5} aria-hidden="true" /> };
     case 'video':
-      return { label: 'Video', icon: <Film size={12} strokeWidth={1.75} aria-hidden="true" /> };
+      return { label: 'Video', icon: <Film size={12} strokeWidth={1.5} aria-hidden="true" /> };
     default:
-      return { label: 'File', icon: <FileText size={12} strokeWidth={1.75} aria-hidden="true" /> };
+      return { label: 'File', icon: <FileText size={12} strokeWidth={1.5} aria-hidden="true" /> };
   }
 }
 
@@ -255,15 +260,18 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
   onClearScope,
   onPathsRemoved,
   onRevealPath,
+  onOpenInTerminal,
+  onQuickLook,
   onCopyPath,
 }) => {
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const modeOptions = useMemo(
-    () =>
-      ALL_MODE_OPTIONS.filter((opt) => opt.value !== 'video' || product.supports_video_dedupe),
+    () => ALL_MODE_OPTIONS.filter((opt) => opt.value !== 'video' || product.supports_video_dedupe),
     [product.supports_video_dedupe],
   );
   const [mode, setMode] = useState<DedupeMode>('exact');
+  const isSynology = product.platform === 'synology';
+  const supportsXattrCache = product.platform === 'linux' || isSynology;
 
   useEffect(() => {
     if (mode === 'video' && !product.supports_video_dedupe) {
@@ -284,7 +292,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
   const [imgSimilarityPct, setImgSimilarityPct] = useState<number>(95);
   const [flagCorruptJpeg, setFlagCorruptJpeg] = useState<boolean>(true);
 
-  // Video mode controls (SynDirStat only)
+  // Video mode controls
   const [vidDurationTolPct, setVidDurationTolPct] = useState<number>(5);
   const [vidCutEnds, setVidCutEnds] = useState<boolean>(true);
   const [vidPartialClips, setVidPartialClips] = useState<boolean>(false);
@@ -298,7 +306,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
   const [preferredRootsInput, setPreferredRootsInput] = useState<string>('');
   const [protectedRootsInput, setProtectedRootsInput] = useState<string>('');
 
-  // Results & UI state (cached per DedupeMode so switching tabs preserves results & selections)
+  // Results & UI state
   const [reportsByMode, setReportsByMode] = useState<Partial<Record<DedupeMode, DuplicateReport>>>({});
   const [selectionsByMode, setSelectionsByMode] = useState<
     Partial<Record<DedupeMode, Record<string, Set<string>>>>
@@ -311,7 +319,6 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
 
   const [filterText, setFilterText] = useState('');
   const [visibleLimit, setVisibleLimit] = useState<number>(PAGE_SIZE);
-  const [copiedPath, setCopiedPath] = useState<string | null>(null);
 
   const report = reportsByMode[mode] ?? null;
   const selectedTargets = useMemo(() => selectionsByMode[mode] ?? {}, [selectionsByMode, mode]);
@@ -352,11 +359,9 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
     [],
   );
 
-  // Media compare modals
   const [loupeGroup, setLoupeGroup] = useState<DuplicateGroup | null>(null);
   const [videoGroup, setVideoGroup] = useState<DuplicateGroup | null>(null);
 
-  // Audit log dialog state
   const auditDialogRef = useRef<HTMLDialogElement | null>(null);
   const auditCloseBtnRef = useRef<HTMLButtonElement | null>(null);
   const auditBackdropDownRef = useRef(false);
@@ -374,7 +379,6 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
     [preferredRootsInput, protectedRootsInput, timePref],
   );
 
-  // Fetch media capabilities only when video dedupe is enabled
   const hasMediaCaps = mediaCaps !== null;
   useEffect(() => {
     if (!snapshotId || !product.supports_video_dedupe) return;
@@ -392,7 +396,6 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
     };
   }, [snapshotId, product.supports_video_dedupe, hasMediaCaps]);
 
-  // Clear stale results when switching to a different snapshot or scope path
   useEffect(() => {
     setReportsByMode({});
     setSelectionsByMode({});
@@ -407,7 +410,6 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
     setVisibleLimit(PAGE_SIZE);
   }, [filterText, mode]);
 
-  // Live SSE progress stream
   useEffect(() => {
     if (!snapshotId) return;
     const unsub = subscribeDedupeEvents((prog) => {
@@ -454,9 +456,9 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
     if (scanMode === 'exact') {
       payload.min_size = minSizeBytes;
       payload.hash_algo = hashAlgo;
-      payload.ignore_eadir = ignoreEadir;
+      if (isSynology) payload.ignore_eadir = ignoreEadir;
       payload.detect_shared_extents = product.supports_reflink && detectSharedExtents;
-      payload.xattr_cache = xattrCache;
+      if (supportsXattrCache) payload.xattr_cache = xattrCache;
     } else if (scanMode === 'image') {
       payload.image_params = {
         scope_path: scopePath || undefined,
@@ -464,7 +466,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
         hash_bits: imgHashBits,
         similarity_pct: imgSimilarityPct,
         flag_corrupt_jpeg: flagCorruptJpeg,
-        ignore_eadir: ignoreEadir,
+        ...(isSynology ? { ignore_eadir: ignoreEadir } : {}),
       };
     } else if (scanMode === 'video') {
       payload.video_params = {
@@ -475,7 +477,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
         min_clip_ratio_pct: minClipRatioPct,
         audio_sim_pct: audioSimPct,
         hwaccel: vidHwAccel,
-        ignore_eadir: ignoreEadir,
+        ...(isSynology ? { ignore_eadir: ignoreEadir } : {}),
       };
     }
 
@@ -505,9 +507,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
     try {
       const ranked = await rankDuplicates(currentPolicy(), activeMode);
       if (ranked.mode && ranked.mode !== activeMode) {
-        setError(
-          `Ranking returned ${ranked.mode} results instead of ${activeMode}. Run a scan in this tab first.`,
-        );
+        setError(`Run a ${activeMode} scan first`);
         return;
       }
       setReportForMode(activeMode, ranked);
@@ -567,11 +567,65 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
       .finally(() => setJournalLoading(false));
   };
 
-  const handleCopyPath = (path: string) => {
-    navigator.clipboard?.writeText(path).then(() => {
-      setCopiedPath(path);
-      setTimeout(() => setCopiedPath((prev) => (prev === path ? null : prev)), 1500);
+  const openItemMenu = (
+    group: DuplicateGroup,
+    item: DuplicateItem,
+    isChecked: boolean,
+    isDisabled: boolean,
+    x: number,
+    y: number,
+  ) => {
+    const mod = isMacPlatform() ? '⌘' : 'Ctrl+';
+    const items: ContextMenuItem[] = [];
+
+    if (group.kind !== 'folder' && product.can_quick_look && onQuickLook) {
+      items.push({
+        id: 'ql-dup',
+        label: 'Quick Look',
+        icon: <Eye size={14} strokeWidth={1.5} />,
+        shortcut: 'Space',
+        onSelect: () => onQuickLook(item.path),
+      });
+    }
+    if (product.can_reveal_in_os) {
+      items.push({
+        id: 'reveal-dup',
+        label: product.reveal_label,
+        icon: <ExternalLink size={14} strokeWidth={1.5} />,
+        onSelect: () => {
+          if (onRevealPath) onRevealPath(item.path);
+          else void revealPath(item.path);
+        },
+      });
+    }
+    if (product.can_open_terminal && onOpenInTerminal) {
+      items.push({
+        id: 'terminal-dup',
+        label: 'Open in Terminal',
+        icon: <Terminal size={14} strokeWidth={1.5} />,
+        onSelect: () => onOpenInTerminal(item.path),
+      });
+    }
+    items.push({
+      id: 'copy-dup',
+      label: 'Copy Path',
+      icon: <Copy size={14} strokeWidth={1.5} />,
+      shortcut: `${mod}C`,
+      onSelect: () => {
+        if (onCopyPath) onCopyPath(item.path);
+        else navigator.clipboard?.writeText(item.path);
+      },
     });
+    if (!isDisabled) {
+      items.push({
+        id: 'toggle-dup',
+        label: isChecked ? 'Keep Copy' : 'Mark for Removal',
+        icon: <Check size={14} strokeWidth={1.5} />,
+        separatorBefore: true,
+        onSelect: () => toggleTarget(group, item),
+      });
+    }
+    setContextMenu({ x, y, title: item.name, items });
   };
 
   const selectedOperations = useMemo<RemediationOp[]>(() => {
@@ -604,7 +658,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
     }
 
     setStatusNotice(
-      `${outcome.succeeded} ${outcome.succeeded === 1 ? 'item' : 'items'} updated (${formatBytes(outcome.physical_freed_bytes)} physical freed${outcome.failed > 0 ? `, ${outcome.failed} failed` : ''}).`,
+      `${outcome.succeeded} ${outcome.succeeded === 1 ? 'item' : 'items'} updated (${formatBytes(outcome.physical_freed_bytes)} freed${outcome.failed > 0 ? `, ${outcome.failed} failed` : ''})`,
     );
 
     if (succeededPaths.size === 0) return;
@@ -717,11 +771,8 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
   if (!snapshotId) {
     return (
       <div className="empty-state">
-        <Copy size={28} strokeWidth={1.5} aria-hidden="true" />
+        <Copy size={24} strokeWidth={1.5} aria-hidden="true" />
         <div className="empty-state-title">No scan loaded</div>
-        <div className="empty-state-desc">
-          Run a scan first, then check for duplicate files and visually similar images.
-        </div>
       </div>
     );
   }
@@ -733,7 +784,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
   return (
     <div className="table-view-container">
       <div className="table-filter-bar">
-        <div className="seg-control" role="group" aria-label="Duplicate scan tier">
+        <div className="seg-control" role="group" aria-label="Duplicate scan mode">
           {modeOptions.map((opt) => (
             <button
               key={opt.value}
@@ -749,8 +800,8 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
         </div>
 
         {scopePath && (
-          <span className="chip chip-active mono" title={`Scoped to ${scopePath}`}>
-            <span>Scope: {scopePath}</span>
+          <span className="chip chip-active mono" title={scopePath}>
+            <span>{scopePath}</span>
             {onClearScope && (
               <button
                 type="button"
@@ -759,7 +810,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                 disabled={isScanning}
                 aria-label="Clear scope path"
               >
-                <X size={12} strokeWidth={1.75} aria-hidden="true" />
+                <X size={12} strokeWidth={1.5} aria-hidden="true" />
               </button>
             )}
           </span>
@@ -769,7 +820,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
           <>
             <select
               className="dsm-select"
-              aria-label="Minimum duplicate size"
+              aria-label="Minimum size"
               value={minSizeBytes}
               onChange={(e) => setMinSizeBytes(Number(e.target.value))}
               disabled={isScanning}
@@ -807,7 +858,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
               </label>
             )}
 
-            {product.platform !== 'windows' && (
+            {supportsXattrCache && (
               <label className="dsm-check-label">
                 <input
                   type="checkbox"
@@ -855,10 +906,10 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
             </label>
 
             <label className="keep-rule-field">
-              <span className="tb-label">Similarity</span>
+              <span className="tb-label">Match</span>
               <input
                 type="range"
-                aria-label="Image similarity threshold percentage"
+                aria-label="Image similarity threshold"
                 min={85}
                 max={100}
                 step={1}
@@ -879,7 +930,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                 onChange={(e) => setFlagCorruptJpeg(e.target.checked)}
                 disabled={isScanning}
               />
-              <span>Flag corrupt JPEGs</span>
+              <span>Corrupt JPEGs</span>
             </label>
           </>
         )}
@@ -887,7 +938,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
         {mode === 'video' && (
           <>
             <label className="keep-rule-field">
-              <span className="tb-label">Duration tol %</span>
+              <span className="tb-label">Duration ±%</span>
               <input
                 type="number"
                 className="dsm-input tabular"
@@ -911,7 +962,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                 onChange={(e) => setVidCutEnds(e.target.checked)}
                 disabled={isScanning}
               />
-              <span>Trim ends (5%)</span>
+              <span>Trim ends</span>
             </label>
 
             <label className="dsm-check-label">
@@ -921,7 +972,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                 onChange={(e) => setVidPartialClips(e.target.checked)}
                 disabled={isScanning}
               />
-              <span>Partial audio clips</span>
+              <span>Partial clips</span>
             </label>
 
             {vidPartialClips && (
@@ -948,7 +999,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                 </label>
 
                 <label className="keep-rule-field">
-                  <span className="tb-label">Audio sim %</span>
+                  <span className="tb-label">Audio %</span>
                   <input
                     type="number"
                     className="dsm-input tabular"
@@ -988,11 +1039,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
             {mediaCaps && (
               <span
                 className={`dsm-badge ${mediaCaps.ffmpeg_available ? 'dsm-badge-positive' : 'dsm-badge-warn'}`}
-                title={
-                  mediaCaps.ffmpeg_available
-                    ? `ffmpeg: ${mediaCaps.ffmpeg_path || 'available'}`
-                    : 'ffmpeg binary not found'
-                }
+                title={mediaCaps.ffmpeg_path || undefined}
               >
                 {mediaCaps.ffmpeg_available
                   ? `ffmpeg · ${
@@ -1010,7 +1057,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
           </>
         )}
 
-        {product.platform === 'synology' && (
+        {isSynology && (
           <label className="dsm-check-label">
             <input
               type="checkbox"
@@ -1024,7 +1071,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
 
         {isScanning ? (
           <button type="button" className="dsm-btn dsm-btn-danger" onClick={handleStop}>
-            <Square size={14} strokeWidth={1.75} aria-hidden="true" />
+            <Square size={14} strokeWidth={1.5} aria-hidden="true" />
             <span>Stop</span>
           </button>
         ) : (
@@ -1033,14 +1080,9 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
             className="dsm-btn dsm-btn-primary"
             onClick={handleRun}
             disabled={videoMissingFfmpeg}
-            title={
-              videoMissingFfmpeg
-                ? 'ffmpeg is required for video duplicate scanning'
-                : undefined
-            }
           >
-            <Search size={14} strokeWidth={1.75} aria-hidden="true" />
-            <span>Scan duplicates</span>
+            <Search size={14} strokeWidth={1.5} aria-hidden="true" />
+            <span>Scan</span>
           </button>
         )}
 
@@ -1050,7 +1092,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
           style={{ marginLeft: 'auto' }}
           onClick={handleOpenAuditLog}
         >
-          <History size={14} strokeWidth={1.75} aria-hidden="true" />
+          <History size={14} strokeWidth={1.5} aria-hidden="true" />
           <span>Audit log</span>
         </button>
       </div>
@@ -1075,7 +1117,8 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
             )}
           </div>
           <progress
-            className="dedupe-progress-track"
+            className="dsm-progress dedupe-progress-track"
+            aria-label="Duplicate scan progress"
             max={progressTotal > 0 ? progressTotal : undefined}
             value={progressTotal > 0 ? Math.min(progressDone, progressTotal) : undefined}
           />
@@ -1099,18 +1142,18 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
           </label>
 
           <label className="keep-rule-field keep-rule-grow">
-            <span className="tb-label">Preferred roots</span>
+            <span className="tb-label">Preferred</span>
             <input
               type="text"
               className="dsm-input mono"
               placeholder={
                 product.platform === 'macos'
-                  ? '/Users/you/Photos, /Volumes/Archive'
+                  ? '/Users/you/Photos'
                   : product.platform === 'windows'
-                    ? 'C:\\Users\\you\\Pictures, D:\\Archive'
+                    ? 'C:\\Users\\you\\Pictures'
                     : product.platform === 'linux'
-                      ? '/home/you/Pictures, /mnt/archive'
-                      : '/volume1/Archive, /volume1/Master'
+                      ? '/home/you/Pictures'
+                      : '/volume1/Archive'
               }
               value={preferredRootsInput}
               onChange={(e) => setPreferredRootsInput(e.target.value)}
@@ -1119,7 +1162,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
           </label>
 
           <label className="keep-rule-field keep-rule-grow">
-            <span className="tb-label">Protected roots</span>
+            <span className="tb-label">Protected</span>
             <input
               type="text"
               className="dsm-input mono"
@@ -1144,7 +1187,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
             onClick={handleAutoSelect}
             disabled={ranking || isScanning || report.groups.length === 0}
           >
-            <Sparkles size={14} strokeWidth={1.75} aria-hidden="true" />
+            <ListChecks size={14} strokeWidth={1.5} aria-hidden="true" />
             <span>{ranking ? 'Ranking' : 'Auto-select'}</span>
           </button>
 
@@ -1152,8 +1195,8 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
             type="search"
             data-view-search
             className="dsm-input"
-            style={{ width: '200px' }}
-            placeholder="Filter duplicate paths"
+            style={{ width: '192px' }}
+            placeholder="Filter paths"
             aria-label="Filter duplicate paths"
             value={filterText}
             onChange={(e) => setFilterText(e.target.value)}
@@ -1184,7 +1227,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
               onClick={() => setStatusNotice(null)}
               aria-label="Dismiss notice"
             >
-              <X size={13} strokeWidth={1.5} />
+              <X size={14} strokeWidth={1.5} aria-hidden="true" />
             </button>
           </div>
         )}
@@ -1192,20 +1235,17 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
         {mode === 'video' && mediaCaps && !mediaCaps.ffmpeg_available && (
           <div className="access-callout" style={{ marginTop: 0 }} role="status">
             <div className="access-callout-title">
-              <AlertTriangle size={14} strokeWidth={1.75} aria-hidden="true" />
-              <span>ffmpeg not detected</span>
+              <AlertTriangle size={14} strokeWidth={1.5} aria-hidden="true" />
+              <span>ffmpeg not found</span>
             </div>
-            <p className="text-secondary" style={{ marginTop: '4px' }}>
-              Video duplicate detection requires ffmpeg on PATH or beside the application binary.
-            </p>
           </div>
         )}
 
         {report?.warnings && report.warnings.length > 0 && (
           <div className="access-callout" style={{ marginTop: 0 }} role="status">
             <div className="access-callout-title">
-              <AlertTriangle size={14} strokeWidth={1.75} aria-hidden="true" />
-              <span>Scan notices</span>
+              <AlertTriangle size={14} strokeWidth={1.5} aria-hidden="true" />
+              <span>Notices</span>
             </div>
             <ul className="dedupe-warning-list">
               {report.warnings.map((warn, idx) => (
@@ -1216,35 +1256,19 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
         )}
 
         {!report && !isScanning && (
-          <div className="panel-box">
-            {mode === 'exact' && (
-              <>
-                <h3>Find exact duplicate files and folders</h3>
-                <p className="text-secondary" style={{ maxWidth: '640px' }}>
-                  Scans <span className="mono">{scopePath || rootPath}</span> by exact size and{' '}
-                  {HASH_OPTIONS.find((h) => h.value === hashAlgo)?.label} hash, rolling up identical
-                  subfolders together. No files change until you run remediation.
-                </p>
-              </>
-            )}
-            {mode === 'image' && (
-              <>
-                <h3>Find visually similar images</h3>
-                <p className="text-secondary" style={{ maxWidth: '640px' }}>
-                  Scans <span className="mono">{scopePath || rootPath}</span> using perceptual image
-                  hashes, flags corrupt JPEGs, and lets you compare matches pixel-by-pixel.
-                </p>
-              </>
-            )}
-            {mode === 'video' && (
-              <>
-                <h3>Find similar videos and sub-clips</h3>
-                <p className="text-secondary" style={{ maxWidth: '640px' }}>
-                  Scans <span className="mono">{scopePath || rootPath}</span> using keyframe 3D-DCT
-                  hashes and optional chroma audio alignment for partial clips.
-                </p>
-              </>
-            )}
+          <div className="empty-state">
+            <Copy size={24} strokeWidth={1.5} aria-hidden="true" />
+            <div className="empty-state-title mono">{scopePath || rootPath}</div>
+            <button
+              type="button"
+              className="dsm-btn dsm-btn-primary"
+              style={{ marginTop: '8px' }}
+              onClick={handleRun}
+              disabled={videoMissingFfmpeg}
+            >
+              <Search size={14} strokeWidth={1.5} aria-hidden="true" />
+              <span>Scan duplicates</span>
+            </button>
           </div>
         )}
 
@@ -1260,7 +1284,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                 </strong>
               </div>
               <div className="diff-stat-item">
-                <span>Apparent reclaimable</span>
+                <span>Apparent</span>
                 <strong>{formatBytes(report.reclaimable_bytes)}</strong>
               </div>
               <div className="diff-stat-item">
@@ -1278,7 +1302,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                 <strong>{report.duplicate_files_count.toLocaleString()}</strong>
               </div>
               <div className="diff-stat-item">
-                <span>Examined · Duration</span>
+                <span>Hashed · Duration</span>
                 <strong>
                   {report.files_hashed.toLocaleString()} / {report.files_examined.toLocaleString()} ·{' '}
                   {report.duration_secs.toFixed(2)}s
@@ -1287,14 +1311,10 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
             </div>
 
             {visibleGroups.length === 0 ? (
-              <div className="panel-box">
-                <p className="text-secondary">
-                  {report.groups_count === 0
-                    ? report.files_examined === 0 && (report.warnings?.length ?? 0) > 0
-                      ? 'Scan could not examine files. Review the scan notices above.'
-                      : 'No duplicates found for the selected scan settings.'
-                    : 'No duplicate groups match the current filter.'}
-                </p>
+              <div className="empty-state" style={{ minHeight: '140px' }}>
+                <div className="empty-state-title">
+                  {report.groups_count === 0 ? 'No duplicates found' : 'No matching groups'}
+                </div>
               </div>
             ) : (
               <div className="dup-group-list">
@@ -1345,9 +1365,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                             </span>
                           )}
                           {group.already_reflinked && (
-                            <span className="dsm-badge dsm-badge-positive">
-                              {product.platform === 'synology' ? 'Shared Btrfs extents' : 'Shared extents'}
-                            </span>
+                            <span className="dsm-badge dsm-badge-positive">Shared extents</span>
                           )}
                         </div>
 
@@ -1360,7 +1378,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                                 isImageGroup ? setLoupeGroup(group) : setVideoGroup(group)
                               }
                             >
-                              <Columns2 size={13} strokeWidth={1.75} aria-hidden="true" />
+                              <Columns2 size={14} strokeWidth={1.5} aria-hidden="true" />
                               <span>Compare</span>
                             </button>
                           )}
@@ -1399,39 +1417,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                               className={`dup-file-row ${isChecked ? 'dup-file-row-selected' : ''}`}
                               onContextMenu={(e) => {
                                 e.preventDefault();
-                                const mod = isMacPlatform() ? '⌘' : 'Ctrl+';
-                                const items: ContextMenuItem[] = [];
-                                if (product.can_reveal_in_os) {
-                                  items.push({
-                                    id: 'reveal-dup',
-                                    label: product.reveal_label,
-                                    icon: <ExternalLink size={14} strokeWidth={1.5} />,
-                                    onSelect: () => {
-                                      if (onRevealPath) onRevealPath(item.path);
-                                      else void revealPath(item.path);
-                                    },
-                                  });
-                                }
-                                items.push({
-                                  id: 'copy-dup',
-                                  label: 'Copy Path',
-                                  icon: <Copy size={14} strokeWidth={1.5} />,
-                                  shortcut: `${mod}C`,
-                                  onSelect: () => {
-                                    if (onCopyPath) onCopyPath(item.path);
-                                    else handleCopyPath(item.path);
-                                  },
-                                });
-                                if (!isDisabled) {
-                                  items.push({
-                                    id: 'toggle-dup',
-                                    label: isChecked ? 'Keep This Copy' : 'Mark for Removal',
-                                    icon: <Check size={14} strokeWidth={1.6} />,
-                                    separatorBefore: true,
-                                    onSelect: () => toggleTarget(group, item),
-                                  });
-                                }
-                                setContextMenu({ x: e.clientX, y: e.clientY, title: item.name, items });
+                                openItemMenu(group, item, isChecked, isDisabled, e.clientX, e.clientY);
                               }}
                             >
                               <input
@@ -1439,14 +1425,7 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                                 checked={isChecked}
                                 disabled={isDisabled}
                                 onChange={() => toggleTarget(group, item)}
-                                aria-label={`Select ${item.path} for remediation`}
-                                title={
-                                  item.locked_keeper
-                                    ? 'Protected root cannot be targeted'
-                                    : isLastUnselected
-                                      ? 'At least one copy must stay unselected'
-                                      : 'Select as remediation target'
-                                }
+                                aria-label={`Select ${item.path}`}
                               />
 
                               {isImageGroup && (
@@ -1465,15 +1444,15 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                                 {item.corrupt && (
                                   <span
                                     className="dsm-badge dsm-badge-danger"
-                                    title={item.defect_reason || 'Corrupt file detected'}
+                                    title={item.defect_reason || 'Corrupt'}
                                   >
-                                    <AlertTriangle size={11} strokeWidth={1.75} aria-hidden="true" />
+                                    <AlertTriangle size={12} strokeWidth={1.5} aria-hidden="true" />
                                     <span>Corrupt</span>
                                   </span>
                                 )}
                                 {item.locked_keeper && (
                                   <span className="dsm-badge dsm-badge-accent">
-                                    <Shield size={11} strokeWidth={1.75} aria-hidden="true" />
+                                    <Shield size={12} strokeWidth={1.5} aria-hidden="true" />
                                     <span>Protected</span>
                                   </span>
                                 )}
@@ -1534,34 +1513,26 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
                                 {item.mtime ? DATE_FORMATTER.format(item.mtime * 1000) : '—'}
                               </span>
 
-                              {product.can_reveal_in_os && (
-                                <button
-                                  type="button"
-                                  className="dsm-btn dsm-btn-sm"
-                                  onClick={() => {
-                                    if (onRevealPath) onRevealPath(item.path);
-                                    else void revealPath(item.path);
-                                  }}
-                                  aria-label={`${product.reveal_label} ${item.path}`}
-                                  title={product.reveal_label}
-                                >
-                                  <ExternalLink size={12} aria-hidden="true" />
-                                </button>
-                              )}
-
                               <button
                                 type="button"
-                                className="dsm-btn dsm-btn-sm"
-                                onClick={() => handleCopyPath(item.path)}
-                                aria-label={`Copy path ${item.path}`}
-                                title="Copy path"
+                                className="row-menu-btn"
+                                aria-haspopup="menu"
+                                aria-label={`Actions for ${item.name}`}
+                                title="Actions"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  const rect = e.currentTarget.getBoundingClientRect();
+                                  openItemMenu(
+                                    group,
+                                    item,
+                                    isChecked,
+                                    isDisabled,
+                                    rect.right - 220,
+                                    rect.bottom + 4,
+                                  );
+                                }}
                               >
-                                {copiedPath === item.path ? (
-                                  <Check size={12} aria-hidden="true" />
-                                ) : (
-                                  <Copy size={12} aria-hidden="true" />
-                                )}
-                                <span>{copiedPath === item.path ? 'Copied' : 'Copy'}</span>
+                                <MoreHorizontal size={14} strokeWidth={1.5} aria-hidden="true" />
                               </button>
                             </div>
                           );
@@ -1604,7 +1575,12 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
         onClose={() => setLoupeGroup(null)}
       />
       {product.supports_video_dedupe && (
-        <DualVideoReviewer group={videoGroup} onClose={() => setVideoGroup(null)} />
+        <DualVideoReviewer
+          group={videoGroup}
+          selectedPaths={videoGroup ? selectedTargets[videoGroup.id] : undefined}
+          onToggleTarget={videoGroup ? (item) => toggleTarget(videoGroup, item) : undefined}
+          onClose={() => setVideoGroup(null)}
+        />
       )}
 
       <dialog
@@ -1643,14 +1619,14 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
         </div>
 
         <div className="dsm-dialog-body">
-          {journalLoading && <p className="text-secondary">Loading audit log…</p>}
+          {journalLoading && <p className="text-secondary">Loading…</p>}
           {journalError && (
             <div className="error-banner" role="alert" style={{ marginTop: 0 }}>
               {journalError}
             </div>
           )}
           {!journalLoading && !journalError && journalEntries.length === 0 && (
-            <p className="text-secondary">No remediation actions recorded yet.</p>
+            <p className="text-secondary">No entries</p>
           )}
           {!journalLoading && journalEntries.length > 0 && (
             <div className="table-scroll-wrapper" style={{ maxHeight: '58vh' }}>

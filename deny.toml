@@ -20,4 +20,6 @@ confidence-threshold = 0.8
 multiple-versions = "allow"
 
 [advisories]
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained advisory; migration to jiff/time tracked separately in dirstat-server" },
+]

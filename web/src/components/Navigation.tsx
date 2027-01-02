@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   ChevronDown,
   Copy,
@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { ProductProfile, ScanProgress, ViewTab, VolumeInfo } from '../types';
 import { browseFolderNative, findMatchingVolume, formatBytes, formatDuration } from '../api/client';
+import { computeScanEstimate, formatScanPhase } from './liveScanHelpers';
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './ContextMenu';
 
 interface SidebarProps {
@@ -110,7 +111,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 className={`vol-cap-fill ${
                   activeVol.percent_used > 90 ? 'danger' : activeVol.percent_used > 75 ? 'warn' : ''
                 }`}
-                style={{ width: `${Math.min(100, activeVol.percent_used)}%` }}
+                style={{ transform: `scaleX(${Math.min(1, Math.max(0, activeVol.percent_used / 100))})` }}
               />
             </div>
             <div className="sidebar-vol-meta tabular mono">
@@ -144,6 +145,7 @@ interface TopBarProps {
   onCancelScan: () => void;
   onError?: (msg: string) => void;
   progress: ScanProgress;
+  hideProgressStrip?: boolean;
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
 }
@@ -158,23 +160,15 @@ export const TopBar: React.FC<TopBarProps> = ({
   onCancelScan,
   onError,
   progress,
+  hideProgressStrip = false,
   theme,
   onToggleTheme,
 }) => {
   const [targetMenu, setTargetMenu] = useState<ContextMenuState | null>(null);
   const activeVol = findMatchingVolume(volumes, selectedPath);
-
-  const estimate = (() => {
-    const total = progress.estimated_bytes || 0;
-    if (!progress.active || total <= 0) return null;
-    const pct = Math.min(99, (progress.scanned_bytes / total) * 100);
-    let eta: string | null = null;
-    if (progress.elapsed_seconds >= 3 && progress.scanned_bytes > 0 && progress.scanned_bytes < total) {
-      const rate = progress.scanned_bytes / progress.elapsed_seconds;
-      eta = formatDuration((total - progress.scanned_bytes) / rate);
-    }
-    return { pct, eta };
-  })();
+  const estimate = useMemo(() => computeScanEstimate(progress), [progress]);
+  const phaseLabel = formatScanPhase(progress.phase);
+  const etaText = estimate.etaSeconds !== null ? formatDuration(estimate.etaSeconds) : null;
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Enter') {
@@ -204,7 +198,7 @@ export const TopBar: React.FC<TopBarProps> = ({
       items.push({
         id: `vol-${v.mount_path}`,
         label: v.name,
-        shortcut: v.total_bytes > 0 ? formatBytes(v.free_bytes) + ' free' : undefined,
+        shortcut: v.total_bytes > 0 ? `${formatBytes(v.free_bytes)} free` : undefined,
         icon: <HardDrive size={14} strokeWidth={1.5} />,
         separatorBefore: idx > 0,
         onSelect: () => onScanPath(v.mount_path),
@@ -251,11 +245,11 @@ export const TopBar: React.FC<TopBarProps> = ({
             onClick={openTargetPicker}
             aria-haspopup="menu"
             aria-expanded={Boolean(targetMenu)}
-            title="Select a volume or folder"
+            title="Select volume or folder"
           >
             <HardDrive size={14} strokeWidth={1.5} aria-hidden="true" />
             <span className="target-vol-label">{triggerLabel}</span>
-            <ChevronDown size={13} strokeWidth={1.6} aria-hidden="true" />
+            <ChevronDown size={12} strokeWidth={1.5} aria-hidden="true" />
           </button>
 
           <input
@@ -286,16 +280,16 @@ export const TopBar: React.FC<TopBarProps> = ({
               className="dsm-btn"
               onClick={handleBrowse}
               disabled={progress.active}
-              title="Choose a folder"
+              title="Choose folder"
             >
-              <FolderOpen size={15} strokeWidth={1.5} aria-hidden="true" />
+              <FolderOpen size={14} strokeWidth={1.5} aria-hidden="true" />
               <span>Browse</span>
             </button>
           )}
 
           {progress.active ? (
             <button type="button" className="dsm-btn dsm-btn-danger" onClick={onCancelScan}>
-              <Square size={14} strokeWidth={1.75} aria-hidden="true" />
+              <Square size={14} strokeWidth={1.5} aria-hidden="true" />
               <span>Stop</span>
             </button>
           ) : (
@@ -305,7 +299,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               onClick={onStartScan}
               disabled={!selectedPath.trim()}
             >
-              <Play size={14} strokeWidth={1.75} aria-hidden="true" />
+              <Play size={14} strokeWidth={1.5} aria-hidden="true" />
               <span>Scan</span>
             </button>
           )}
@@ -326,16 +320,19 @@ export const TopBar: React.FC<TopBarProps> = ({
         </div>
       </div>
 
-      {progress.active && (
+      {progress.active && !hideProgressStrip && (
         <div className="scan-progress" role="status" aria-live="polite">
           <div className="scan-progress-strip">
             <div className="scan-progress-meta tabular">
               <span className="live-dot" aria-hidden="true" />
-              {estimate ? (
+              <span className="dsm-badge dsm-badge-accent">{phaseLabel}</span>
+              {estimate.determinate && estimate.pct !== null ? (
                 <span>
                   <strong>{estimate.pct.toFixed(0)}%</strong>
-                  {estimate.eta ? <span className="text-muted"> · {estimate.eta} left</span> : null}
+                  {etaText ? <span className="text-muted"> · {etaText} left</span> : null}
                 </span>
+              ) : estimate.volumePct !== null ? (
+                <span className="text-muted">{estimate.volumePct.toFixed(0)}% of volume</span>
               ) : null}
               <span>
                 <strong>{progress.scanned_files.toLocaleString()}</strong> files
@@ -352,14 +349,12 @@ export const TopBar: React.FC<TopBarProps> = ({
               {progress.current_path}
             </div>
           </div>
-          {estimate && (
-            <div className="scan-progress-track" aria-hidden="true">
-              <div
-                className="scan-progress-fill"
-                style={{ transform: `scaleX(${estimate.pct / 100})` }}
-              />
-            </div>
-          )}
+          <progress
+            className="dsm-progress dsm-progress-slim"
+            max={100}
+            value={estimate.determinate && estimate.pct !== null ? estimate.pct : undefined}
+            aria-label="Scan progress"
+          />
         </div>
       )}
 

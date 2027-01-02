@@ -100,6 +100,8 @@ pub struct BloatEntry {
     pub file_count: u64,
     #[serde(default)]
     pub paths: Vec<String>,
+    #[serde(default)]
+    pub reclaim_safety: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,6 +147,49 @@ impl Default for ScanOptions {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanPhase {
+    #[default]
+    Idle,
+    Scanning,
+    Merging,
+    Saving,
+}
+
+impl ScanPhase {
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Idle => 0,
+            Self::Scanning => 1,
+            Self::Merging => 2,
+            Self::Saving => 3,
+        }
+    }
+
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Scanning,
+            2 => Self::Merging,
+            3 => Self::Saving,
+            _ => Self::Idle,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveProgressEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub bytes: u64,
+    pub allocated: u64,
+    pub files: u64,
+    pub active_workers: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<LiveProgressEntry>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ScanProgress {
     pub active: bool,
@@ -161,6 +206,20 @@ pub struct ScanProgress {
     pub snapshot_id: String,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub estimated_bytes: u64,
+    #[serde(default)]
+    pub phase: ScanPhase,
+    #[serde(default)]
+    pub root_path: String,
+    #[serde(default)]
+    pub scanned_allocated: u64,
+    #[serde(default)]
+    pub estimated_allocated: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimate_source: Option<String>,
+    #[serde(default)]
+    pub volume_used_bytes: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live_entries: Vec<LiveProgressEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1254,5 +1313,37 @@ mod tests {
         assert!((low.min_clip_ratio_pct - 1.0).abs() < f32::EPSILON);
         assert!((low.audio_sim_pct - 50.0).abs() < f32::EPSILON);
         assert_eq!(low.hwaccel, HwAccelMode::None);
+    }
+
+    #[test]
+    fn scan_progress_and_bloat_entry_remain_backward_compatible() {
+        let legacy_progress = br#"{
+            "active": true,
+            "current_path": "/Users/alice/Downloads",
+            "scanned_files": 42,
+            "scanned_dirs": 5,
+            "scanned_bytes": 102400,
+            "elapsed_seconds": 1.5,
+            "scan_rate": 28,
+            "has_result": false
+        }"#;
+        let parsed: ScanProgress = serde_json::from_slice(legacy_progress).unwrap();
+        assert_eq!(parsed.phase, ScanPhase::Idle);
+        assert_eq!(parsed.root_path, "");
+        assert_eq!(parsed.scanned_allocated, 0);
+        assert_eq!(parsed.estimated_allocated, 0);
+        assert_eq!(parsed.estimate_source, None);
+        assert_eq!(parsed.volume_used_bytes, 0);
+        assert!(parsed.live_entries.is_empty());
+
+        let legacy_bloat = br#"{
+            "category": "developer_data",
+            "logical_bytes": 1000,
+            "allocated_bytes": 4096,
+            "file_count": 3,
+            "paths": ["/tmp/node_modules"]
+        }"#;
+        let entry: BloatEntry = serde_json::from_slice(legacy_bloat).unwrap();
+        assert_eq!(entry.reclaim_safety, "");
     }
 }

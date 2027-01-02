@@ -46,7 +46,7 @@ function ImageMetaBar({
     <div className="media-meta-bar">
       <div className="media-meta-head">
         <span className={`dsm-badge ${!isSelected && item.is_keeper ? 'dsm-badge-positive' : ''}`}>
-          {item.locked_keeper && <Shield size={11} strokeWidth={1.75} aria-hidden="true" />}
+          {item.locked_keeper && <Shield size={12} strokeWidth={1.5} aria-hidden="true" />}
           <span>{roleLabel}</span>
         </span>
         {item.similarity_pct !== undefined && (
@@ -57,9 +57,9 @@ function ImageMetaBar({
         {item.corrupt ? (
           <span
             className="dsm-badge dsm-badge-danger"
-            title={item.defect_reason || 'Corrupt image file'}
+            title={item.defect_reason || 'Corrupt image'}
           >
-            <AlertTriangle size={11} strokeWidth={1.75} aria-hidden="true" />
+            <AlertTriangle size={12} strokeWidth={1.5} aria-hidden="true" />
             <span>Corrupt{item.defect_reason ? `: ${item.defect_reason}` : ''}</span>
           </span>
         ) : (
@@ -73,7 +73,7 @@ function ImageMetaBar({
                 className="dsm-btn dsm-btn-sm dsm-btn-primary"
                 onClick={() => onToggleTarget(item)}
               >
-                <Check size={12} strokeWidth={1.75} aria-hidden="true" />
+                <Check size={14} strokeWidth={1.5} aria-hidden="true" />
                 <span>Keep</span>
               </button>
             ) : (
@@ -82,10 +82,9 @@ function ImageMetaBar({
                 className="dsm-btn dsm-btn-sm"
                 disabled={!canSelect}
                 onClick={() => onToggleTarget(item)}
-                title={!canSelect ? 'At least one copy must stay unselected' : 'Select this image for removal'}
               >
-                <Trash2 size={12} strokeWidth={1.6} aria-hidden="true" />
-                <span>Select to remove</span>
+                <Trash2 size={14} strokeWidth={1.5} aria-hidden="true" />
+                <span>Remove</span>
               </button>
             )}
           </div>
@@ -97,15 +96,13 @@ function ImageMetaBar({
       </div>
 
       <div className="media-meta-specs tabular">
-        <span>
-          {item.width && item.height ? `${item.width}×${item.height}` : 'Dimensions —'}
-        </span>
+        <span>{item.width && item.height ? `${item.width}×${item.height}` : '—'}</span>
         <span>·</span>
         <span>{formatBytes(item.size)}</span>
         <span>·</span>
         <span>{item.lossless ? 'Lossless' : 'Lossy'}</span>
         <span>·</span>
-        <span>{item.exif_fields ? `${item.exif_fields} EXIF tags` : 'No EXIF'}</span>
+        <span>{item.exif_fields ? `${item.exif_fields} EXIF` : 'No EXIF'}</span>
         {exifDate && (
           <>
             <span>·</span>
@@ -167,7 +164,6 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({
     return candidates.find((c) => c.path === selectedRightPath) ?? candidates[0];
   }, [candidates, selectedRightPath]);
 
-  // Open / close native modal <dialog>
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
@@ -189,7 +185,6 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({
     }
   }, [group]);
 
-  // Clear diff canvas on unmount
   useEffect(() => {
     return () => {
       if (diffCanvasRef.current) {
@@ -199,7 +194,6 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({
     };
   }, []);
 
-  // Reset state when switching groups
   useEffect(() => {
     dragStateRef.current = null;
     setIsDragging(false);
@@ -231,7 +225,6 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({
     setPan((prev) => clampPan(prev, nextZoom));
   };
 
-  // Reset image status when either source changes
   useEffect(() => {
     setLeftStatus(keeper ? 'loading' : 'error');
   }, [keeper?.path]);
@@ -241,7 +234,6 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({
     setDiffSummary(null);
   }, [rightItem?.path]);
 
-  // Non-passive wheel handler for smooth synchronized zoom
   useEffect(() => {
     const container = stageGridRef.current;
     if (!container || !group) return;
@@ -254,7 +246,6 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({
     return () => container.removeEventListener('wheel', onWheel);
   }, [group]);
 
-  // Compute amplified false-color pixel difference map onto diffCanvasRef
   useEffect(() => {
     const outCanvas = diffCanvasRef.current;
     if (!showDiff || leftStatus !== 'ready' || rightStatus !== 'ready') {
@@ -294,7 +285,6 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({
 
     ctxA.drawImage(imgA, 0, 0, w, h);
 
-    // Draw duplicate centered using aspect-preserving contain math so differing aspect ratios aren't stretched
     const scaleB = Math.min(w / imgB.naturalWidth, h / imgB.naturalHeight);
     const drawW = imgB.naturalWidth * scaleB;
     const drawH = imgB.naturalHeight * scaleB;
@@ -331,7 +321,6 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({
       } else {
         changedCount++;
         const t = Math.min(1, (d * 4.5) / 255);
-        // False-color heatmap: cyan -> amber -> magenta, tinted with amplified channel deltas
         if (t < 0.5) {
           const k = t * 2;
           out[i] = Math.min(255, Math.round(dr * 3 + k * 255));
@@ -464,11 +453,11 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({
       <div className="dsm-dialog-head">
         <div className="media-dialog-title-wrap">
           <h1 id={titleId} className="dsm-dialog-title">
-            Image Diff Loupe
+            Image compare
           </h1>
           {group?.similarity_pct !== undefined && (
             <span className="dsm-badge dsm-badge-accent tabular">
-              {group.similarity_pct.toFixed(1)}% group similarity
+              {group.similarity_pct.toFixed(1)}% match
             </span>
           )}
         </div>
@@ -479,7 +468,7 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({
               <span className="tb-label">Compare</span>
               <select
                 className="dsm-select dsm-select-sm"
-                aria-label="Select duplicate image to compare"
+                aria-label="Select duplicate image"
                 value={rightItem.path}
                 onChange={(e) => setSelectedRightPath(e.target.value)}
               >
@@ -492,7 +481,7 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({
             </label>
           )}
 
-          <div className="seg-control" role="group" aria-label="Zoom controls">
+          <div className="seg-control" role="group" aria-label="Zoom">
             <button
               type="button"
               className="seg-btn"
@@ -501,7 +490,7 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({
               aria-label="Zoom out"
               title="Zoom out"
             >
-              <ZoomOut size={13} strokeWidth={1.75} aria-hidden="true" />
+              <ZoomOut size={14} strokeWidth={1.5} aria-hidden="true" />
             </button>
             {ZOOM_PRESETS.map((z) => (
               <button
@@ -522,7 +511,7 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({
               aria-label="Zoom in"
               title="Zoom in"
             >
-              <ZoomIn size={13} strokeWidth={1.75} aria-hidden="true" />
+              <ZoomIn size={14} strokeWidth={1.5} aria-hidden="true" />
             </button>
           </div>
 
@@ -530,9 +519,9 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({
             type="button"
             className="dsm-btn dsm-btn-sm"
             onClick={resetView}
-            title="Reset pan and zoom"
+            title="Reset zoom"
           >
-            <RotateCcw size={13} strokeWidth={1.75} aria-hidden="true" />
+            <RotateCcw size={14} strokeWidth={1.5} aria-hidden="true" />
             <span>Reset</span>
           </button>
 
@@ -542,8 +531,8 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({
             aria-pressed={showDiff}
             onClick={() => setShowDiff((v) => !v)}
           >
-            <Contrast size={13} strokeWidth={1.75} aria-hidden="true" />
-            <span>Pixel Diff</span>
+            <Contrast size={14} strokeWidth={1.5} aria-hidden="true" />
+            <span>Pixel diff</span>
           </button>
 
           <form method="dialog">
@@ -560,7 +549,6 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({
             ref={stageGridRef}
             className={`loupe-grid ${showDiff ? 'loupe-grid-diff' : ''}`}
           >
-            {/* Left: Keeper */}
             <section className="media-pane" aria-label="Keeper image">
               <div
                 ref={viewportRef}
@@ -571,7 +559,7 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({
                 onPointerCancel={handlePointerUp}
               >
                 {leftStatus === 'error' ? (
-                  <div className="media-fallback">Unable to load preview</div>
+                  <div className="media-fallback">Preview unavailable</div>
                 ) : (
                   <img
                     ref={leftImgRef}
@@ -590,14 +578,13 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({
               </div>
               <ImageMetaBar
                 item={keeper}
-                roleLabel={selectedPaths?.has(keeper.path) ? 'Selected to remove' : 'Keeper'}
+                roleLabel={selectedPaths?.has(keeper.path) ? 'Marked' : 'Keeper'}
                 isSelected={Boolean(selectedPaths?.has(keeper.path))}
                 canSelect={unselectedCount > 1}
                 onToggleTarget={onToggleTarget}
               />
             </section>
 
-            {/* Right: Selected duplicate */}
             <section className="media-pane" aria-label="Duplicate image">
               <div
                 className={`loupe-viewport ${zoom > 1 ? 'is-zoomed' : ''} ${isDragging ? 'is-dragging' : ''}`}
@@ -607,7 +594,7 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({
                 onPointerCancel={handlePointerUp}
               >
                 {rightStatus === 'error' ? (
-                  <div className="media-fallback">Unable to load preview</div>
+                  <div className="media-fallback">Preview unavailable</div>
                 ) : (
                   <img
                     ref={rightImgRef}
@@ -626,16 +613,15 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({
               </div>
               <ImageMetaBar
                 item={rightItem}
-                roleLabel={selectedPaths?.has(rightItem.path) ? 'Selected to remove' : 'Duplicate'}
+                roleLabel={selectedPaths?.has(rightItem.path) ? 'Marked' : 'Duplicate'}
                 isSelected={Boolean(selectedPaths?.has(rightItem.path))}
                 canSelect={unselectedCount > 1}
                 onToggleTarget={onToggleTarget}
               />
             </section>
 
-            {/* Pixel Diff false-color map */}
             {showDiff && (
-              <section className="media-pane" aria-label="Pixel difference map">
+              <section className="media-pane" aria-label="Pixel difference">
                 <div
                   className={`loupe-viewport ${zoom > 1 ? 'is-zoomed' : ''} ${isDragging ? 'is-dragging' : ''}`}
                   onPointerDown={handlePointerDown}
@@ -650,22 +636,22 @@ export const ImageDiffLoupe: React.FC<ImageDiffLoupeProps> = ({
                       style={transformStyle}
                     />
                   ) : leftStatus === 'error' || rightStatus === 'error' ? (
-                    <div className="media-fallback">Both previews are required for Pixel Diff</div>
+                    <div className="media-fallback">Preview unavailable</div>
                   ) : (
-                    <span className="media-loading-pill">Computing diff…</span>
+                    <span className="media-loading-pill">Computing…</span>
                   )}
                 </div>
                 <div className="media-meta-bar">
                   <div className="media-meta-head">
-                    <span className="dsm-badge dsm-badge-accent">Pixel Diff (4.5×)</span>
+                    <span className="dsm-badge dsm-badge-accent">Pixel diff (4.5×)</span>
                     {diffSummary && (
                       <span className="dsm-badge tabular">
-                        {diffSummary.changedPct.toFixed(1)}% pixels differ · max Δ {diffSummary.maxDelta}
+                        {diffSummary.changedPct.toFixed(1)}% differ · max Δ {diffSummary.maxDelta}
                       </span>
                     )}
                   </div>
                   <div className="media-meta-specs text-secondary">
-                    Dark areas match. Cyan to magenta marks pixel differences. Drag or scroll anywhere to pan and zoom together.
+                    Dark matches · Cyan–magenta differs
                   </div>
                 </div>
               </section>

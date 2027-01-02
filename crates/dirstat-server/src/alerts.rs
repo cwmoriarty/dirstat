@@ -3,6 +3,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use dirstat_scan::models::{AlertConfig, DedupeMode, ScanSnapshot, SnapshotSummary, now_rfc3339};
+use dirstat_scan::product::ProductKind;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::Serialize;
 
@@ -43,7 +44,7 @@ impl Resolve for SsrfCheckedResolver {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::PermissionDenied,
                             format!(
-                                "webhook target IP {} is blocked (set SYNDIRSTAT_ALLOW_LOCAL_WEBHOOKS=1 to allow local addresses)",
+                                "webhook target IP {} is blocked (set DIRSTAT_ALLOW_LOCAL_WEBHOOKS=1 to allow local addresses)",
                                 addr.ip()
                             ),
                         )
@@ -98,10 +99,21 @@ fn format_reqwest_error(err: reqwest::Error) -> String {
 }
 
 pub fn allow_local_webhooks_from_env() -> bool {
-    std::env::var("SYNDIRSTAT_ALLOW_LOCAL_WEBHOOKS")
-        .ok()
-        .as_deref()
-        == Some("1")
+    allow_local_webhooks_from_values(
+        std::env::var("DIRSTAT_ALLOW_LOCAL_WEBHOOKS")
+            .ok()
+            .as_deref(),
+        std::env::var("SYNDIRSTAT_ALLOW_LOCAL_WEBHOOKS")
+            .ok()
+            .as_deref(),
+    )
+}
+
+pub(crate) fn allow_local_webhooks_from_values(
+    dirstat_val: Option<&str>,
+    legacy_val: Option<&str>,
+) -> bool {
+    dirstat_val.filter(|v| !v.is_empty()).or(legacy_val) == Some("1")
 }
 
 pub(crate) fn is_blocked_webhook_ip(ip: IpAddr) -> bool {
@@ -324,20 +336,22 @@ pub async fn evaluate_and_send_with_local_policy(
     snap: &ScanSnapshot,
     prev: Option<&SnapshotSummary>,
     allow_local_webhooks: bool,
+    product: ProductKind,
 ) -> Result<bool, String> {
     let (reasons, vol_pct, growth_bytes) = evaluate(cfg, snap, prev);
     if reasons.is_empty() {
         return Ok(false);
     }
+    let app_name = product.profile().name;
     let msg = format!(
-        "SynDirStat alert for {}: {} (total scanned: {}).",
+        "{app_name} alert for {}: {} (total scanned: {}).",
         snap.root_path,
         reasons.join("; "),
         format_bytes(snap.total_bytes as i64)
     );
     let payload = AlertPayload {
         event: "storage_threshold".to_string(),
-        app: "SynDirStat".to_string(),
+        app: app_name,
         path: snap.root_path.clone(),
         reasons,
         volume_percent: vol_pct,
@@ -354,15 +368,17 @@ pub async fn evaluate_and_send_with_local_policy(
 pub async fn send_test_with_local_policy(
     raw_url: &str,
     allow_local_webhooks: bool,
+    product: ProductKind,
 ) -> Result<(), String> {
     let clean = validate_webhook_url(raw_url)?;
     if clean.is_empty() {
         return Err("webhook URL is required".to_string());
     }
-    let msg = "SynDirStat test alert: webhook delivery is configured and reachable.".to_string();
+    let app_name = product.profile().name;
+    let msg = format!("{app_name} test alert: webhook delivery is configured and reachable.");
     let payload = AlertPayload {
         event: "test".to_string(),
-        app: "SynDirStat".to_string(),
+        app: app_name,
         path: String::new(),
         reasons: Vec::new(),
         volume_percent: 0.0,
@@ -384,6 +400,7 @@ pub async fn send_dedupe_digest_with_local_policy(
     physical_reclaimable_bytes: u64,
     bloat_total_bytes: u64,
     allow_local: bool,
+    product: ProductKind,
 ) -> Result<(), String> {
     let clean = validate_webhook_url(webhook_url)?;
     if clean.is_empty() {
@@ -394,14 +411,15 @@ pub async fn send_dedupe_digest_with_local_policy(
         DedupeMode::Image => "image",
         DedupeMode::Video => "video",
     };
+    let app_name = product.profile().name;
     let msg = format!(
-        "SynDirStat scheduled {mode_label} dedupe digest for {root_path}: {groups_count} duplicate group(s), {} physical reclaimable (bloat: {}).",
+        "{app_name} scheduled {mode_label} dedupe digest for {root_path}: {groups_count} duplicate group(s), {} physical reclaimable (bloat: {}).",
         format_bytes(physical_reclaimable_bytes.min(i64::MAX as u64) as i64),
         format_bytes(bloat_total_bytes.min(i64::MAX as u64) as i64),
     );
     let payload = DedupeDigestPayload {
         event: "scheduled_dedupe_digest".to_string(),
-        app: "SynDirStat".to_string(),
+        app: app_name,
         root_path: root_path.to_string(),
         mode,
         groups_count,
@@ -436,7 +454,7 @@ async fn post_serializable_with_local_policy<T: Serialize + ?Sized>(
         && is_blocked_webhook_ip(ip)
     {
         return Err(format!(
-            "webhook target IP {ip} is blocked (set SYNDIRSTAT_ALLOW_LOCAL_WEBHOOKS=1 to allow local addresses)"
+            "webhook target IP {ip} is blocked (set DIRSTAT_ALLOW_LOCAL_WEBHOOKS=1 to allow local addresses)"
         ));
     }
 
@@ -627,7 +645,7 @@ mod tests {
                 let _ = sock.shutdown().await;
             });
             let url = format!("http://{addr}/hook#frag");
-            let blocked = send_test_with_local_policy(&url, false).await;
+            let blocked = send_test_with_local_policy(&url, false, ProductKind::SynDirStat).await;
             assert!(
                 blocked.is_err(),
                 "loopback webhook must be blocked by default"
@@ -636,7 +654,9 @@ mod tests {
                 blocked.unwrap_err().contains("blocked"),
                 "error should explain SSRF IP block"
             );
-            send_test_with_local_policy(&url, true).await.unwrap();
+            send_test_with_local_policy(&url, true, ProductKind::SynDirStat)
+                .await
+                .unwrap();
             srv.await.unwrap();
         }
     }
@@ -655,6 +675,7 @@ mod tests {
             1024 * 1024,
             4096,
             false,
+            ProductKind::FinderStat,
         )
         .await;
         assert!(blocked.unwrap_err().contains("blocked"));
@@ -691,7 +712,13 @@ mod tests {
                     let body: serde_json::Value =
                         serde_json::from_slice(&req_buf[end..end + content_len]).unwrap();
                     assert_eq!(body["event"], "scheduled_dedupe_digest");
-                    assert_eq!(body["app"], "SynDirStat");
+                    assert_eq!(body["app"], "FinderStat");
+                    assert!(
+                        body["text"]
+                            .as_str()
+                            .unwrap()
+                            .starts_with("FinderStat scheduled image dedupe digest")
+                    );
                     assert_eq!(body["root_path"], "/volume1/media");
                     assert_eq!(body["mode"], "image");
                     assert_eq!(body["groups_count"], 3);
@@ -714,10 +741,20 @@ mod tests {
             1024 * 1024,
             4096,
             true,
+            ProductKind::FinderStat,
         )
         .await
         .unwrap();
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn local_webhooks_env_prefers_dirstat_with_syndirstat_fallback() {
+        assert!(!allow_local_webhooks_from_values(None, None));
+        assert!(allow_local_webhooks_from_values(Some("1"), None));
+        assert!(allow_local_webhooks_from_values(None, Some("1")));
+        assert!(allow_local_webhooks_from_values(Some(""), Some("1")));
+        assert!(!allow_local_webhooks_from_values(Some("0"), Some("1")));
     }
 
     #[test]

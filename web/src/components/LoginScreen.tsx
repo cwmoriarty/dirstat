@@ -32,10 +32,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ productName, onSuccess
     <div className="login-shell">
       <form className="login-card" onSubmit={handleSubmit}>
         <div className="login-mark" aria-hidden="true">
-          <Lock size={18} strokeWidth={1.5} />
+          <Lock size={16} strokeWidth={1.5} />
         </div>
-        <h1 className="login-title">{productName || 'DirStat'} is locked</h1>
-        <p className="login-desc">Enter the access password for this instance.</p>
+        <h1 className="login-title">{productName || 'DirStat'}</h1>
         <input
           type="password"
           className="dsm-input login-input"
@@ -44,7 +43,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ productName, onSuccess
           autoFocus
           value={password}
           onChange={(e) => setPassword(e.target.value)}
-          aria-label="Access password"
+          aria-label="Password"
         />
         {error && (
           <div className="login-error" role="alert">

@@ -1,7 +1,8 @@
-import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useLayoutEffect, useRef, useMemo } from 'react';
 import { X } from 'lucide-react';
 import {
   AppSettings,
+  BloatEntry,
   CollectedItem,
   CollectorAction,
   ProductProfile,
@@ -19,6 +20,8 @@ import {
   fetchVolumes,
   fetchSettings,
   formatBytes,
+  openInTerminal,
+  quickLookPath,
   revealPath,
   saveSettings,
   startScan,
@@ -35,11 +38,13 @@ import {
   prunePathsFromSnapshot,
   toggleCollectedItem,
 } from './utils/treeOps';
+import { computeScanEstimate } from './components/liveScanHelpers';
 import { Sidebar, TopBar } from './components/Navigation';
 import { Overview } from './components/Overview';
+import { LiveScanStage } from './components/LiveScanStage';
 import { SunburstView } from './components/SunburstView';
 import { TreemapView } from './components/TreemapView';
-import { DirectoryTree } from './components/DirectoryTree';
+import { DirectoryTree, type PathSetFilter } from './components/DirectoryTree';
 import { FileList } from './components/FileList';
 import { DuplicatesView } from './components/DuplicatesView';
 import { FileTypes } from './components/FileTypes';
@@ -96,6 +101,15 @@ const TAB_ORDER: ViewTab[] = [
   'settings',
 ];
 
+const ANALYZE_TABS = new Set<ViewTab>([
+  'overview',
+  'sunburst',
+  'treemap',
+  'directories',
+  'files',
+  'filetypes',
+]);
+
 const IDLE_PROGRESS: ScanProgress = {
   active: false,
   current_path: '',
@@ -107,11 +121,34 @@ const IDLE_PROGRESS: ScanProgress = {
   has_result: false,
 };
 
+const SUPPORTS_POPOVER =
+  typeof HTMLElement !== 'undefined' &&
+  Object.prototype.hasOwnProperty.call(HTMLElement.prototype, 'popover');
+
 type AuthState = 'checking' | 'locked' | 'ready';
 
 interface ToastNotice {
   id: number;
   message: string;
+}
+
+function loadInitialTheme(): 'dark' | 'light' {
+  const current = localStorage.getItem('dirstat_theme');
+  if (current === 'light' || current === 'dark') return current;
+  const legacy = localStorage.getItem('syndirstat_theme');
+  if (legacy === 'light') return 'light';
+  return 'dark';
+}
+
+function postDesktopIpc(payload: Record<string, unknown>) {
+  const ipc = (window as unknown as { ipc?: { postMessage: (msg: string) => void } }).ipc;
+  if (ipc && typeof ipc.postMessage === 'function') {
+    try {
+      ipc.postMessage(JSON.stringify(payload));
+    } catch {
+      // Ignore outside desktop shell
+    }
+  }
 }
 
 function announceNotification(message: string) {
@@ -137,10 +174,15 @@ export const App: React.FC = () => {
   const [snapshot, setSnapshot] = useState<ScanSnapshot | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [collectorNotice, setCollectorNotice] = useState<string | null>(null);
+  const [scanAnnouncement, setScanAnnouncement] = useState<string>('');
+
   const [toast, setToast] = useState<ToastNotice | null>(null);
+  const toastElRef = useRef<HTMLDivElement | null>(null);
   const toastFocusedRef = useRef(false);
+  const toastPrevFocusRef = useRef<HTMLElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const toastIdRef = useRef(0);
+
   const [collectedItems, setCollectedItems] = useState<CollectedItem[]>([]);
   const [sizeMetric, setSizeMetric] = useState<SizeMetric>('logical');
 
@@ -154,11 +196,13 @@ export const App: React.FC = () => {
   const [treemapFocusPath, setTreemapFocusPath] = useState<string | null>(null);
   const [activeFolderPath, setActiveFolderPath] = useState<string | null>(null);
   const [dirFilter, setDirFilter] = useState<string | undefined>(undefined);
+  const [dirPathFilter, setDirPathFilter] = useState<PathSetFilter | null>(null);
   const [fileExtFilter, setFileExtFilter] = useState<string | undefined>(undefined);
   const [dedupeScopePath, setDedupeScopePath] = useState<string | undefined>(undefined);
   const hydratingPathsRef = useRef<Set<string>>(new Set());
   const [hydratingPaths, setHydratingPaths] = useState<Set<string>>(() => new Set());
   const initialPathScannedRef = useRef(false);
+  const lastVolRefreshRef = useRef<number>(0);
 
   const activeFolderNode = useMemo(
     () => findNodeByPath(snapshot?.root, activeFolderPath),
@@ -167,7 +211,7 @@ export const App: React.FC = () => {
 
   const [settings, setSettings] = useState<AppSettings>(() => ({
     ...DEFAULT_SETTINGS,
-    theme: localStorage.getItem('syndirstat_theme') === 'light' ? 'light' : 'dark',
+    theme: loadInitialTheme(),
   }));
   const settingsRef = useRef(settings);
 
@@ -175,19 +219,48 @@ export const App: React.FC = () => {
   const wasActiveRef = useRef(false);
   const loadedSnapshotIdRef = useRef<string | undefined>(undefined);
 
-  const scheduleToastDismiss = useCallback((id: number) => {
+  const clearToastTimer = useCallback(() => {
     if (toastTimerRef.current !== null) {
       window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
     }
-    toastTimerRef.current = window.setTimeout(() => {
-      if (toastFocusedRef.current) return;
-      setToast((prev) => (prev && prev.id === id ? null : prev));
-    }, 2600);
   }, []);
+
+  const dismissToast = useCallback(
+    (restoreFocus = false) => {
+      clearToastTimer();
+      const el = toastElRef.current;
+      const hadFocus = Boolean(el && document.activeElement && el.contains(document.activeElement));
+      if (el && SUPPORTS_POPOVER) {
+        try {
+          if (el.matches(':popover-open')) el.hidePopover();
+        } catch {
+          // Ignore
+        }
+      }
+      setToast(null);
+      if (restoreFocus && hadFocus && toastPrevFocusRef.current && document.contains(toastPrevFocusRef.current)) {
+        toastPrevFocusRef.current.focus();
+      }
+    },
+    [clearToastTimer],
+  );
+
+  const scheduleToastDismiss = useCallback(
+    (id: number) => {
+      clearToastTimer();
+      toastTimerRef.current = window.setTimeout(() => {
+        if (toastFocusedRef.current) return;
+        setToast((prev) => (prev && prev.id === id ? null : prev));
+      }, 2600);
+    },
+    [clearToastTimer],
+  );
 
   const showToast = useCallback(
     (message: string) => {
       if (document.querySelector('dialog[open]')) return;
+      toastPrevFocusRef.current = document.activeElement as HTMLElement | null;
       toastIdRef.current += 1;
       const id = toastIdRef.current;
       setToast({ id, message });
@@ -197,13 +270,32 @@ export const App: React.FC = () => {
     [scheduleToastDismiss],
   );
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const el = toastElRef.current;
+    if (!toast || !el) return;
+    if (SUPPORTS_POPOVER) {
+      try {
+        if (!el.matches(':popover-open')) {
+          el.showPopover();
+        }
+      } catch {
+        // Fallback class handles visibility
+      }
+    }
     return () => {
-      if (toastTimerRef.current !== null) {
-        window.clearTimeout(toastTimerRef.current);
+      if (SUPPORTS_POPOVER) {
+        try {
+          if (el.matches(':popover-open')) {
+            el.hidePopover();
+          }
+        } catch {
+          // Ignore
+        }
       }
     };
-  }, []);
+  }, [toast]);
+
+  useEffect(() => clearToastTimer, [clearToastTimer]);
 
   const handleCopyPath = useCallback(
     async (path: string) => {
@@ -246,16 +338,66 @@ export const App: React.FC = () => {
     [handleCopyPath, product.can_reveal_in_os, product.reveal_label, showToast],
   );
 
+  const handleOpenInTerminal = useCallback(
+    async (path: string) => {
+      setErrorMsg(null);
+      try {
+        await openInTerminal(path);
+        showToast('Opened terminal');
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Failed to open terminal';
+        setErrorMsg(msg);
+      }
+    },
+    [showToast],
+  );
+
+  const handleQuickLook = useCallback(async (path: string) => {
+    setErrorMsg(null);
+    try {
+      await quickLookPath(path);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to open Quick Look';
+      setErrorMsg(msg);
+    }
+  }, []);
+
+  // Theme sync + storage migration + desktop IPC
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', settings.theme);
-    localStorage.setItem('syndirstat_theme', settings.theme);
+    localStorage.setItem('dirstat_theme', settings.theme);
+    if (localStorage.getItem('syndirstat_theme') !== null) {
+      localStorage.removeItem('syndirstat_theme');
+    }
+    postDesktopIpc({ type: 'theme', theme: settings.theme });
   }, [settings.theme]);
 
   useEffect(() => {
     document.title = `${product.name} — Storage Analyzer`;
   }, [product.name]);
 
-  // Access lock: check once, and re-lock whenever any request reports auth_required.
+  // Desktop IPC scan progress relay
+  useEffect(() => {
+    if (progress.active) {
+      const est = computeScanEstimate(progress);
+      postDesktopIpc({
+        type: 'progress',
+        active: true,
+        pct: est.determinate && est.pct !== null ? Math.round(est.pct) : null,
+      });
+    } else {
+      postDesktopIpc({ type: 'progress', active: false, pct: null });
+    }
+  }, [
+    progress.active,
+    progress.scanned_bytes,
+    progress.scanned_allocated,
+    progress.estimated_bytes,
+    progress.estimated_allocated,
+    progress.estimate_source,
+  ]);
+
+  // Access lock check
   useEffect(() => {
     fetchProductProfile()
       .then(setProduct)
@@ -272,7 +414,7 @@ export const App: React.FC = () => {
     return () => window.removeEventListener(AUTH_REQUIRED_EVENT, onAuthRequired);
   }, []);
 
-  // Global keyboard shortcuts: Cmd/Ctrl+F or / focuses current view's filter input, 1-9 switch tabs
+  // Global keyboard shortcuts: Cmd/Ctrl+F or / focuses search input, 1-9 switch tabs
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (document.querySelector('dialog[open]')) return;
@@ -312,10 +454,23 @@ export const App: React.FC = () => {
   }, []);
 
   const refreshVolumes = useCallback(() => {
+    lastVolRefreshRef.current = Date.now();
     fetchVolumes()
       .then(setVolumes)
       .catch(() => {});
   }, []);
+
+  // Refresh volumes on throttled window focus (every 5s max)
+  useEffect(() => {
+    if (authState !== 'ready') return;
+    const onFocus = () => {
+      if (Date.now() - lastVolRefreshRef.current >= 5000) {
+        refreshVolumes();
+      }
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [authState, refreshVolumes]);
 
   const runScan = useCallback(async (path: string) => {
     if (!path.trim()) return;
@@ -338,7 +493,7 @@ export const App: React.FC = () => {
     [runScan],
   );
 
-  // Desktop drag-and-drop folder scan event emitted by dirstat-desktop
+  // Desktop drag-and-drop folder scan event
   useEffect(() => {
     const onDropPath = (e: Event) => {
       const detail = (e as CustomEvent<string | { path?: string }>).detail;
@@ -351,7 +506,7 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('dirstat:drop-path', onDropPath);
   }, [handleScanPath]);
 
-  // Data bootstrap and live scan events; restarts after a successful sign-in.
+  // Data bootstrap and live scan events
   useEffect(() => {
     if (authState !== 'ready') return;
     let mounted = true;
@@ -366,6 +521,7 @@ export const App: React.FC = () => {
         if (!mounted) return;
         setProduct(prod);
         setVolumes(vols);
+        lastVolRefreshRef.current = Date.now();
         settingsRef.current = serverSettings;
         setSettings(serverSettings);
 
@@ -416,6 +572,11 @@ export const App: React.FC = () => {
             setSunburstFocusPath(null);
             setTreemapFocusPath(null);
             setSnapshot(snap);
+            if (finishedScan) {
+              const msg = `Scan complete: ${snap.total_files.toLocaleString()} files (${formatBytes(snap.total_bytes)})`;
+              setScanAnnouncement(msg);
+              announceNotification(msg);
+            }
           })
           .catch((err: unknown) =>
             setErrorMsg(err instanceof Error ? err.message : 'Failed loading scan result'),
@@ -465,10 +626,33 @@ export const App: React.FC = () => {
     setCurrentTab('files');
   }, []);
 
-  const handleInspectDirectoriesFilter = useCallback((filter: string) => {
-    setDirFilter(filter);
-    setCurrentTab('directories');
-  }, []);
+  const handleInspectBloatEntry = useCallback(
+    (entry: BloatEntry | undefined, label: string, fallbackFilter: string) => {
+      if (entry && entry.paths.length === 1) {
+        const onlyPath = entry.paths[0];
+        const found = findNodeByPath(snapshot?.root, onlyPath);
+        if (found && found.is_dir) {
+          setSunburstFocusPath(onlyPath);
+          setCurrentTab('sunburst');
+          return;
+        }
+        setDirFilter('');
+        setDirPathFilter({ label, paths: [onlyPath] });
+        setCurrentTab('directories');
+        return;
+      }
+      if (entry && entry.paths.length > 1) {
+        setDirFilter('');
+        setDirPathFilter({ label, paths: entry.paths });
+        setCurrentTab('directories');
+        return;
+      }
+      setDirPathFilter(null);
+      setDirFilter(fallbackFilter);
+      setCurrentTab('directories');
+    },
+    [snapshot?.root],
+  );
 
   const handleOpenInSunburst = useCallback((path: string) => {
     setSunburstFocusPath(path);
@@ -557,7 +741,7 @@ export const App: React.FC = () => {
     setAuthState('locked');
   }, []);
 
-  // Suppress WebView's raw "Reload" context menu outside text inputs and active selections.
+  // Suppress WebView's raw context menu outside text inputs and selections
   const handleRootContextMenu = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
     if (e.defaultPrevented) return;
     const target = e.target as HTMLElement | null;
@@ -577,6 +761,11 @@ export const App: React.FC = () => {
   if (authState === 'locked') {
     return <LoginScreen productName={product.name} onSuccess={handleSignedIn} />;
   }
+
+  const isZeroStateLiveAnalyze = !snapshot && progress.active && ANALYZE_TABS.has(currentTab);
+  const toastPopoverProps = SUPPORTS_POPOVER
+    ? ({ popover: 'manual', id: 'app-toast-popover' } as Record<string, string>)
+    : {};
 
   return (
     <div
@@ -602,6 +791,7 @@ export const App: React.FC = () => {
           onCancelScan={handleCancelScan}
           onError={setErrorMsg}
           progress={progress}
+          hideProgressStrip={isZeroStateLiveAnalyze}
           theme={settings.theme}
           onToggleTheme={() =>
             handleUpdateSettings({ theme: settings.theme === 'dark' ? 'light' : 'dark' })
@@ -617,7 +807,7 @@ export const App: React.FC = () => {
               onClick={() => setErrorMsg(null)}
               aria-label="Dismiss error"
             >
-              <X size={14} strokeWidth={1.5} />
+              <X size={14} strokeWidth={1.5} aria-hidden="true" />
             </button>
           </div>
         )}
@@ -625,7 +815,7 @@ export const App: React.FC = () => {
         {collectorNotice && (
           <div className="app-banner app-banner-ok" role="status">
             <span>{collectorNotice}</span>
-            <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+            <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
               {snapshot?.root_path && !progress.active && (
                 <button
                   type="button"
@@ -644,7 +834,7 @@ export const App: React.FC = () => {
                 onClick={() => setCollectorNotice(null)}
                 aria-label="Dismiss notice"
               >
-                <X size={14} strokeWidth={1.5} />
+                <X size={14} strokeWidth={1.5} aria-hidden="true" />
               </button>
             </div>
           </div>
@@ -654,16 +844,21 @@ export const App: React.FC = () => {
           {currentTab === 'overview' && (
             <Overview
               product={product}
+              theme={settings.theme}
               snapshot={snapshot}
               volumes={volumes}
               selectedPath={selectedPath}
-              onNavigateTab={setCurrentTab}
               onInspectExtension={handleInspectExtension}
-              onInspectDirectoriesFilter={handleInspectDirectoriesFilter}
+              onInspectBloatEntry={handleInspectBloatEntry}
+              onOpenInSunburst={handleOpenInSunburst}
+              onOpenInTreemap={handleOpenInTreemap}
               onScanPath={handleScanPath}
               onCancelScan={handleCancelScan}
+              onRefreshVolumes={refreshVolumes}
               onStageItems={handleStageItems}
               onRevealPath={handleRevealPath}
+              onOpenInTerminal={handleOpenInTerminal}
+              onQuickLook={handleQuickLook}
               onCopyPath={handleCopyPath}
               onError={setErrorMsg}
               scanActive={progress.active}
@@ -671,7 +866,17 @@ export const App: React.FC = () => {
             />
           )}
 
-          {currentTab === 'sunburst' && (
+          {isZeroStateLiveAnalyze && currentTab !== 'overview' && (
+            <div className="overview-container">
+              <LiveScanStage
+                progress={progress}
+                selectedPath={selectedPath}
+                theme={settings.theme}
+              />
+            </div>
+          )}
+
+          {!isZeroStateLiveAnalyze && currentTab === 'sunburst' && (
             <SunburstView
               rootNode={snapshot?.root || null}
               product={product}
@@ -686,15 +891,18 @@ export const App: React.FC = () => {
               onActiveFolderChange={setActiveFolderPath}
               onExpandTruncated={handleExpandTruncated}
               onRevealPath={handleRevealPath}
+              onOpenInTerminal={handleOpenInTerminal}
+              onQuickLook={handleQuickLook}
               onCopyPath={handleCopyPath}
               hydratingPaths={hydratingPaths}
             />
           )}
 
-          {currentTab === 'treemap' && (
+          {!isZeroStateLiveAnalyze && currentTab === 'treemap' && (
             <TreemapView
               rootNode={snapshot?.root || null}
               product={product}
+              theme={settings.theme}
               focusPath={treemapFocusPath}
               shadingMode={settings.treemap_shading}
               colorBy={settings.treemap_color_by}
@@ -708,6 +916,8 @@ export const App: React.FC = () => {
               onActiveFolderChange={setActiveFolderPath}
               onExpandTruncated={handleExpandTruncated}
               onRevealPath={handleRevealPath}
+              onOpenInTerminal={handleOpenInTerminal}
+              onQuickLook={handleQuickLook}
               onCopyPath={handleCopyPath}
               hydratingPaths={hydratingPaths}
               collectedPaths={collectedPaths}
@@ -715,17 +925,21 @@ export const App: React.FC = () => {
             />
           )}
 
-          {currentTab === 'directories' && (
+          {!isZeroStateLiveAnalyze && currentTab === 'directories' && (
             <DirectoryTree
               rootNode={snapshot?.root || null}
               snapshotId={snapshot?.id}
               product={product}
               initialFilter={dirFilter}
+              pathSetFilter={dirPathFilter}
+              onClearPathSetFilter={() => setDirPathFilter(null)}
               onOpenInSunburst={handleOpenInSunburst}
               onOpenInTreemap={handleOpenInTreemap}
               onFindDuplicates={handleFindDuplicatesAt}
               onExpandTruncated={handleExpandTruncated}
               onRevealPath={handleRevealPath}
+              onOpenInTerminal={handleOpenInTerminal}
+              onQuickLook={handleQuickLook}
               onCopyPath={handleCopyPath}
               hydratingPaths={hydratingPaths}
               collectedPaths={collectedPaths}
@@ -733,7 +947,7 @@ export const App: React.FC = () => {
             />
           )}
 
-          {currentTab === 'files' && (
+          {!isZeroStateLiveAnalyze && currentTab === 'files' && (
             <FileList
               rootNode={snapshot?.root || null}
               product={product}
@@ -741,9 +955,21 @@ export const App: React.FC = () => {
               onOpenInSunburst={handleOpenInSunburst}
               onOpenInTreemap={handleOpenInTreemap}
               onRevealPath={handleRevealPath}
+              onOpenInTerminal={handleOpenInTerminal}
+              onQuickLook={handleQuickLook}
               onCopyPath={handleCopyPath}
               collectedPaths={collectedPaths}
               onToggleCollect={handleToggleCollect}
+            />
+          )}
+
+          {!isZeroStateLiveAnalyze && currentTab === 'filetypes' && (
+            <FileTypes
+              extensions={snapshot?.extensions || []}
+              activeFolderNode={activeFolderNode}
+              rootPath={snapshot?.root_path}
+              onSelectExtension={handleInspectExtension}
+              onCopyText={handleCopyPath}
             />
           )}
 
@@ -756,17 +982,9 @@ export const App: React.FC = () => {
               onClearScope={() => setDedupeScopePath(undefined)}
               onPathsRemoved={handleDuplicatePathsRemoved}
               onRevealPath={handleRevealPath}
+              onOpenInTerminal={handleOpenInTerminal}
+              onQuickLook={handleQuickLook}
               onCopyPath={handleCopyPath}
-            />
-          )}
-
-          {currentTab === 'filetypes' && (
-            <FileTypes
-              extensions={snapshot?.extensions || []}
-              activeFolderNode={activeFolderNode}
-              rootPath={snapshot?.root_path}
-              onSelectExtension={handleInspectExtension}
-              onCopyText={handleCopyPath}
             />
           )}
 
@@ -790,39 +1008,54 @@ export const App: React.FC = () => {
             />
           )}
         </main>
+
+        <CollectorTray
+          items={collectedItems}
+          product={product}
+          onRemoveItem={handleRemoveCollected}
+          onClearAll={handleClearCollected}
+          onCompleted={handleCollectorCompleted}
+        />
       </div>
 
-      <CollectorTray
-        items={collectedItems}
-        product={product}
-        onRemoveItem={handleRemoveCollected}
-        onClearAll={handleClearCollected}
-        onCompleted={handleCollectorCompleted}
-      />
+      {/* Polite scan completion live region (never steals focus) */}
+      <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {scanAnnouncement}
+      </div>
 
+      {/* Persistent accessible Notifications region with Top Layer manual popover */}
       <div className="toast-region" role="region" aria-label="Notifications">
+        <p className="sr-only">Notifications</p>
         <div className="sr-only" aria-live="polite" aria-atomic="true">
           {toast ? toast.message : ''}
         </div>
         {toast && (
           <div
-            className="toast-card"
+            ref={toastElRef}
+            {...toastPopoverProps}
+            className={`toast-card ${SUPPORTS_POPOVER ? '' : ':popover-open'}`}
             onFocusCapture={() => {
               toastFocusedRef.current = true;
+              clearToastTimer();
             }}
-            onBlurCapture={() => {
-              toastFocusedRef.current = false;
-              scheduleToastDismiss(toast.id);
+            onBlurCapture={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                toastFocusedRef.current = false;
+                scheduleToastDismiss(toast.id);
+              }
             }}
           >
             <span>{toast.message}</span>
             <button
               type="button"
               className="toast-close"
-              onClick={() => setToast(null)}
+              {...(SUPPORTS_POPOVER
+                ? ({ popovertarget: 'app-toast-popover', popovertargetaction: 'hide' } as Record<string, string>)
+                : {})}
+              onClick={() => dismissToast(true)}
               aria-label="Close notification"
             >
-              <X size={13} strokeWidth={1.6} aria-hidden="true" />
+              <X size={14} strokeWidth={1.5} aria-hidden="true" />
             </button>
           </div>
         )}

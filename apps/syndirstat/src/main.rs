@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use clap::Parser;
 use dirstat_scan::product::ProductKind;
-use dirstat_server::{ServerConfig, reset_password, shutdown_signal, start_server};
+use dirstat_server::{ServerConfig, reset_password_for_product, shutdown_signal, start_server};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -64,7 +64,7 @@ async fn main() {
     );
 
     if cli.reset_password {
-        if let Err(err) = reset_password(&data_dir) {
+        if let Err(err) = reset_password_for_product(&data_dir, ProductKind::SynDirStat) {
             eprintln!("[SynDirStat] FATAL: Failed to reset password: {err}");
             std::process::exit(1);
         }

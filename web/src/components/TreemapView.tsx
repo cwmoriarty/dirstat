@@ -1,15 +1,32 @@
 import React, { useRef, useEffect, useState, useMemo, useCallback, useDeferredValue } from 'react';
-import { ArrowUp, Check, ChevronRight, Copy, Disc, ExternalLink, Folder, Grid2x2, MoreHorizontal, Plus, Search } from 'lucide-react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
+  Check,
+  ChevronRight,
+  Copy,
+  Disc,
+  ExternalLink,
+  Eye,
+  Folder,
+  Grid2x2,
+  MoreHorizontal,
+  Plus,
+  Search,
+  Terminal,
+} from 'lucide-react';
 import { CollectedItem, FileNode, ProductProfile, SizeMetric, TreemapColorBy } from '../types';
 import { formatBytes, getExtensionColor, getFileClass, getFileClassColor, revealPath } from '../api/client';
 import { computeSquarifiedTreemap, type TreemapBranchBox } from './treemapLayout';
 import { nodeSizeForMetric } from './sunburstLayout';
-import { findNodeByPath } from '../utils/treeOps';
+import { useFolderNavigation } from '../hooks/useFolderNavigation';
 import { ContextMenu, isMacPlatform, type ContextMenuItem, type ContextMenuState } from './ContextMenu';
 
 interface TreemapViewProps {
   rootNode: FileNode | null;
   product?: ProductProfile;
+  theme: 'dark' | 'light';
   focusPath?: string | null;
   shadingMode: 'cushion' | 'flat';
   colorBy: TreemapColorBy;
@@ -23,6 +40,8 @@ interface TreemapViewProps {
   onActiveFolderChange?: (path: string) => void;
   onExpandTruncated?: (path: string) => Promise<void> | void;
   onRevealPath?: (path: string) => void;
+  onOpenInTerminal?: (path: string) => void;
+  onQuickLook?: (path: string) => void;
   onCopyPath?: (path: string) => void;
   hydratingPaths?: Set<string>;
   collectedPaths?: Set<string>;
@@ -41,6 +60,7 @@ interface RenderRect {
   h: number;
   depth: number;
   color: string;
+  useDarkInk: boolean;
   lowerName: string;
   lowerPath: string;
 }
@@ -56,9 +76,81 @@ function aggregateParentPath(aggPath: string): string {
   return stripped;
 }
 
+function srgbToLinear(c: number): number {
+  const v = c / 255;
+  return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+}
+
+function hslToRgb(h: number, sPct: number, lPct: number): [number, number, number] {
+  const s = sPct / 100;
+  const l = lPct / 100;
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = l - c / 2;
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  if (h < 60) [r, g, b] = [c, x, 0];
+  else if (h < 120) [r, g, b] = [x, c, 0];
+  else if (h < 180) [r, g, b] = [0, c, x];
+  else if (h < 240) [r, g, b] = [0, x, c];
+  else if (h < 300) [r, g, b] = [x, 0, c];
+  else [r, g, b] = [c, 0, x];
+  return [Math.round((r + m) * 255), Math.round((g + m) * 255), Math.round((b + m) * 255)];
+}
+
+const luminanceCache = new Map<string, number>();
+
+function relativeLuminance(color: string): number {
+  const cached = luminanceCache.get(color);
+  if (cached !== undefined) return cached;
+
+  let r = 100;
+  let g = 100;
+  let b = 100;
+
+  if (color.startsWith('#') && (color.length === 7 || color.length === 4)) {
+    if (color.length === 7) {
+      r = parseInt(color.slice(1, 3), 16);
+      g = parseInt(color.slice(3, 5), 16);
+      b = parseInt(color.slice(5, 7), 16);
+    } else {
+      r = parseInt(color[1] + color[1], 16);
+      g = parseInt(color[2] + color[2], 16);
+      b = parseInt(color[3] + color[3], 16);
+    }
+  } else {
+    const m = /hsl\(\s*([\d.]+)\s*,\s*([\d.]+)%\s*,\s*([\d.]+)%\s*\)/i.exec(color);
+    if (m) {
+      [r, g, b] = hslToRgb(Number(m[1]) % 360, Number(m[2]), Number(m[3]));
+    }
+  }
+
+  const lum = 0.2126 * srgbToLinear(r) + 0.7152 * srgbToLinear(g) + 0.0722 * srgbToLinear(b);
+  luminanceCache.set(color, lum);
+  return lum;
+}
+
+function truncateText(ctx: CanvasRenderingContext2D, text: string, maxW: number): string {
+  if (maxW <= 0) return '';
+  if (ctx.measureText(text).width <= maxW) return text;
+  let lo = 0;
+  let hi = text.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (ctx.measureText(`${text.slice(0, mid)}…`).width <= maxW) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return lo > 0 ? `${text.slice(0, lo)}…` : '…';
+}
+
 export const TreemapView: React.FC<TreemapViewProps> = ({
   rootNode,
   product,
+  theme,
   focusPath,
   shadingMode,
   colorBy,
@@ -72,6 +164,8 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
   onActiveFolderChange,
   onExpandTruncated,
   onRevealPath,
+  onOpenInTerminal,
+  onQuickLook,
   onCopyPath,
   hydratingPaths,
   collectedPaths,
@@ -80,6 +174,7 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
   const baseCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const breadcrumbsRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const tooltipRef = useRef<HTMLDivElement | null>(null);
   const ttNameRef = useRef<HTMLDivElement | null>(null);
@@ -97,19 +192,35 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
   const hoveredRef = useRef<RenderRect | null>(null);
 
   const [canvasSize, setCanvasSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
-  const [zoomPath, setZoomPath] = useState<string | null>(focusPath || rootNode?.path || null);
   const [selectedRect, setSelectedRect] = useState<RenderRect | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
 
-  const currentZoomNode = useMemo(() => {
-    if (!rootNode) return null;
-    if (zoomPath) {
-      const found = findNodeByPath(rootNode, zoomPath);
-      if (found) return found;
+  const handleNavChange = useCallback(() => {
+    hoveredRef.current = null;
+    if (tooltipRef.current) {
+      tooltipRef.current.style.opacity = '0';
     }
-    return rootNode;
-  }, [rootNode, zoomPath]);
+    setSelectedRect(null);
+  }, []);
+
+  const {
+    currentNode: currentZoomNode,
+    breadcrumbs,
+    canBack,
+    canForward,
+    canUp,
+    back,
+    forward,
+    zoomTo,
+    goUp,
+  } = useFolderNavigation({
+    rootNode,
+    focusPath,
+    onExpandTruncated,
+    onNavigate: handleNavChange,
+    disabled: Boolean(contextMenu),
+  });
 
   // Release canvas GPU/backing stores on unmount
   useEffect(() => {
@@ -128,24 +239,18 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
   }, []);
 
   useEffect(() => {
-    const targetPath = focusPath || rootNode?.path || null;
-    setZoomPath((prev) => {
-      if (focusPath) return focusPath;
-      if (prev && rootNode && findNodeByPath(rootNode, prev)) return prev;
-      return targetPath;
-    });
-    hoveredRef.current = null;
-    if (tooltipRef.current) {
-      tooltipRef.current.style.opacity = '0';
-    }
-    setSelectedRect(null);
-  }, [rootNode, focusPath]);
-
-  useEffect(() => {
     if (currentZoomNode?.path) {
       onActiveFolderChange?.(currentZoomNode.path);
     }
   }, [currentZoomNode?.path, onActiveFolderChange]);
+
+  // Auto-scroll breadcrumbs to the right
+  useEffect(() => {
+    const el = breadcrumbsRef.current;
+    if (el) {
+      el.scrollLeft = el.scrollWidth;
+    }
+  }, [breadcrumbs]);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -172,7 +277,6 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
     return Math.abs(h) % 360;
   }, []);
 
-  // Compute zero-dependency Squarified layout + O(1) 32x32 spatial hit-test grid
   const { rects, branchBoxes, spatialGrid } = useMemo<{
     rects: RenderRect[];
     branchBoxes: BranchBox[];
@@ -227,6 +331,7 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
         h: leaf.h,
         depth: leaf.depth,
         color,
+        useDarkInk: relativeLuminance(color) > 0.36,
         lowerName: leaf.node.name.toLowerCase(),
         lowerPath: leaf.node.path.toLowerCase(),
       };
@@ -288,7 +393,7 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
 
   const matchCount = matchingRects ? matchingRects.length : 0;
 
-  // Base Canvas Layer: 2-axis parabolic pillow cushion shading.
+  // Base Canvas Layer: softened cushion shading, measured text truncation, luminance-checked label ink
   useEffect(() => {
     const canvas = baseCanvasRef.current;
     if (!canvas || canvasSize.width <= 0 || canvasSize.height <= 0) return;
@@ -308,6 +413,8 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
     ctx.clearRect(0, 0, width, height);
 
     const isCushion = shadingMode === 'cushion';
+    const isLight = theme === 'light';
+    const tileStroke = isLight ? 'rgba(0, 0, 0, 0.2)' : 'rgba(0, 0, 0, 0.44)';
 
     for (let i = 0; i < rects.length; i++) {
       const r = rects[i];
@@ -316,58 +423,69 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
 
       if (isCushion && r.w > 7 && r.h > 7) {
         const vGrad = ctx.createLinearGradient(r.x0, r.y0, r.x0, r.y1);
-        vGrad.addColorStop(0, 'rgba(255, 255, 255, 0.34)');
-        vGrad.addColorStop(0.18, 'rgba(255, 255, 255, 0.08)');
-        vGrad.addColorStop(0.68, 'rgba(0, 0, 0, 0.06)');
-        vGrad.addColorStop(1, 'rgba(0, 0, 0, 0.42)');
+        vGrad.addColorStop(0, 'rgba(255, 255, 255, 0.18)');
+        vGrad.addColorStop(0.26, 'rgba(255, 255, 255, 0.02)');
+        vGrad.addColorStop(0.74, 'rgba(0, 0, 0, 0.04)');
+        vGrad.addColorStop(1, 'rgba(0, 0, 0, 0.24)');
         ctx.fillStyle = vGrad;
         ctx.fillRect(r.x0, r.y0, r.w, r.h);
 
         const hGrad = ctx.createLinearGradient(r.x0, r.y0, r.x1, r.y0);
-        hGrad.addColorStop(0, 'rgba(255, 255, 255, 0.24)');
-        hGrad.addColorStop(0.2, 'rgba(255, 255, 255, 0.04)');
-        hGrad.addColorStop(0.74, 'rgba(0, 0, 0, 0.05)');
-        hGrad.addColorStop(1, 'rgba(0, 0, 0, 0.36)');
+        hGrad.addColorStop(0, 'rgba(255, 255, 255, 0.12)');
+        hGrad.addColorStop(0.28, 'rgba(255, 255, 255, 0.0)');
+        hGrad.addColorStop(0.76, 'rgba(0, 0, 0, 0.03)');
+        hGrad.addColorStop(1, 'rgba(0, 0, 0, 0.2)');
         ctx.fillStyle = hGrad;
         ctx.fillRect(r.x0, r.y0, r.w, r.h);
       }
 
       if (r.w > 2 && r.h > 2) {
-        ctx.strokeStyle = 'rgba(0, 0, 0, 0.48)';
+        ctx.strokeStyle = tileStroke;
         ctx.lineWidth = 0.75;
         ctx.strokeRect(r.x0 + 0.375, r.y0 + 0.375, r.w - 0.75, r.h - 0.75);
       }
 
-      if (r.w >= 68 && r.h >= 22) {
-        ctx.save();
-        ctx.beginPath();
-        ctx.rect(r.x0 + 4, r.y0 + 3, r.w - 8, r.h - 6);
-        ctx.clip();
+      if (r.w >= 64 && r.h >= 22) {
+        const maxLabelW = r.w - 10;
         ctx.font = '500 11px -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif';
         ctx.textBaseline = 'top';
-        ctx.fillStyle = 'rgba(0, 0, 0, 0.65)';
-        ctx.fillText(r.node.name, r.x0 + 6, r.y0 + 6);
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
-        ctx.fillText(r.node.name, r.x0 + 5, r.y0 + 5);
-        if (r.h >= 38 && r.w >= 88) {
+        const fittedName = truncateText(ctx, r.node.name, maxLabelW);
+
+        if (r.useDarkInk) {
+          ctx.fillStyle = '#141415';
+          ctx.fillText(fittedName, r.x0 + 5, r.y0 + 5);
+        } else {
+          ctx.fillStyle = 'rgba(0, 0, 0, 0.45)';
+          ctx.fillText(fittedName, r.x0 + 6, r.y0 + 6);
+          ctx.fillStyle = '#ffffff';
+          ctx.fillText(fittedName, r.x0 + 5, r.y0 + 5);
+        }
+
+        if (r.h >= 38 && r.w >= 84) {
           const tileBytes = formatBytes(nodeSizeForMetric(r.node, sizeMetric));
           ctx.font = '400 10px ui-monospace, SFMono-Regular, Menlo, monospace';
-          ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
-          ctx.fillText(tileBytes, r.x0 + 6, r.y0 + 21);
-          ctx.fillStyle = 'rgba(255, 255, 255, 0.84)';
-          ctx.fillText(tileBytes, r.x0 + 5, r.y0 + 20);
+          const fittedBytes = truncateText(ctx, tileBytes, maxLabelW);
+          if (r.useDarkInk) {
+            ctx.fillStyle = 'rgba(20, 20, 21, 0.82)';
+            ctx.fillText(fittedBytes, r.x0 + 5, r.y0 + 20);
+          } else {
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.38)';
+            ctx.fillText(fittedBytes, r.x0 + 6, r.y0 + 21);
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
+            ctx.fillText(fittedBytes, r.x0 + 5, r.y0 + 20);
+          }
         }
-        ctx.restore();
       }
     }
 
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.18)';
+    ctx.strokeStyle = isLight ? 'rgba(0, 0, 0, 0.28)' : 'rgba(255, 255, 255, 0.22)';
     ctx.lineWidth = 1;
     for (const b of branchBoxes) {
       ctx.strokeRect(b.x0 + 0.5, b.y0 + 0.5, b.w - 1, b.h - 1);
     }
-  }, [rects, branchBoxes, canvasSize, shadingMode, sizeMetric]);
+  }, [rects, branchBoxes, canvasSize, shadingMode, sizeMetric, theme]);
 
+  // Overlay Canvas Layer: theme-aware search dim & dual-stroke hover/selection borders
   const drawOverlay = useCallback(
     (hovered: RenderRect | null) => {
       const canvas = overlayCanvasRef.current;
@@ -389,10 +507,13 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
       ctx.scale(dpr, dpr);
       ctx.clearRect(0, 0, width, height);
 
+      const isLight = theme === 'light';
+      const accent = isLight ? '#2d6a4f' : '#74c69d';
+
       if (matchingRects) {
-        ctx.fillStyle = 'rgba(10, 10, 12, 0.78)';
+        ctx.fillStyle = isLight ? 'rgba(244, 244, 245, 0.78)' : 'rgba(10, 10, 12, 0.78)';
         ctx.fillRect(0, 0, width, height);
-        ctx.strokeStyle = '#fbbf24';
+        ctx.strokeStyle = isLight ? '#b45309' : '#fbbf24';
         ctx.lineWidth = 1.5;
         for (let i = 0; i < matchingRects.length; i++) {
           const r = matchingRects[i];
@@ -403,37 +524,34 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
         }
       }
 
+      const drawDualRect = (r: RenderRect, innerColor: string, outerW: number, innerW: number) => {
+        const w = Math.max(1, r.w - 1);
+        const h = Math.max(1, r.h - 1);
+        ctx.strokeStyle = '#0f0f10';
+        ctx.lineWidth = outerW;
+        ctx.strokeRect(r.x0 + 0.5, r.y0 + 0.5, w, h);
+        ctx.strokeStyle = innerColor;
+        ctx.lineWidth = innerW;
+        ctx.strokeRect(r.x0 + 0.5, r.y0 + 0.5, w, h);
+      };
+
       if (hovered) {
         if (hovered.drillTarget) {
           const branch = branchBoxes.find((b) => b.node === hovered.drillTarget);
           if (branch) {
-            ctx.strokeStyle = 'rgba(255, 255, 255, 0.45)';
+            ctx.strokeStyle = isLight ? 'rgba(15, 15, 16, 0.45)' : 'rgba(255, 255, 255, 0.45)';
             ctx.lineWidth = 1.5;
             ctx.strokeRect(branch.x0 + 0.5, branch.y0 + 0.5, branch.w - 1, branch.h - 1);
           }
         }
-        ctx.strokeStyle = '#ffffff';
-        ctx.lineWidth = 2;
-        ctx.strokeRect(
-          hovered.x0 + 0.5,
-          hovered.y0 + 0.5,
-          Math.max(1, hovered.w - 1),
-          Math.max(1, hovered.h - 1),
-        );
+        drawDualRect(hovered, '#ffffff', 3, 1.5);
       }
 
       if (selectedRect) {
-        ctx.strokeStyle = '#74c69d';
-        ctx.lineWidth = 2.5;
-        ctx.strokeRect(
-          selectedRect.x0 + 0.5,
-          selectedRect.y0 + 0.5,
-          Math.max(1, selectedRect.w - 1),
-          Math.max(1, selectedRect.h - 1),
-        );
+        drawDualRect(selectedRect, accent, 3.5, 2);
       }
     },
-    [matchingRects, selectedRect, branchBoxes, canvasSize],
+    [matchingRects, selectedRect, branchBoxes, canvasSize, theme],
   );
 
   useEffect(() => {
@@ -459,7 +577,7 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
         if (ttExtraLabel1Ref.current) ttExtraLabel1Ref.current.textContent = 'Contents';
         if (ttExtraVal1Ref.current) {
           ttExtraVal1Ref.current.className = '';
-          ttExtraVal1Ref.current.textContent = 'Grouped: too small to draw at this zoom';
+          ttExtraVal1Ref.current.textContent = 'Grouped small items';
         }
         if (ttExtraRow2Ref.current) ttExtraRow2Ref.current.style.display = 'none';
         if (ttExtraRow3Ref.current) ttExtraRow3Ref.current.style.display = 'none';
@@ -483,7 +601,9 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
         if (ttExtraRow3Ref.current) {
           ttExtraRow3Ref.current.style.display = '';
           if (ttExtraVal3Ref.current) {
-            ttExtraVal3Ref.current.textContent = new Date(hit.node.mtime * 1000).toLocaleString();
+            ttExtraVal3Ref.current.textContent = hit.node.mtime
+              ? new Date(hit.node.mtime * 1000).toLocaleString()
+              : '—';
           }
         }
       }
@@ -541,28 +661,12 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
     }
   };
 
-  const zoomToNode = useCallback(
-    (target: FileNode | null) => {
-      if (!target) return;
-      if (target.is_dir && target.truncated && onExpandTruncated) {
-        onExpandTruncated(target.path);
-      }
-      setZoomPath(target.path);
-      hoveredRef.current = null;
-      if (tooltipRef.current) {
-        tooltipRef.current.style.opacity = '0';
-      }
-      setSelectedRect(null);
-    },
-    [onExpandTruncated],
-  );
-
   const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const hit = hitTestClientPoint(e.clientX, e.clientY);
     if (!hit) return;
     const nextTarget = e.shiftKey ? hit.parentDir : hit.drillTarget;
     if (nextTarget && nextTarget !== currentZoomNode) {
-      zoomToNode(nextTarget);
+      zoomTo(nextTarget);
     }
   };
 
@@ -588,34 +692,6 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
     [onCopyPath],
   );
 
-  // Path-guided descent: O(depth x siblings)
-  const breadcrumbs = useMemo(() => {
-    if (!rootNode || !currentZoomNode) return [];
-    const chain: FileNode[] = [rootNode];
-    const target = currentZoomNode.path;
-    let cur = rootNode;
-    while (cur !== currentZoomNode && cur.children) {
-      const next = cur.children.find(
-        (c) =>
-          c.is_dir &&
-          (c === currentZoomNode ||
-            target === c.path ||
-            target.startsWith(`${c.path}/`) ||
-            target.startsWith(`${c.path}\\`)),
-      );
-      if (!next) break;
-      chain.push(next);
-      cur = next;
-    }
-    return chain;
-  }, [rootNode, currentZoomNode]);
-
-  const navigateParent = useCallback(() => {
-    if (breadcrumbs.length >= 2) {
-      zoomToNode(breadcrumbs[breadcrumbs.length - 2]);
-    }
-  }, [breadcrumbs, zoomToNode]);
-
   const openMenuForNode = useCallback(
     (node: FileNode, parentDir: FileNode | null, x: number, y: number) => {
       if (tooltipRef.current) tooltipRef.current.style.opacity = '0';
@@ -629,16 +705,16 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
           label: node.is_dir ? 'Zoom In' : 'Zoom to Folder',
           icon: <Folder size={14} strokeWidth={1.5} />,
           shortcut: node.is_dir ? '⏎' : undefined,
-          onSelect: () => zoomToNode(zoomTarget),
+          onSelect: () => zoomTo(zoomTarget),
         });
       }
-      if (breadcrumbs.length >= 2 && node === currentZoomNode) {
+      if (canUp && node === currentZoomNode) {
         items.push({
           id: 'zoom-out',
           label: 'Zoom Out',
           icon: <ArrowUp size={14} strokeWidth={1.5} />,
           shortcut: '⌫',
-          onSelect: navigateParent,
+          onSelect: goUp,
         });
       }
       if (onOpenInSunburst) {
@@ -652,13 +728,31 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
           });
         }
       }
+      if (!node.is_dir && product?.can_quick_look && onQuickLook) {
+        items.push({
+          id: 'quick-look',
+          label: 'Quick Look',
+          icon: <Eye size={14} strokeWidth={1.5} />,
+          shortcut: 'Space',
+          separatorBefore: items.length > 0,
+          onSelect: () => onQuickLook(node.path),
+        });
+      }
       if (product?.can_reveal_in_os) {
         items.push({
           id: 'reveal',
           label: product.reveal_label,
           icon: <ExternalLink size={14} strokeWidth={1.5} />,
-          separatorBefore: items.length > 0,
+          separatorBefore: items.length > 0 && !(!node.is_dir && product?.can_quick_look && onQuickLook),
           onSelect: () => doReveal(node.path),
+        });
+      }
+      if (product?.can_open_terminal && onOpenInTerminal) {
+        items.push({
+          id: 'open-terminal',
+          label: 'Open in Terminal',
+          icon: <Terminal size={14} strokeWidth={1.5} />,
+          onSelect: () => onOpenInTerminal(node.path),
         });
       }
       items.push({
@@ -666,7 +760,7 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
         label: 'Copy Path',
         icon: <Copy size={14} strokeWidth={1.5} />,
         shortcut: `${mod}C`,
-        separatorBefore: !product?.can_reveal_in_os && items.length > 0,
+        separatorBefore: !product?.can_reveal_in_os && !product?.can_open_terminal && items.length > 0,
         onSelect: () => doCopy(node.path),
       });
       if (onToggleCollect && node !== rootNode) {
@@ -674,7 +768,7 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
         items.push({
           id: 'collect',
           label: isCollected ? 'Unstage from Collector' : 'Stage in Collector',
-          icon: isCollected ? <Check size={14} strokeWidth={1.75} /> : <Plus size={14} strokeWidth={1.75} />,
+          icon: isCollected ? <Check size={14} strokeWidth={1.5} /> : <Plus size={14} strokeWidth={1.5} />,
           separatorBefore: true,
           onSelect: () =>
             onToggleCollect({
@@ -700,19 +794,23 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
       setContextMenu({ x, y, title: node.name, items });
     },
     [
-      breadcrumbs.length,
+      canUp,
       collectedPaths,
       currentZoomNode,
       doCopy,
       doReveal,
-      navigateParent,
+      goUp,
       onFindDuplicates,
       onOpenInSunburst,
+      onOpenInTerminal,
+      onQuickLook,
       onToggleCollect,
+      product?.can_open_terminal,
+      product?.can_quick_look,
       product?.can_reveal_in_os,
       product?.reveal_label,
       rootNode,
-      zoomToNode,
+      zoomTo,
     ],
   );
 
@@ -732,7 +830,6 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
       return;
     }
 
-    // Fallback: right-click on folder header or background targets the deepest containing branch box.
     const canvas = overlayCanvasRef.current;
     if (canvas) {
       const bounds = canvas.getBoundingClientRect();
@@ -775,11 +872,24 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
         }
         return;
       }
+      if (e.key === ' ' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        if (
+          selectedRect &&
+          !selectedRect.node.is_aggregate &&
+          !selectedRect.node.is_dir &&
+          product?.can_quick_look &&
+          onQuickLook
+        ) {
+          e.preventDefault();
+          onQuickLook(selectedRect.node.path);
+        }
+        return;
+      }
       if (e.key === 'Enter' && selectedRect && !selectedRect.node.is_aggregate) {
         const nextTarget = selectedRect.node.is_dir ? selectedRect.node : selectedRect.parentDir;
         if (nextTarget && nextTarget !== currentZoomNode) {
           e.preventDefault();
-          zoomToNode(nextTarget);
+          zoomTo(nextTarget);
         }
         return;
       }
@@ -796,26 +906,40 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
         }
         return;
       }
-      if (e.key === 'Backspace' || (e.altKey && e.key === 'ArrowUp')) {
-        e.preventDefault();
-        navigateParent();
-      } else if (e.key === 'Escape') {
-        setSelectedRect(null);
-        setSearchQuery('');
+      if (e.key === 'Escape') {
+        if (searchQuery) {
+          e.preventDefault();
+          setSearchQuery('');
+        } else if (selectedRect) {
+          e.preventDefault();
+          setSelectedRect(null);
+        } else if (canUp) {
+          e.preventDefault();
+          goUp();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [contextMenu, currentZoomNode, doCopy, navigateParent, openMenuForNode, selectedRect, zoomToNode]);
+  }, [
+    canUp,
+    contextMenu,
+    currentZoomNode,
+    doCopy,
+    goUp,
+    onQuickLook,
+    openMenuForNode,
+    product?.can_quick_look,
+    searchQuery,
+    selectedRect,
+    zoomTo,
+  ]);
 
   if (!rootNode) {
     return (
       <div className="empty-state">
-        <Grid2x2 size={28} strokeWidth={1.5} />
+        <Grid2x2 size={24} strokeWidth={1.5} aria-hidden="true" />
         <div className="empty-state-title">No scan loaded</div>
-        <div className="empty-state-desc">
-          Select a volume or folder path in the toolbar and click Scan to generate a treemap.
-        </div>
       </div>
     );
   }
@@ -825,34 +949,69 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
   return (
     <div className="treemap-view-wrapper">
       <div className="treemap-bar">
-        <div className="breadcrumbs" aria-label="Folder breadcrumbs">
-          {breadcrumbs.map((crumb, idx) => (
-            <React.Fragment key={crumb.path}>
-              {idx > 0 && (
-                <span className="crumb-sep" aria-hidden="true">
-                  <ChevronRight size={14} strokeWidth={1.5} />
-                </span>
-              )}
-              <button
-                type="button"
-                className={`crumb-btn ${idx === breadcrumbs.length - 1 ? 'active' : ''}`}
-                onClick={() => idx < breadcrumbs.length - 1 && zoomToNode(crumb)}
-                title={crumb.path}
-              >
-                {crumb.name || crumb.path}
-              </button>
-            </React.Fragment>
-          ))}
-          {currentZoomNode && (
-            <span className="zoom-meta tabular">
-              · {formatBytes(nodeSizeForMetric(currentZoomNode, sizeMetric))} · {(currentZoomNode.files || 0).toLocaleString()} files
-            </span>
-          )}
-          {isHydratingCurrent && (
-            <span className="hydrating-pill" role="status">
-              Loading folder…
-            </span>
-          )}
+        <div className="treemap-nav-left">
+          <div className="nav-history-group" role="group" aria-label="Folder navigation">
+            <button
+              type="button"
+              className="nav-icon-btn"
+              disabled={!canBack}
+              onClick={back}
+              aria-label="Back"
+              title="Back"
+            >
+              <ArrowLeft size={14} strokeWidth={1.5} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="nav-icon-btn"
+              disabled={!canForward}
+              onClick={forward}
+              aria-label="Forward"
+              title="Forward"
+            >
+              <ArrowRight size={14} strokeWidth={1.5} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="nav-icon-btn"
+              disabled={!canUp}
+              onClick={goUp}
+              aria-label="Up one folder"
+              title="Up"
+            >
+              <ArrowUp size={14} strokeWidth={1.5} aria-hidden="true" />
+            </button>
+          </div>
+
+          <div ref={breadcrumbsRef} className="breadcrumbs" aria-label="Folder breadcrumbs">
+            {breadcrumbs.map((crumb, idx) => (
+              <React.Fragment key={crumb.path}>
+                {idx > 0 && (
+                  <span className="crumb-sep" aria-hidden="true">
+                    <ChevronRight size={12} strokeWidth={1.5} />
+                  </span>
+                )}
+                <button
+                  type="button"
+                  className={`crumb-btn ${idx === breadcrumbs.length - 1 ? 'active' : ''}`}
+                  onClick={() => idx < breadcrumbs.length - 1 && zoomTo(crumb)}
+                  title={crumb.path}
+                >
+                  {crumb.name || crumb.path}
+                </button>
+              </React.Fragment>
+            ))}
+            {currentZoomNode && (
+              <span className="zoom-meta tabular">
+                · {formatBytes(nodeSizeForMetric(currentZoomNode, sizeMetric))} · {(currentZoomNode.files || 0).toLocaleString()} files
+              </span>
+            )}
+            {isHydratingCurrent && (
+              <span className="hydrating-pill" role="status">
+                Loading…
+              </span>
+            )}
+          </div>
         </div>
 
         <div className="treemap-bar-actions">
@@ -866,10 +1025,10 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
             type="search"
             data-view-search
             className="dsm-input dsm-search-sm"
-            placeholder="Filter view"
+            placeholder="Filter"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            aria-label="Highlight matching files in treemap"
+            aria-label="Filter treemap"
           />
 
           {onSizeMetricChange && (
@@ -916,21 +1075,11 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
             onChange={(e) => onColorByChange(e.target.value as TreemapColorBy)}
             aria-label="Color treemap by"
           >
-            <option value="extension">By extension</option>
-            <option value="class">By file class</option>
-            <option value="folder">By branch</option>
-            <option value="depth">By depth</option>
+            <option value="extension">Extension</option>
+            <option value="class">File class</option>
+            <option value="folder">Branch</option>
+            <option value="depth">Depth</option>
           </select>
-
-          <button
-            type="button"
-            className="dsm-btn dsm-btn-sm"
-            disabled={breadcrumbs.length < 2}
-            onClick={navigateParent}
-          >
-            <ArrowUp size={14} strokeWidth={1.5} />
-            <span>Up</span>
-          </button>
         </div>
       </div>
 
@@ -957,11 +1106,11 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
             <strong ref={ttPathValRef} className="mono" />
           </div>
           <div className="tt-row">
-            <span>Logical size</span>
+            <span>Logical</span>
             <strong ref={ttSizeRef} className="tabular" />
           </div>
           <div className="tt-row">
-            <span>Allocated</span>
+            <span>On disk</span>
             <strong ref={ttAllocRef} className="tabular" />
           </div>
           <div className="tt-row">
@@ -1001,7 +1150,7 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
                   openMenuForNode(selectedRect.node, selectedRect.parentDir, rect.right - 220, rect.top - 200);
                 }}
               >
-                <MoreHorizontal size={16} strokeWidth={1.5} aria-hidden="true" />
+                <MoreHorizontal size={14} strokeWidth={1.5} aria-hidden="true" />
               </button>
             </div>
           </>
@@ -1019,13 +1168,13 @@ export const TreemapView: React.FC<TreemapViewProps> = ({
                   className="row-menu-btn"
                   aria-haspopup="menu"
                   aria-label={`Actions for ${currentZoomNode.name}`}
-                  title="Folder actions"
+                  title="Actions"
                   onClick={(e) => {
                     const rect = e.currentTarget.getBoundingClientRect();
                     openMenuForNode(currentZoomNode, null, rect.right - 220, rect.top - 200);
                   }}
                 >
-                  <MoreHorizontal size={16} strokeWidth={1.5} aria-hidden="true" />
+                  <MoreHorizontal size={14} strokeWidth={1.5} aria-hidden="true" />
                 </button>
               </div>
             )}

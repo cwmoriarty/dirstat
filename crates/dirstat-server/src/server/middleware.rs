@@ -80,7 +80,14 @@ pub(super) async fn csrf_middleware(req: Request<Body>, next: Next) -> Response 
 }
 
 pub(super) fn dev_cors_enabled() -> bool {
-    std::env::var("SYNDIRSTAT_DEV_CORS").ok().as_deref() == Some("1")
+    dev_cors_from_values(
+        std::env::var("DIRSTAT_DEV_CORS").ok().as_deref(),
+        std::env::var("SYNDIRSTAT_DEV_CORS").ok().as_deref(),
+    )
+}
+
+pub(super) fn dev_cors_from_values(dirstat_val: Option<&str>, legacy_val: Option<&str>) -> bool {
+    dirstat_val.filter(|v| !v.is_empty()).or(legacy_val) == Some("1")
 }
 
 #[allow(dead_code)]
@@ -357,6 +364,7 @@ pub(super) async fn gzip_middleware(req: Request<Body>, next: Next) -> Response 
         .headers
         .append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
 
+    const GZIP_FLUSH_THRESHOLD: usize = 64 * 1024;
     let encoder = GzEncoder::new(Vec::new(), Compression::fast());
     let compressed_stream = stream::unfold(
         (body, Some(encoder), false),
@@ -374,11 +382,8 @@ pub(super) async fn gzip_middleware(req: Request<Body>, next: Next) -> Response 
                             if let Err(err) = enc.write_all(data) {
                                 return Some((Err(err), (body, enc_opt, true)));
                             }
-                            if let Err(err) = enc.flush() {
-                                return Some((Err(err), (body, enc_opt, true)));
-                            }
-                            let chunk = std::mem::take(enc.get_mut());
-                            if !chunk.is_empty() {
+                            if enc.get_ref().len() >= GZIP_FLUSH_THRESHOLD {
+                                let chunk = std::mem::take(enc.get_mut());
                                 return Some((Ok(Bytes::from(chunk)), (body, enc_opt, false)));
                             }
                         }

@@ -123,7 +123,7 @@ impl<'a> IoScheduler<'a> {
                     .clamp(4, 8);
                 rayon::ThreadPoolBuilder::new()
                     .num_threads(threads)
-                    .thread_name(|idx| format!("syndirstat-ssd-{idx}"))
+                    .thread_name(|idx| format!("dirstat-ssd-{idx}"))
                     .start_handler(|_| LoadGovernor::apply_worker_priority())
                     .build()
                     .ok()

@@ -1,0 +1,15 @@
+.git/
+.github/
+target/
+web/node_modules/
+build/macos/
+build/linux/
+build/windows/
+build/ffmpeg-cache/
+build/work_*/
+packages/
+*.dmg
+*.spk
+*.deb
+*.tar.gz
+*.zip

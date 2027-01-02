@@ -53,6 +53,7 @@ impl Default for ServerConfig {
 
 pub struct BoundServer {
     pub addr: SocketAddr,
+    pub initial_theme: String,
     pub shutdown_tx: oneshot::Sender<()>,
     pub handle: JoinHandle<Result<(), String>>,
 }
@@ -70,9 +71,24 @@ pub fn generate_launch_token() -> Result<String, String> {
 }
 
 /// Clears any stored web access password and rotates the session signing secret.
+/// Checks `dirstat.db` and `syndirstat.db` so desktop and NAS installs both reset cleanly.
 pub fn reset_password(data_dir: &Path) -> Result<(), String> {
+    let modern = data_dir.join("dirstat.db");
+    let legacy = data_dir.join("syndirstat.db");
+    let product = if modern.exists() && !legacy.exists() {
+        ProductKind::FinderStat
+    } else if legacy.exists() {
+        ProductKind::SynDirStat
+    } else {
+        ProductKind::FinderStat
+    };
+    reset_password_for_product(data_dir, product)
+}
+
+/// Clears any stored web access password for the database associated with `product`.
+pub fn reset_password_for_product(data_dir: &Path, product: ProductKind) -> Result<(), String> {
     let db = Arc::new(
-        Database::new(data_dir)
+        Database::open_for_product(data_dir, product)
             .map_err(|e| format!("failed to open database at {}: {e}", data_dir.display()))?,
     );
     let auth = AuthManager::new(Some(db));
@@ -107,12 +123,27 @@ pub async fn shutdown_signal() {
 
 /// Starts the shared `dirstat-server` Axum HTTP + SSE + Media server bound to `cfg.host:cfg.port`.
 pub async fn start_server(cfg: ServerConfig) -> Result<BoundServer, String> {
-    let db = Arc::new(Database::new(&cfg.data_dir).map_err(|e| {
-        format!(
-            "failed to initialize database at {}: {e}",
-            cfg.data_dir.display()
-        )
-    })?);
+    let db = Arc::new(
+        Database::open_for_product(&cfg.data_dir, cfg.product).map_err(|e| {
+            format!(
+                "failed to initialize database at {}: {e}",
+                cfg.data_dir.display()
+            )
+        })?,
+    );
+    let initial_theme = {
+        let db_theme = Arc::clone(&db);
+        tokio::task::spawn_blocking(move || {
+            db_theme
+                .get_settings()
+                .ok()
+                .map(|s| s.theme)
+                .filter(|t| t == "light" || t == "dark")
+                .unwrap_or_else(|| "dark".to_string())
+        })
+        .await
+        .unwrap_or_else(|_| "dark".to_string())
+    };
     let scanner = Arc::new(Scanner::new(Arc::new(RealPlatform)));
 
     // Bind BEFORE spawning watchers/schedulers so port errors fail fast and we know the bound port
@@ -205,6 +236,7 @@ pub async fn start_server(cfg: ServerConfig) -> Result<BoundServer, String> {
 
     Ok(BoundServer {
         addr: local_addr,
+        initial_theme,
         shutdown_tx,
         handle,
     })

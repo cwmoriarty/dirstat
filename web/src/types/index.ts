@@ -83,6 +83,8 @@ export interface ProductProfile {
   trash_label: string;
   reveal_label: string;
   can_reveal_in_os: boolean;
+  can_quick_look?: boolean;
+  can_open_terminal?: boolean;
   supports_desktop_window: boolean;
   supports_video_dedupe: boolean;
   supports_reflink: boolean;
@@ -106,9 +108,11 @@ export interface CollectedItem {
 
 export interface CollectorItemResult {
   path: string;
+  bytes?: number;
+  freed_bytes: number;
   succeeded: boolean;
   skipped: boolean;
-  freed_bytes: number;
+  status?: string;
   dest_path?: string | null;
   error?: string | null;
 }
@@ -128,6 +132,7 @@ export interface BloatEntry {
   allocated_bytes: number;
   file_count: number;
   paths: string[];
+  reclaim_safety?: 'safe' | 'inspect_only';
 }
 
 export interface BloatReport {
@@ -216,18 +221,38 @@ export interface SnapshotSummary {
   top_children?: ShareSize[];
 }
 
+export type ScanPhase = 'idle' | 'scanning' | 'merging' | 'saving';
+
+export interface LiveProgressEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  bytes: number;
+  allocated: number;
+  files: number;
+  active_workers: number;
+  children?: LiveProgressEntry[];
+}
+
 export interface ScanProgress {
   active: boolean;
+  phase?: ScanPhase;
+  root_path?: string;
   current_path: string;
   scanned_files: number;
   scanned_dirs: number;
   scanned_bytes: number;
+  scanned_allocated?: number;
   elapsed_seconds: number;
   scan_rate: number;
   error?: string;
   has_result: boolean;
   snapshot_id?: string;
   estimated_bytes?: number;
+  estimated_allocated?: number;
+  estimate_source?: 'previous_scan' | 'volume_used' | 'parent_snapshot' | null;
+  volume_used_bytes?: number;
+  live_entries?: LiveProgressEntry[];
 }
 
 export interface ChangedFile {

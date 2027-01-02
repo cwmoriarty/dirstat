@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { ArrowRight, CalendarClock, History, Play, Plus, Trash2 } from 'lucide-react';
+import { ArrowRight, History, Play, Plus, Trash2 } from 'lucide-react';
 import { SnapshotSummary, ComparisonResult, ScanSchedule, DedupeMode, ProductProfile } from '../types';
 import {
   fetchHistory,
@@ -29,6 +29,8 @@ const DEDUPE_MODE_LABELS: Record<DedupeMode, string> = {
   video: 'Videos',
 };
 
+const SHARE_COLORS = ['var(--accent)', '#4eb5c9', '#d9a441', '#8f7ae6', '#d46b48', '#e85d99'];
+
 export const HistoryView: React.FC<HistoryViewProps> = ({
   product,
   onLoadSnapshot,
@@ -50,7 +52,6 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
   const chartWrapRef = useRef<HTMLDivElement | null>(null);
   const [chartWidth, setChartWidth] = useState<number>(800);
 
-  // New schedule form state
   const [schedPath, setSchedPath] = useState(defaultPath || '');
   const [schedFreq, setSchedFreq] = useState<'hourly' | 'daily' | 'weekly'>('daily');
   const [schedTime, setSchedTime] = useState('03:00');
@@ -177,7 +178,6 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
     }
   };
 
-  // Collect all root paths that have >= 2 snapshots so one-off subfolder scans never hide drive history
   const trendRoots = useMemo(() => {
     const counts = new Map<string, number>();
     const order: string[] = [];
@@ -197,7 +197,6 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
     return trendRoots[0] || '';
   }, [selectedTrendRoot, trendRoots]);
 
-  // Build chronological trend series for the selected root path
   const trendData = useMemo(() => {
     if (!effectiveTrendRoot) return { rootPath: '', points: [] as SnapshotSummary[] };
     const pts = snapshots
@@ -211,7 +210,6 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
     setHoveredIdx(null);
   }, [effectiveTrendRoot]);
 
-  // Measure trend chart container width so SVG coordinates match CSS pixels 1:1 (no text stretching)
   useEffect(() => {
     const el = chartWrapRef.current;
     if (!el) return;
@@ -236,7 +234,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
   const createdFiles = comparison?.created_files || [];
   const deletedFiles = comparison?.deleted_files || [];
   const modifiedFiles = comparison?.modified_files || [];
-  // Exact totals come from the server; lists are capped to the largest changes.
+
   const counts = {
     growing: comparison?.growing_count ?? growingDirs.length,
     shrinking: comparison?.shrinking_count ?? shrinkingDirs.length,
@@ -245,18 +243,21 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
     modified: comparison?.modified_count ?? modifiedFiles.length,
   };
   const activeList =
-    diffTab === 'growing' ? growingDirs : diffTab === 'shrinking' ? shrinkingDirs
-      : diffTab === 'created' ? createdFiles : diffTab === 'deleted' ? deletedFiles : modifiedFiles;
+    diffTab === 'growing'
+      ? growingDirs
+      : diffTab === 'shrinking'
+        ? shrinkingDirs
+        : diffTab === 'created'
+          ? createdFiles
+          : diffTab === 'deleted'
+            ? deletedFiles
+            : modifiedFiles;
   const activeCount = counts[diffTab];
-
-  // SVG Trend Chart Geometry (Total volume or per-folder growth breakdown)
-  const SHARE_COLORS = ['var(--accent)', '#4eb5c9', '#d9a441', '#8f7ae6', '#d46b48', '#e85d99'];
 
   const renderTrendChart = () => {
     const pts = trendData.points;
     if (pts.length < 2) return null;
 
-    // Collect top 6 direct child folders across the trend window (by latest/max size).
     const folderMax = new Map<string, number>();
     for (const p of pts) {
       for (const ch of p.top_children || []) {
@@ -303,8 +304,12 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
     const xOf = (i: number) => padL + (i / (pts.length - 1)) * plotW;
     const yOf = (val: number) => padT + plotH - ((val - yMin) / (yMax - yMin)) * plotH;
 
-    const logicalLine = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${xOf(i).toFixed(1)},${yOf(p.total_bytes).toFixed(1)}`).join(' ');
-    const allocLine = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${xOf(i).toFixed(1)},${yOf(p.total_allocated).toFixed(1)}`).join(' ');
+    const logicalLine = pts
+      .map((p, i) => `${i === 0 ? 'M' : 'L'}${xOf(i).toFixed(1)},${yOf(p.total_bytes).toFixed(1)}`)
+      .join(' ');
+    const allocLine = pts
+      .map((p, i) => `${i === 0 ? 'M' : 'L'}${xOf(i).toFixed(1)},${yOf(p.total_allocated).toFixed(1)}`)
+      .join(' ');
     const areaPath = `${logicalLine} L${xOf(pts.length - 1).toFixed(1)},${(padT + plotH).toFixed(1)} L${xOf(0).toFixed(1)},${(padT + plotH).toFixed(1)} Z`;
 
     const gridTicks = [0, 0.5, 1].map((t) => ({
@@ -320,7 +325,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
     return (
       <div className="panel-box">
         <div className="panel-head-row">
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
             <h3 style={{ margin: 0 }}>Storage trend</h3>
             {trendRoots.length > 1 ? (
               <select
@@ -432,17 +437,22 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
               })
             )}
 
-            {pts.map((p, i) => (
-              <rect
-                key={`hit-${p.id}`}
-                x={xOf(i) - plotW / (pts.length * 2)}
-                y={padT}
-                width={plotW / pts.length}
-                height={plotH}
-                fill="transparent"
-                onMouseEnter={() => setHoveredIdx(i)}
-              />
-            ))}
+            {/* Non-overlapping Voronoi hit regions bounded strictly within [padL, padL + plotW] */}
+            {pts.map((p, i) => {
+              const leftEdge = i === 0 ? padL : (xOf(i - 1) + xOf(i)) / 2;
+              const rightEdge = i === pts.length - 1 ? padL + plotW : (xOf(i) + xOf(i + 1)) / 2;
+              return (
+                <rect
+                  key={`hit-${p.id}`}
+                  x={leftEdge}
+                  y={padT}
+                  width={Math.max(1, rightEdge - leftEdge)}
+                  height={plotH}
+                  fill="transparent"
+                  onMouseEnter={() => setHoveredIdx(i)}
+                />
+              );
+            })}
 
             <text x={padL} y={H - 6} fill="var(--text-muted)" fontSize="11" fontFamily="var(--font-mono)">
               {new Date(pts[0].created_at).toLocaleDateString()}
@@ -457,17 +467,17 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
               <>
                 <div className="trend-legend-keys">
                   <span className="trend-key">
-                    <span className="trend-swatch" /> Logical size
+                    <span className="trend-swatch" /> Logical
                   </span>
                   <span className="trend-key">
-                    <span className="trend-swatch trend-swatch-dashed" /> Physical allocated
+                    <span className="trend-swatch trend-swatch-dashed" /> On disk
                   </span>
                 </div>
                 <div className="tabular mono">
-                  {new Date(activePt.created_at).toLocaleString()} · {formatBytes(activePt.total_bytes)}
-                  {' '}
+                  {new Date(activePt.created_at).toLocaleString()} · {formatBytes(activePt.total_bytes)}{' '}
                   <span className={netChange > 0 ? 'text-danger' : netChange < 0 ? 'text-positive' : 'text-muted'}>
-                    ({netChange >= 0 ? '+' : ''}{formatBytes(netChange)} vs earliest)
+                    ({netChange >= 0 ? '+' : ''}
+                    {formatBytes(netChange)} vs earliest)
                   </span>
                 </div>
               </>
@@ -502,23 +512,23 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
 
   return (
     <div className="history-container">
+      {error && (
+        <div className="error-banner" style={{ marginTop: 0 }} role="alert">
+          {error}
+        </div>
+      )}
+
       {renderTrendChart()}
 
       {product.daemon_features && (
         <div className="panel-box">
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '12px' }}>
-            <CalendarClock size={16} strokeWidth={1.5} className="text-secondary" />
-            <h3 style={{ margin: 0 }}>Scheduled scans</h3>
-          </div>
-          <p className="text-secondary" style={{ marginBottom: '12px' }}>
-            Automate snapshots to build storage history.
-          </p>
+          <h3>Schedules</h3>
 
           <form className="schedule-form" onSubmit={handleAddSchedule}>
             <input
               type="text"
               className="dsm-input mono"
-              style={{ flex: 1, minWidth: '220px' }}
+              style={{ flex: 1, minWidth: '200px' }}
               placeholder={
                 product.platform === 'macos'
                   ? '/Users'
@@ -530,7 +540,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
               }
               value={schedPath}
               onChange={(e) => setSchedPath(e.target.value)}
-              aria-label="Schedule target directory"
+              aria-label="Schedule path"
             />
             <select
               className="dsm-select"
@@ -550,7 +560,9 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                 aria-label="Day of week"
               >
                 {WEEKDAYS.map((day, idx) => (
-                  <option key={day} value={idx}>{day}</option>
+                  <option key={day} value={idx}>
+                    {day}
+                  </option>
                 ))}
               </select>
             )}
@@ -562,7 +574,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
               aria-label="Run time"
             />
             <label className="keep-rule-field">
-              <span className="tb-label">Post-scan dedupe</span>
+              <span className="tb-label">Dedupe</span>
               <select
                 className="dsm-select"
                 value={schedDedupeMode}
@@ -575,283 +587,287 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                 {product.supports_video_dedupe && <option value="video">Videos</option>}
               </select>
             </label>
-          {schedDedupeMode !== '' && (
-            <label className="keep-rule-field">
-              <span className="tb-label">Alert above (GB)</span>
-              <input
-                type="number"
-                className="dsm-input tabular"
-                style={{ width: '88px' }}
-                min={0}
-                step="any"
-                placeholder="0"
-                value={schedAlertGbInput}
-                onChange={(e) => setSchedAlertGbInput(e.target.value)}
-                onBlur={() => {
-                  const trimmed = schedAlertGbInput.trim();
-                  if (trimmed === '') {
-                    setSchedAlertGbInput('0');
-                    return;
-                  }
-                  const n = Number(trimmed);
-                  setSchedAlertGbInput(Number.isFinite(n) && n >= 0 ? String(n) : '0');
-                }}
-                aria-label="Dedupe alert threshold in GB"
-              />
-            </label>
-          )}
-          <button type="submit" className="dsm-btn dsm-btn-primary" disabled={schedBusy || !schedPath.trim()}>
-            <Plus size={14} strokeWidth={1.75} />
-            <span>Add schedule</span>
-          </button>
-        </form>
+            {schedDedupeMode !== '' && (
+              <label className="keep-rule-field">
+                <span className="tb-label">Alert GB</span>
+                <input
+                  type="number"
+                  className="dsm-input tabular"
+                  style={{ width: '80px' }}
+                  min={0}
+                  step="any"
+                  placeholder="0"
+                  value={schedAlertGbInput}
+                  onChange={(e) => setSchedAlertGbInput(e.target.value)}
+                  onBlur={() => {
+                    const trimmed = schedAlertGbInput.trim();
+                    if (trimmed === '') {
+                      setSchedAlertGbInput('0');
+                      return;
+                    }
+                    const n = Number(trimmed);
+                    setSchedAlertGbInput(Number.isFinite(n) && n >= 0 ? String(n) : '0');
+                  }}
+                  aria-label="Dedupe alert threshold in GB"
+                />
+              </label>
+            )}
+            <button type="submit" className="dsm-btn dsm-btn-primary" disabled={schedBusy || !schedPath.trim()}>
+              <Plus size={14} strokeWidth={1.5} aria-hidden="true" />
+              <span>Add</span>
+            </button>
+          </form>
 
-        {schedules.length > 0 && (
-          <div className="table-scroll-wrapper">
-            <table className="dsm-table">
-              <thead>
-                <tr>
-                  <th scope="col">Path</th>
-                  <th scope="col" style={{ width: '160px' }}>Cadence</th>
-                  <th scope="col" style={{ width: '150px' }}>Next run</th>
-                  <th scope="col" style={{ width: '130px' }}>Status</th>
-                  <th scope="col" style={{ width: '190px' }}>Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {schedules.map((s) => (
-                  <tr key={s.id}>
-                    <td className="schedule-path-cell">
-                      <div className="mono">{s.path}</div>
-                      {(s.auto_dedupe_mode ||
-                        s.last_dedupe_reclaimable_bytes != null ||
-                        Boolean(s.last_dedupe_note)) && (
-                        <div className="schedule-dedupe-meta">
-                          {s.auto_dedupe_mode && (
-                            <span className="dsm-badge">
-                              Dedupe: {DEDUPE_MODE_LABELS[s.auto_dedupe_mode] ?? s.auto_dedupe_mode}
-                              {s.dedupe_alert_gb && s.dedupe_alert_gb > 0
-                                ? ` · Alert ≥ ${s.dedupe_alert_gb} GB`
-                                : ''}
-                            </span>
-                          )}
-                          {s.last_dedupe_reclaimable_bytes != null && (
-                            <span
-                              className="dsm-badge dsm-badge-accent tabular"
-                              title={
-                                s.last_dedupe_at
-                                  ? `Last dedupe: ${new Date(s.last_dedupe_at).toLocaleString()}`
-                                  : undefined
-                              }
-                            >
-                              {`${formatBytes(s.last_dedupe_reclaimable_bytes)} reclaimable · ${s.last_dedupe_groups ?? 0} groups`}
-                            </span>
-                          )}
-                          {s.last_dedupe_note && (
-                            <span className="dsm-badge dsm-badge-warn" title={s.last_dedupe_note}>
-                              {s.last_dedupe_note}
-                            </span>
-                          )}
-                        </div>
-                      )}
-                    </td>
-                    <td className="tabular">
-                      {s.frequency === 'hourly'
-                        ? `Hourly at :${String(s.minute).padStart(2, '0')}`
-                        : s.frequency === 'weekly'
-                          ? `${WEEKDAYS[s.weekday]?.slice(0, 3)} ${String(s.hour).padStart(2, '0')}:${String(s.minute).padStart(2, '0')}`
-                          : `Daily ${String(s.hour).padStart(2, '0')}:${String(s.minute).padStart(2, '0')}`}
-                    </td>
-                    <td className="tabular text-muted">
-                      {s.enabled && s.next_run_at ? new Date(s.next_run_at).toLocaleString() : 'Paused'}
-                    </td>
-                    <td>
-                      <span className="status-badge" title={s.last_error || ''}>
-                        <span className={`status-dot ${s.last_status || ''}`} />
-                        {s.last_status || 'Pending'}
-                      </span>
-                    </td>
-                    <td>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={s.enabled}
-                          aria-label={`Toggle schedule for ${s.path}`}
-                          className="toggle-switch"
-                          onClick={() => handleToggleSchedule(s)}
-                        >
-                          <span className="toggle-thumb" />
-                        </button>
-                        <button
-                          type="button"
-                          className="dsm-btn dsm-btn-sm"
-                          onClick={() => handleRunSchedule(s.id)}
-                          aria-label={`Run schedule for ${s.path} now`}
-                          title="Run schedule now"
-                        >
-                          <Play size={12} strokeWidth={1.75} aria-hidden="true" />
-                        </button>
-                        <button
-                          type="button"
-                          className="dsm-btn dsm-btn-sm"
-                          onClick={() => handleDeleteSchedule(s.id)}
-                          aria-label={`Delete schedule for ${s.path}`}
-                          title="Delete schedule"
-                        >
-                          <Trash2 size={12} strokeWidth={1.5} aria-hidden="true" />
-                        </button>
-                      </div>
-                    </td>
+          {schedules.length > 0 && (
+            <div className="table-scroll-wrapper">
+              <table className="dsm-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Path</th>
+                    <th scope="col" style={{ width: '150px' }}>Cadence</th>
+                    <th scope="col" style={{ width: '150px' }}>Next run</th>
+                    <th scope="col" style={{ width: '120px' }}>Status</th>
+                    <th scope="col" style={{ width: '160px' }}>Actions</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
+                </thead>
+                <tbody>
+                  {schedules.map((s) => (
+                    <tr key={s.id}>
+                      <td className="schedule-path-cell">
+                        <div className="mono">{s.path}</div>
+                        {(s.auto_dedupe_mode ||
+                          s.last_dedupe_reclaimable_bytes != null ||
+                          Boolean(s.last_dedupe_note)) && (
+                          <div className="schedule-dedupe-meta">
+                            {s.auto_dedupe_mode && (
+                              <span className="dsm-badge">
+                                Dedupe: {DEDUPE_MODE_LABELS[s.auto_dedupe_mode] ?? s.auto_dedupe_mode}
+                                {s.dedupe_alert_gb && s.dedupe_alert_gb > 0
+                                  ? ` · ≥ ${s.dedupe_alert_gb} GB`
+                                  : ''}
+                              </span>
+                            )}
+                            {s.last_dedupe_reclaimable_bytes != null && (
+                              <span
+                                className="dsm-badge dsm-badge-accent tabular"
+                                title={
+                                  s.last_dedupe_at
+                                    ? new Date(s.last_dedupe_at).toLocaleString()
+                                    : undefined
+                                }
+                              >
+                                {`${formatBytes(s.last_dedupe_reclaimable_bytes)} · ${s.last_dedupe_groups ?? 0} groups`}
+                              </span>
+                            )}
+                            {s.last_dedupe_note && (
+                              <span className="dsm-badge dsm-badge-warn" title={s.last_dedupe_note}>
+                                {s.last_dedupe_note}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </td>
+                      <td className="tabular">
+                        {s.frequency === 'hourly'
+                          ? `Hourly :${String(s.minute).padStart(2, '0')}`
+                          : s.frequency === 'weekly'
+                            ? `${WEEKDAYS[s.weekday]?.slice(0, 3)} ${String(s.hour).padStart(2, '0')}:${String(s.minute).padStart(2, '0')}`
+                            : `Daily ${String(s.hour).padStart(2, '0')}:${String(s.minute).padStart(2, '0')}`}
+                      </td>
+                      <td className="tabular text-muted">
+                        {s.enabled && s.next_run_at ? new Date(s.next_run_at).toLocaleString() : 'Paused'}
+                      </td>
+                      <td>
+                        <span className="status-badge" title={s.last_error || ''}>
+                          <span className={`status-dot ${s.last_status || ''}`} />
+                          {s.last_status || 'Pending'}
+                        </span>
+                      </td>
+                      <td>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={s.enabled}
+                            aria-label={`Toggle schedule for ${s.path}`}
+                            className="toggle-switch"
+                            onClick={() => handleToggleSchedule(s)}
+                          >
+                            <span className="toggle-thumb" />
+                          </button>
+                          <button
+                            type="button"
+                            className="dsm-btn dsm-btn-sm"
+                            onClick={() => handleRunSchedule(s.id)}
+                            aria-label={`Run schedule for ${s.path}`}
+                            title="Run now"
+                          >
+                            <Play size={14} strokeWidth={1.5} aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            className="dsm-btn dsm-btn-sm"
+                            onClick={() => handleDeleteSchedule(s.id)}
+                            aria-label={`Delete schedule for ${s.path}`}
+                            title="Delete"
+                          >
+                            <Trash2 size={14} strokeWidth={1.5} aria-hidden="true" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
       )}
 
-      <div className="panel-box">
-        <h3>Compare snapshots</h3>
+      {snapshots.length >= 2 && (
+        <div className="panel-box">
+          <h3>Compare</h3>
 
-        <div className="compare-controls">
-          <div className="control-col">
-            <label htmlFor="base-snap-select">Base (older)</label>
-            <select
-              id="base-snap-select"
-              className="dsm-select"
-              value={baseId}
-              onChange={(e) => setBaseId(e.target.value)}
+          <div className="compare-controls">
+            <div className="control-col">
+              <label htmlFor="base-snap-select">Base</label>
+              <select
+                id="base-snap-select"
+                className="dsm-select"
+                value={baseId}
+                onChange={(e) => setBaseId(e.target.value)}
+              >
+                <option value="">Choose base</option>
+                {snapshots.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {new Date(s.created_at).toLocaleString()} · {s.root_path} ({formatBytes(s.total_bytes)})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="control-col">
+              <label htmlFor="target-snap-select">Target</label>
+              <select
+                id="target-snap-select"
+                className="dsm-select"
+                value={targetId}
+                onChange={(e) => setTargetId(e.target.value)}
+              >
+                <option value="">Choose target</option>
+                {snapshots.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {new Date(s.created_at).toLocaleString()} · {s.root_path} ({formatBytes(s.total_bytes)})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <button
+              type="button"
+              className="dsm-btn dsm-btn-primary"
+              disabled={!baseId || !targetId || baseId === targetId || loading}
+              onClick={handleCompare}
             >
-              <option value="">Choose baseline</option>
-              {snapshots.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {new Date(s.created_at).toLocaleString()} · {s.root_path} ({formatBytes(s.total_bytes)})
-                </option>
-              ))}
-            </select>
+              <span>{loading ? 'Comparing' : 'Compare'}</span>
+              <ArrowRight size={14} strokeWidth={1.5} aria-hidden="true" />
+            </button>
           </div>
 
-          <div className="control-col">
-            <label htmlFor="target-snap-select">Target (newer)</label>
-            <select
-              id="target-snap-select"
-              className="dsm-select"
-              value={targetId}
-              onChange={(e) => setTargetId(e.target.value)}
-            >
-              <option value="">Choose target</option>
-              {snapshots.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {new Date(s.created_at).toLocaleString()} · {s.root_path} ({formatBytes(s.total_bytes)})
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <button
-            type="button"
-            className="dsm-btn dsm-btn-primary"
-            disabled={!baseId || !targetId || baseId === targetId || loading}
-            onClick={handleCompare}
-          >
-            <span>{loading ? 'Comparing' : 'Compare'}</span>
-            <ArrowRight size={14} strokeWidth={1.5} />
-          </button>
+          {differentRoots && (
+            <div className="error-banner" style={{ background: 'var(--accent-subtle)', color: 'var(--accent)' }}>
+              Different roots ({baseSnap?.root_path} vs {targetSnap?.root_path})
+            </div>
+          )}
         </div>
-
-        {differentRoots && (
-          <div className="error-banner" style={{ background: 'var(--accent-subtle)', color: 'var(--accent)' }}>
-            Selected snapshots have different root paths ({baseSnap?.root_path} vs {targetSnap?.root_path}). Every unmatched file will appear as added or removed.
-          </div>
-        )}
-
-        {error && <div className="error-banner">{error}</div>}
-      </div>
+      )}
 
       {comparison && (
         <div className="panel-box">
-          <h3>Comparison results</h3>
+          <h3>Changes</h3>
           <div className="diff-stats-strip">
             <div className="diff-stat-item">
-              <span>Net byte delta</span>
+              <span>Byte delta</span>
               <strong className={comparison.net_bytes_diff > 0 ? 'text-danger' : 'text-positive'}>
                 {comparison.net_bytes_diff > 0 ? '+' : ''}
                 {formatBytes(comparison.net_bytes_diff)}
               </strong>
             </div>
             <div className="diff-stat-item">
-              <span>Net file delta</span>
+              <span>File delta</span>
               <strong>
-                {comparison.net_files_diff > 0 ? `+${comparison.net_files_diff.toLocaleString()}` : comparison.net_files_diff.toLocaleString()}
+                {comparison.net_files_diff > 0
+                  ? `+${comparison.net_files_diff.toLocaleString()}`
+                  : comparison.net_files_diff.toLocaleString()}
               </strong>
             </div>
             <div className="diff-stat-item">
-              <span>Created files</span>
+              <span>Created</span>
               <strong className="text-accent">{counts.created.toLocaleString()}</strong>
             </div>
             <div className="diff-stat-item">
-              <span>Deleted files</span>
+              <span>Deleted</span>
               <strong className="text-warn">{counts.deleted.toLocaleString()}</strong>
             </div>
             <div className="diff-stat-item">
-              <span>Modified files</span>
+              <span>Modified</span>
               <strong>{counts.modified.toLocaleString()}</strong>
             </div>
           </div>
 
-          <div className="sub-tabs" role="tablist">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={diffTab === 'growing'}
-              className={`tab-btn ${diffTab === 'growing' ? 'active' : ''}`}
-              onClick={() => setDiffTab('growing')}
-            >
-              Growing dirs ({counts.growing.toLocaleString()})
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={diffTab === 'shrinking'}
-              className={`tab-btn ${diffTab === 'shrinking' ? 'active' : ''}`}
-              onClick={() => setDiffTab('shrinking')}
-            >
-              Shrinking dirs ({counts.shrinking.toLocaleString()})
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={diffTab === 'created'}
-              className={`tab-btn ${diffTab === 'created' ? 'active' : ''}`}
-              onClick={() => setDiffTab('created')}
-            >
-              Created files ({counts.created.toLocaleString()})
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={diffTab === 'deleted'}
-              className={`tab-btn ${diffTab === 'deleted' ? 'active' : ''}`}
-              onClick={() => setDiffTab('deleted')}
-            >
-              Deleted files ({counts.deleted.toLocaleString()})
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={diffTab === 'modified'}
-              className={`tab-btn ${diffTab === 'modified' ? 'active' : ''}`}
-              onClick={() => setDiffTab('modified')}
-            >
-              Modified files ({counts.modified.toLocaleString()})
-            </button>
+          <div className="sub-tabs">
+            <div className="seg-control" role="tablist" aria-label="Change categories">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={diffTab === 'growing'}
+                className={`seg-btn ${diffTab === 'growing' ? 'active' : ''}`}
+                onClick={() => setDiffTab('growing')}
+              >
+                Growing ({counts.growing.toLocaleString()})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={diffTab === 'shrinking'}
+                className={`seg-btn ${diffTab === 'shrinking' ? 'active' : ''}`}
+                onClick={() => setDiffTab('shrinking')}
+              >
+                Shrinking ({counts.shrinking.toLocaleString()})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={diffTab === 'created'}
+                className={`seg-btn ${diffTab === 'created' ? 'active' : ''}`}
+                onClick={() => setDiffTab('created')}
+              >
+                Created ({counts.created.toLocaleString()})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={diffTab === 'deleted'}
+                className={`seg-btn ${diffTab === 'deleted' ? 'active' : ''}`}
+                onClick={() => setDiffTab('deleted')}
+              >
+                Deleted ({counts.deleted.toLocaleString()})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={diffTab === 'modified'}
+                className={`seg-btn ${diffTab === 'modified' ? 'active' : ''}`}
+                onClick={() => setDiffTab('modified')}
+              >
+                Modified ({counts.modified.toLocaleString()})
+              </button>
+            </div>
           </div>
 
           {activeCount > activeList.length && (
             <p className="text-muted" style={{ fontSize: '12px', marginBottom: '8px' }}>
-              Showing the {activeList.length.toLocaleString()} largest of {activeCount.toLocaleString()} changes
+              Top {activeList.length.toLocaleString()} of {activeCount.toLocaleString()}
             </p>
           )}
 
@@ -860,10 +876,10 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
               <table className="dsm-table">
                 <thead>
                   <tr>
-                    <th scope="col">Directory path</th>
-                    <th scope="col" style={{ width: '120px' }} className="num">Base size</th>
-                    <th scope="col" style={{ width: '120px' }} className="num">Target size</th>
-                    <th scope="col" style={{ width: '120px' }} className="num">Delta</th>
+                    <th scope="col">Folder</th>
+                    <th scope="col" style={{ width: '104px' }} className="num">Base</th>
+                    <th scope="col" style={{ width: '104px' }} className="num">Target</th>
+                    <th scope="col" style={{ width: '104px' }} className="num">Delta</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -880,7 +896,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                   ))}
                   {(diffTab === 'growing' ? growingDirs : shrinkingDirs).length === 0 && (
                     <tr>
-                      <td colSpan={4} className="text-muted">No directory size changes in this category.</td>
+                      <td colSpan={4} className="text-muted">No changes</td>
                     </tr>
                   )}
                 </tbody>
@@ -893,12 +909,12 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
               <table className="dsm-table">
                 <thead>
                   <tr>
-                    <th scope="col">File name</th>
+                    <th scope="col">File</th>
                     <th scope="col">Path</th>
-                    <th scope="col" style={{ width: '96px' }}>Type</th>
-                    <th scope="col" style={{ width: '112px' }} className="num">Old size</th>
-                    <th scope="col" style={{ width: '112px' }} className="num">New size</th>
-                    <th scope="col" style={{ width: '112px' }} className="num">Delta</th>
+                    <th scope="col" style={{ width: '88px' }}>Type</th>
+                    <th scope="col" style={{ width: '96px' }} className="num">Old</th>
+                    <th scope="col" style={{ width: '96px' }} className="num">New</th>
+                    <th scope="col" style={{ width: '96px' }} className="num">Delta</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -907,20 +923,19 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                     : diffTab === 'deleted'
                       ? deletedFiles
                       : modifiedFiles
-                  )
-                    .map((f) => (
-                      <tr key={f.path}>
-                        <td>{f.name}</td>
-                        <td className="mono text-muted">{f.path}</td>
-                        <td className="mono">{f.ext || '—'}</td>
-                        <td className="num tabular text-muted">{formatBytes(f.old_size)}</td>
-                        <td className="num tabular">{formatBytes(f.new_size)}</td>
-                        <td className={`num tabular ${f.size_diff > 0 ? 'text-danger' : f.size_diff < 0 ? 'text-positive' : 'text-muted'}`}>
-                          {f.size_diff > 0 ? '+' : ''}
-                          {formatBytes(f.size_diff)}
-                        </td>
-                      </tr>
-                    ))}
+                  ).map((f) => (
+                    <tr key={f.path}>
+                      <td>{f.name}</td>
+                      <td className="mono text-muted">{f.path}</td>
+                      <td className="mono">{f.ext || '—'}</td>
+                      <td className="num tabular text-muted">{formatBytes(f.old_size)}</td>
+                      <td className="num tabular">{formatBytes(f.new_size)}</td>
+                      <td className={`num tabular ${f.size_diff > 0 ? 'text-danger' : f.size_diff < 0 ? 'text-positive' : 'text-muted'}`}>
+                        {f.size_diff > 0 ? '+' : ''}
+                        {formatBytes(f.size_diff)}
+                      </td>
+                    </tr>
+                  ))}
                   {(diffTab === 'created'
                     ? createdFiles
                     : diffTab === 'deleted'
@@ -928,7 +943,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                       : modifiedFiles
                   ).length === 0 && (
                     <tr>
-                      <td colSpan={6} className="text-muted">No files in this category.</td>
+                      <td colSpan={6} className="text-muted">No files</td>
                     </tr>
                   )}
                 </tbody>
@@ -939,24 +954,24 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
       )}
 
       <div className="panel-box">
-        <h3>Saved snapshots</h3>
+        <h3>Snapshots</h3>
         {snapshots.length === 0 ? (
-          <div className="empty-state" style={{ minHeight: '140px' }}>
-            <History size={24} strokeWidth={1.5} />
-            <div className="empty-state-desc">No persisted snapshots yet. Run a scan to record history.</div>
+          <div className="empty-state" style={{ minHeight: '120px' }}>
+            <History size={24} strokeWidth={1.5} aria-hidden="true" />
+            <div className="empty-state-title">No snapshots</div>
           </div>
         ) : (
-          <div tabIndex={0} role="region" aria-label="Historical snapshots" className="table-scroll-wrapper">
+          <div tabIndex={0} role="region" aria-label="Saved snapshots" className="table-scroll-wrapper">
             <table className="dsm-table">
               <thead>
                 <tr>
                   <th scope="col">Captured</th>
-                  <th scope="col">Root path</th>
-                  <th scope="col" style={{ width: '104px' }} className="num">Logical</th>
-                  <th scope="col" style={{ width: '104px' }} className="num">Allocated</th>
-                  <th scope="col" style={{ width: '88px' }} className="num">Files</th>
-                  <th scope="col" style={{ width: '80px' }} className="num">Duration</th>
-                  <th scope="col" style={{ width: '180px' }}>Actions</th>
+                  <th scope="col">Root</th>
+                  <th scope="col" style={{ width: '96px' }} className="num">Logical</th>
+                  <th scope="col" style={{ width: '96px' }} className="num">On disk</th>
+                  <th scope="col" style={{ width: '80px' }} className="num">Files</th>
+                  <th scope="col" style={{ width: '76px' }} className="num">Time</th>
+                  <th scope="col" style={{ width: '164px' }}>Actions</th>
                 </tr>
               </thead>
               <tbody>
@@ -969,7 +984,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                     <td className="num tabular">{s.total_files.toLocaleString()}</td>
                     <td className="num tabular">{s.duration_secs.toFixed(1)}s</td>
                     <td>
-                      <div style={{ display: 'flex', gap: '6px' }}>
+                      <div style={{ display: 'flex', gap: '8px' }}>
                         <button
                           type="button"
                           className="dsm-btn dsm-btn-sm"
@@ -1001,7 +1016,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                             onClick={() => setConfirmDeleteId(s.id)}
                             aria-label={`Delete snapshot from ${new Date(s.created_at).toLocaleString()}`}
                           >
-                            <Trash2 size={13} strokeWidth={1.5} />
+                            <Trash2 size={14} strokeWidth={1.5} aria-hidden="true" />
                             <span>Delete</span>
                           </button>
                         )}

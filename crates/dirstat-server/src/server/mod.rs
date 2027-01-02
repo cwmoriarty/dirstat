@@ -84,10 +84,20 @@ pub struct AppState {
 }
 
 fn parse_env_scan_roots() -> Vec<PathBuf> {
-    let Some(raw) = std::env::var_os("SYNDIRSTAT_SCAN_ROOTS") else {
+    parse_scan_roots_from_values(
+        std::env::var_os("DIRSTAT_SCAN_ROOTS").as_deref(),
+        std::env::var_os("SYNDIRSTAT_SCAN_ROOTS").as_deref(),
+    )
+}
+
+pub(super) fn parse_scan_roots_from_values(
+    dirstat_val: Option<&std::ffi::OsStr>,
+    legacy_val: Option<&std::ffi::OsStr>,
+) -> Vec<PathBuf> {
+    let Some(raw) = dirstat_val.filter(|v| !v.is_empty()).or(legacy_val) else {
         return Vec::new();
     };
-    parse_scan_roots_os(&raw)
+    parse_scan_roots_os(raw)
 }
 
 fn parse_scan_roots_os(raw: &std::ffi::OsStr) -> Vec<PathBuf> {
@@ -351,6 +361,7 @@ impl AppState {
                             mode,
                             sched.dedupe_alert_gb,
                             allow_local_webhooks,
+                            product,
                         )
                         .await;
                         Ok(outcome)
@@ -404,6 +415,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/health", get(system::handle_health))
         .route("/api/product", get(system::handle_product))
         .route("/api/reveal", post(system::handle_reveal))
+        .route("/api/terminal", post(system::handle_open_terminal))
+        .route("/api/quicklook", post(system::handle_quick_look))
         .route("/api/browse", post(system::handle_browse))
         .route("/api/open-fda", post(system::handle_open_fda))
         .route("/api/tree", get(system::handle_tree_subtree))

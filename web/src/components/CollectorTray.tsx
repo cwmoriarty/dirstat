@@ -3,6 +3,7 @@ import { AlertTriangle, Trash2, X } from 'lucide-react';
 import type { CollectedItem, CollectorAction, CollectorOutcome, ProductProfile } from '../types';
 import { formatBytes, remediateCollector } from '../api/client';
 import { isCloudSyncPath } from '../utils/treeOps';
+import { formatCollectorItemStatus } from '../utils/bloatSafety';
 
 interface CollectorTrayProps {
   items: CollectedItem[];
@@ -34,7 +35,6 @@ export const CollectorTray: React.FC<CollectorTrayProps> = ({
     const dialog = dialogRef.current;
     if (!dialog) return;
     const onClose = () => {
-      // Reset returnValue so stale button values never leak across modal openings.
       dialog.returnValue = '';
     };
     dialog.addEventListener('close', onClose);
@@ -109,9 +109,9 @@ export const CollectorTray: React.FC<CollectorTrayProps> = ({
 
   return (
     <>
-      <div className="collector-tray" role="region" aria-label="Collector cleanup tray">
+      <div className="collector-tray" role="region" aria-label="Collector">
         <div className="collector-tray-summary">
-          <Trash2 size={15} strokeWidth={1.75} aria-hidden="true" />
+          <Trash2 size={14} strokeWidth={1.5} aria-hidden="true" />
           <strong>Collector</strong>
           <span className="tabular">
             {items.length} {items.length === 1 ? 'item' : 'items'} · {formatBytes(totalBytes)}
@@ -129,13 +129,13 @@ export const CollectorTray: React.FC<CollectorTrayProps> = ({
                 onClick={() => onRemoveItem(item.path)}
                 aria-label={`Remove ${item.name}`}
               >
-                <X size={11} strokeWidth={1.75} />
+                <X size={12} strokeWidth={1.5} aria-hidden="true" />
               </button>
             </span>
           ))}
           {items.length > 6 && (
             <span className="text-muted tabular" style={{ fontSize: '12px' }}>
-              +{items.length - 6} more
+              +{items.length - 6}
             </span>
           )}
         </div>
@@ -145,7 +145,7 @@ export const CollectorTray: React.FC<CollectorTrayProps> = ({
             Clear
           </button>
           <button type="button" className="dsm-btn dsm-btn-sm dsm-btn-primary" onClick={openModal}>
-            <Trash2 size={13} strokeWidth={1.75} />
+            <Trash2 size={14} strokeWidth={1.5} aria-hidden="true" />
             <span>Clean up</span>
           </button>
         </div>
@@ -221,15 +221,11 @@ export const CollectorTray: React.FC<CollectorTrayProps> = ({
           {cloudSyncItems.length > 0 && (
             <div className="access-callout" style={{ marginTop: 0 }} role="alert">
               <div className="access-callout-title">
-                <AlertTriangle size={14} strokeWidth={1.75} aria-hidden="true" />
+                <AlertTriangle size={14} strokeWidth={1.5} aria-hidden="true" />
                 <span>
-                  {cloudSyncItems.length}{' '}
-                  {cloudSyncItems.length === 1 ? 'item is' : 'items are'} in a cloud-synced folder
+                  {cloudSyncItems.length} cloud-synced {cloudSyncItems.length === 1 ? 'item' : 'items'} — deletion also removes cloud copies
                 </span>
               </div>
-              <p className="text-secondary" style={{ fontSize: '12px', marginTop: '4px' }}>
-                Removing synced files deletes them from cloud storage and other synced devices. To free local space safely, use your cloud provider&apos;s &ldquo;Remove Download&rdquo; or &ldquo;Free up space&rdquo; option instead.
-              </p>
             </div>
           )}
 
@@ -241,7 +237,7 @@ export const CollectorTray: React.FC<CollectorTrayProps> = ({
                 onChange={(e) => setConfirmPermanent(e.target.checked)}
                 disabled={busy}
               />
-              <span>I understand permanent deletion cannot be undone</span>
+              <span>Permanent deletion cannot be undone</span>
             </label>
           )}
 
@@ -256,15 +252,15 @@ export const CollectorTray: React.FC<CollectorTrayProps> = ({
 
           {preview && (
             <div className="collector-preview-box">
-              <strong>Dry-run check:</strong> {preview.succeeded} ready, {preview.failed} blocked ·{' '}
-              <span className="tabular">{formatBytes(preview.freed_bytes)}</span> reclaimable
-              {preview.results.some((r) => r.error) && (
+              <strong>Dry run:</strong> {preview.succeeded} ready, {preview.failed} blocked ·{' '}
+              <span className="tabular">{formatBytes(preview.freed_bytes)}</span>
+              {preview.results.some((r) => !r.succeeded || r.error) && (
                 <ul className="collector-err-list">
                   {preview.results
-                    .filter((r) => r.error)
+                    .filter((r) => !r.succeeded || r.error)
                     .map((r) => (
                       <li key={r.path} className="mono">
-                        {r.path}: {r.error}
+                        {r.path}: {formatCollectorItemStatus(r)}
                       </li>
                     ))}
                 </ul>
@@ -274,7 +270,7 @@ export const CollectorTray: React.FC<CollectorTrayProps> = ({
 
           {result && (
             <div className="collector-preview-box">
-              <strong>Completed:</strong> {result.succeeded} cleaned, {result.failed} failed ·{' '}
+              <strong>Done:</strong> {result.succeeded} cleaned, {result.failed} failed ·{' '}
               <span className="tabular">{formatBytes(result.freed_bytes)}</span> freed
               {result.failed > 0 && result.results.some((r) => !r.succeeded || r.error) && (
                 <ul className="collector-err-list">
@@ -282,7 +278,7 @@ export const CollectorTray: React.FC<CollectorTrayProps> = ({
                     .filter((r) => !r.succeeded || r.error)
                     .map((r) => (
                       <li key={r.path} className="mono">
-                        {r.path}: {r.error || (r.skipped ? 'Skipped' : 'Failed')}
+                        {r.path}: {formatCollectorItemStatus(r)}
                       </li>
                     ))}
                 </ul>

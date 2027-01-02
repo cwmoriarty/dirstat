@@ -1258,10 +1258,10 @@ fn collector_remediation_rejects_overlaps_symlinks_roots_and_supports_dry_run_an
     let db = Database::new_unchecked_for_test(&db_dir).unwrap();
     let allowed = vec![root.clone()];
 
-    // Reject root itself
+    // Empty batch and empty allowed_roots still return Err
     assert!(
         remediate_collector_paths(
-            std::slice::from_ref(&root),
+            &[],
             CollectorAction::Delete,
             true,
             crate::product::ProductKind::FinderStat,
@@ -1270,24 +1270,57 @@ fn collector_remediation_rejects_overlaps_symlinks_roots_and_supports_dry_run_an
         )
         .is_err()
     );
-
-    // Reject overlapping parent + child
     assert!(
         remediate_collector_paths(
-            &[sub.clone(), file_b.clone()],
+            std::slice::from_ref(&file_a),
             CollectorAction::Delete,
             true,
             crate::product::ProductKind::FinderStat,
             &db,
-            &allowed,
+            &[],
         )
         .is_err()
     );
 
-    // Reject symlink
+    // Reject root itself as a per-item failure inside outcome.results
+    let root_out = remediate_collector_paths(
+        std::slice::from_ref(&root),
+        CollectorAction::Delete,
+        true,
+        crate::product::ProductKind::FinderStat,
+        &db,
+        &allowed,
+    )
+    .unwrap();
+    assert_eq!(root_out.succeeded, 0);
+    assert_eq!(root_out.failed, 1);
+    assert!(root_out.results[0].skipped);
+    assert!(!root_out.results[0].succeeded);
+    assert!(root_out.results[0].error.is_some());
+
+    // Reject overlapping parent + child without deleting either
+    let overlap_out = remediate_collector_paths(
+        &[sub.clone(), file_b.clone()],
+        CollectorAction::Delete,
+        true,
+        crate::product::ProductKind::FinderStat,
+        &db,
+        &allowed,
+    )
+    .unwrap();
+    assert_eq!(overlap_out.succeeded, 0);
+    assert_eq!(overlap_out.failed, 2);
+    assert!(
+        overlap_out
+            .results
+            .iter()
+            .all(|r| !r.succeeded && r.skipped)
+    );
+
+    // Reject symlink as per-item failure
     #[cfg(unix)]
-    assert!(
-        remediate_collector_paths(
+    {
+        let sym_out = remediate_collector_paths(
             std::slice::from_ref(&link),
             CollectorAction::Delete,
             true,
@@ -1295,7 +1328,39 @@ fn collector_remediation_rejects_overlaps_symlinks_roots_and_supports_dry_run_an
             &db,
             &allowed,
         )
-        .is_err()
+        .unwrap();
+        assert_eq!(sym_out.succeeded, 0);
+        assert_eq!(sym_out.failed, 1);
+        assert!(sym_out.results[0].skipped);
+        assert!(!sym_out.results[0].succeeded);
+    }
+
+    // Mixed batch: missing + symlink + valid file proceeds on valid file and records per-item failures
+    let missing = root.join("does_not_exist.bin");
+    let mixed = remediate_collector_paths(
+        &[missing, file_b.clone()],
+        CollectorAction::Delete,
+        false,
+        crate::product::ProductKind::FinderStat,
+        &db,
+        &allowed,
+    )
+    .unwrap();
+    assert_eq!(mixed.succeeded, 1);
+    assert_eq!(mixed.failed, 1);
+    assert_eq!(mixed.freed_bytes, 2048);
+    assert!(!file_b.exists());
+    assert!(
+        mixed
+            .results
+            .iter()
+            .any(|r| !r.succeeded && r.skipped && r.freed_bytes == 0)
+    );
+    assert!(
+        mixed
+            .results
+            .iter()
+            .any(|r| r.succeeded && !r.skipped && r.freed_bytes == 2048)
     );
 
     // Dry-run succeeds without deleting file_a
@@ -1310,6 +1375,8 @@ fn collector_remediation_rejects_overlaps_symlinks_roots_and_supports_dry_run_an
     .unwrap();
     assert_eq!(dry.succeeded, 1);
     assert_eq!(dry.freed_bytes, 4096);
+    assert_eq!(dry.results[0].freed_bytes, 4096);
+    assert!(!dry.results[0].skipped);
     assert!(file_a.exists());
 
     // Live delete removes file_a and records journal entry
@@ -1323,6 +1390,7 @@ fn collector_remediation_rejects_overlaps_symlinks_roots_and_supports_dry_run_an
     )
     .unwrap();
     assert_eq!(live.succeeded, 1);
+    assert_eq!(live.results[0].freed_bytes, 4096);
     assert!(!file_a.exists());
     assert!(!db.list_journal(10).unwrap().is_empty());
 }

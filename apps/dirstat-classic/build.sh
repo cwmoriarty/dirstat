@@ -6,13 +6,28 @@ CLASSIC_DIR="$ROOT_DIR/apps/dirstat-classic"
 OUT_DIR="${1:-$ROOT_DIR/build/windows}"
 mkdir -p "$OUT_DIR"
 
+echo "==> Reading workspace version from Cargo.toml..."
+VERSION="$(python3 - "$ROOT_DIR/Cargo.toml" <<'PY'
+import re, sys
+text = open(sys.argv[1], "r", encoding="utf-8").read()
+m = re.search(r'(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"', text)
+if not m:
+    raise SystemExit("Failed to parse [workspace.package] version from Cargo.toml")
+parts = m.group(1).strip().split(".")
+while len(parts) < 4:
+    parts.append("0")
+print(".".join(parts[:4]))
+PY
+)"
+echo "    Workspace version: $VERSION"
+
 echo "==> Running host C99 unit tests for DirStat Classic layout, safety & formatting..."
 zig cc -std=c99 -Wall -Wextra -Werror "$CLASSIC_DIR/tests/test_layout.c" -lm -o "$OUT_DIR/test_layout"
 "$OUT_DIR/test_layout"
 rm -f "$OUT_DIR/test_layout"
 
-echo "==> Compiling Win32 XP-11 resource script (icon + manifest + VERSIONINFO)..."
-zig rc -- "$ROOT_DIR/packaging/windows/dirstat.rc" "$OUT_DIR/dirstat.res"
+echo "==> Compiling Win32 XP-11 resource script (icon + manifest + VERSIONINFO, -DDIRSTAT_CLASSIC)..."
+zig rc -DDIRSTAT_CLASSIC -- "$ROOT_DIR/packaging/windows/dirstat.rc" "$OUT_DIR/dirstat.res"
 
 echo "==> Cross-compiling DirStat Classic (PE32 x86 i686, Windows XP SP3 subsystem 5.1, zero CRT)..."
 zig cc -target x86-windows-gnu -std=c99 -Os -march=i686 -Wall -Wextra -Werror \
@@ -34,10 +49,11 @@ zig cc -target x86-windows-gnu -s -nostdlib \
 rm -f "$OUT_DIR/win32_main.o" "$OUT_DIR/dirstat.res"
 
 echo "==> Setting PE32 SizeOfStackCommit=256 KiB & verifying Windows XP SP3 compatibility + full ILT imports..."
-python3 - "$OUT_DIR/dirstat-classic.exe" <<'PY'
+python3 - "$OUT_DIR/dirstat-classic.exe" "$VERSION" <<'PY'
 import struct, sys
 
 path = sys.argv[1]
+version_4 = sys.argv[2]
 buf = bytearray(open(path, "rb").read())
 pe_off = struct.unpack_from("<I", buf, 0x3C)[0]
 assert buf[pe_off:pe_off+4] == b"PE\0\0", "invalid PE signature"
@@ -81,7 +97,8 @@ xp_allowed_funcs = {
     "kernel32.dll": {
         "CloseHandle", "CreateFileW", "CreateThread", "ExitProcess",
         "FindClose", "FindFirstFileW", "FindNextFileW", "FreeLibrary",
-        "GetCommandLineW", "GetCompressedFileSizeW", "GetDriveTypeW",
+        "GetCommandLineW", "GetCompressedFileSizeW", "GetDiskFreeSpaceExW",
+        "GetDriveTypeW",
         "GetFileAttributesW", "GetFileInformationByHandle", "GetFullPathNameW",
         "GetLastError", "GetLogicalDriveStringsW", "GetModuleHandleW",
         "GetProcAddress", "GetProcessHeap", "GetTickCount", "GetVersion",
@@ -96,12 +113,12 @@ xp_allowed_funcs = {
         "CreatePopupMenu", "CreateWindowExW", "DefWindowProcW", "DestroyMenu",
         "DispatchMessageW", "DrawTextW", "EmptyClipboard", "EndPaint",
         "FillRect", "GetClientRect", "GetCursorPos", "GetDC", "GetFocus",
-        "GetKeyState", "GetMessageW", "GetWindowTextLengthW", "GetWindowTextW",
-        "InvalidateRect", "IsChild", "LoadCursorW", "LoadIconW", "LoadImageW",
-        "MessageBoxW", "MoveWindow", "OpenClipboard", "PeekMessageW",
-        "PostMessageW", "PostQuitMessage", "RegisterClassW", "ReleaseDC",
-        "SendMessageW", "SetClipboardData", "SetFocus", "SetForegroundWindow",
-        "SetWindowPos", "SetWindowTextW", "ShowWindow", "SystemParametersInfoW",
+        "GetKeyState", "GetMessageW", "GetWindowLongW", "GetWindowTextLengthW",
+        "GetWindowTextW", "InvalidateRect", "IsChild", "LoadCursorW",
+        "LoadIconW", "LoadImageW", "MessageBoxW", "MoveWindow",
+        "OpenClipboard", "PeekMessageW", "PostMessageW", "PostQuitMessage",
+        "RegisterClassW", "ReleaseDC", "SendMessageW", "SetClipboardData",
+        "SetFocus", "SetForegroundWindow", "SetWindowLongW", "SetWindowPos", "SetWindowTextW", "ShowWindow", "SystemParametersInfoW",
         "TrackPopupMenu", "TranslateMessage", "UpdateWindow", "wsprintfW",
     },
     "gdi32.dll": {
@@ -180,8 +197,9 @@ for dll, funcs in sorted(imports_by_dll.items()):
 # Verify resources: manifest + VERSIONINFO + 256x256 PNG icon payload in .rsrc
 assert rsrc_rva != 0 and rsrc_size > 0, "Missing .rsrc section"
 assert b"PerMonitorV2" in data and b"longPathAware" in data, "Manifest missing from .rsrc!"
-assert "4.0.0.0".encode("utf-16le") in data, "VERSIONINFO 4.0.0.0 missing from .rsrc!"
+assert version_4.encode("utf-16le") in data, f"VERSIONINFO {version_4} missing from .rsrc!"
 assert "DirStat".encode("utf-16le") in data, "VERSIONINFO ProductName missing from .rsrc!"
+assert "dirstat-classic.exe".encode("utf-16le") in data, "VERSIONINFO OriginalFilename dirstat-classic.exe missing from .rsrc!"
 assert b"\x89PNG\r\n\x1a\n" in data, "256x256 PNG icon payload missing from .rsrc!"
 
 total_funcs = sum(len(v) for v in imports_by_dll.values())

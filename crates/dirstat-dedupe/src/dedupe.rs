@@ -23,7 +23,9 @@ use dirstat_scan::volumes::lexical_clean;
 
 const PARTIAL_CHUNK_BYTES: usize = 4096;
 #[cfg(unix)]
-const XATTR_BLAKE3_KEY: &str = "user.syndirstat.blake3";
+const XATTR_BLAKE3_KEY: &str = "user.dirstat.blake3";
+#[cfg(unix)]
+const XATTR_BLAKE3_LEGACY_KEY: &str = "user.syndirstat.blake3";
 const DB_BATCH_SIZE: usize = 250;
 
 #[derive(Debug, Clone)]
@@ -2093,25 +2095,35 @@ pub(crate) fn lookup_cached_digest(
     }
 
     #[cfg(unix)]
-    if xattr_cache
-        && algo == HashAlgo::Blake3
-        && let Ok(Some(raw)) = xattr::get(path, XATTR_BLAKE3_KEY)
-        && let Some(digest) = parse_xattr_blake3(&raw, size, mtime_sec, mtime_nsec)
-    {
-        if db.is_some() {
-            pending_db_rows.push(CachedHashRow {
-                path: path.to_string_lossy().into_owned(),
-                size,
-                mtime_sec,
-                mtime_nsec,
-                algo: algo.as_str().to_string(),
-                digest: digest.clone(),
+    if xattr_cache && algo == HashAlgo::Blake3 {
+        let parsed = xattr::get(path, XATTR_BLAKE3_KEY)
+            .ok()
+            .flatten()
+            .as_deref()
+            .and_then(|raw| parse_xattr_blake3(raw, size, mtime_sec, mtime_nsec))
+            .or_else(|| {
+                xattr::get(path, XATTR_BLAKE3_LEGACY_KEY)
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    .and_then(|raw| parse_xattr_blake3(raw, size, mtime_sec, mtime_nsec))
             });
-            if pending_db_rows.len() >= DB_BATCH_SIZE {
-                flush_db_cache(db, pending_db_rows);
+        if let Some(digest) = parsed {
+            if db.is_some() {
+                pending_db_rows.push(CachedHashRow {
+                    path: path.to_string_lossy().into_owned(),
+                    size,
+                    mtime_sec,
+                    mtime_nsec,
+                    algo: algo.as_str().to_string(),
+                    digest: digest.clone(),
+                });
+                if pending_db_rows.len() >= DB_BATCH_SIZE {
+                    flush_db_cache(db, pending_db_rows);
+                }
             }
+            return Some(digest);
         }
-        return Some(digest);
     }
 
     #[cfg(not(unix))]
@@ -2625,7 +2637,7 @@ mod tests {
         );
         #[cfg(unix)]
         {
-            let xattr_val = xattr::get(&p2, "user.syndirstat.blake3").ok().flatten();
+            let xattr_val = xattr::get(&p2, XATTR_BLAKE3_KEY).ok().flatten();
             assert!(xattr_val.is_none());
         }
     }
@@ -2673,10 +2685,10 @@ mod tests {
         assert_eq!(r1.groups.len(), 1);
         assert!(r1.files_hashed >= 2);
 
-        let raw = xattr::get(&a, "user.syndirstat.blake3")
+        let raw = xattr::get(&a, XATTR_BLAKE3_KEY)
             .unwrap()
             .expect("xattr written on run 1");
-        let text = String::from_utf8(raw).unwrap();
+        let text = String::from_utf8(raw.clone()).unwrap();
         assert!(text.starts_with("v1:"));
 
         // Second run with no SQLite DB should hit xattr cache with zero file reads.
@@ -2696,8 +2708,28 @@ mod tests {
         assert_eq!(r2.files_hashed, 0);
         assert_eq!(r2.groups[0].hash, r1.groups[0].hash);
 
+        // Legacy `user.syndirstat.blake3` fallback must still hit when new key is absent.
+        xattr::remove(&a, XATTR_BLAKE3_KEY).unwrap();
+        xattr::set(&a, XATTR_BLAKE3_LEGACY_KEY, &raw).unwrap();
+        let r_legacy = find_exact_duplicates(
+            &cancel,
+            &snap,
+            &ExactDedupeParams {
+                xattr_cache: true,
+                ..Default::default()
+            },
+            None,
+            platform.as_ref(),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(r_legacy.groups.len(), 1);
+        assert_eq!(r_legacy.files_hashed, 0);
+        assert_eq!(r_legacy.groups[0].hash, r1.groups[0].hash);
+        let _ = xattr::remove(&a, XATTR_BLAKE3_LEGACY_KEY);
+
         // Corrupt / stale xattr must miss and re-hash.
-        xattr::set(&a, "user.syndirstat.blake3", b"v1:1:0:0:deadbeef").unwrap();
+        xattr::set(&a, XATTR_BLAKE3_KEY, b"v1:1:0:0:deadbeef").unwrap();
         let r3 = find_exact_duplicates(
             &cancel,
             &snap,

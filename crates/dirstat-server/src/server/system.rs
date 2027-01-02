@@ -9,8 +9,10 @@ use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use dirstat_scan::models::{ScanSnapshot, now_unix_secs, unix_to_rfc3339};
 use dirstat_scan::platform::{
-    RealPlatform, has_macos_full_disk_access, open_full_disk_access_settings, pick_folder_native,
-    reveal_in_file_manager, strip_extended_win_path, to_extended_win_path,
+    RealPlatform, has_macos_full_disk_access, is_path_in_allowed_roots,
+    is_windows_link_reparse_point, normalize_macos_firmlink_path, open_full_disk_access_settings,
+    open_in_terminal, pick_folder_native, quick_look_file, reveal_in_file_manager_safe,
+    strip_extended_win_path, to_extended_win_path,
 };
 use dirstat_scan::remediate::{CollectorAction, remediate_collector_paths};
 use dirstat_scan::tree::join_display_path;
@@ -120,6 +122,186 @@ pub(super) struct RevealRequest {
     path: String,
 }
 
+pub(super) fn resolve_reveal_target(
+    raw: &str,
+    allowed_roots: &[PathBuf],
+) -> Result<(PathBuf, bool), (StatusCode, String)> {
+    if allowed_roots.is_empty() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Path is outside scanned roots".to_string(),
+        ));
+    }
+    let clean = strip_extended_win_path(&lexical_clean(Path::new(raw)));
+
+    if let (Some(parent), Some(file_name)) = (clean.parent(), clean.file_name()) {
+        let canon_parent = strip_extended_win_path(
+            &std::fs::canonicalize(to_extended_win_path(parent))
+                .map_err(|_| (StatusCode::NOT_FOUND, "Path not found".to_string()))?,
+        );
+        let safe_entry = canon_parent.join(file_name);
+        let meta = std::fs::symlink_metadata(to_extended_win_path(&safe_entry))
+            .map_err(|_| (StatusCode::NOT_FOUND, "Path not found".to_string()))?;
+        let is_link =
+            meta.file_type().is_symlink() || is_windows_link_reparse_point(&safe_entry, &meta);
+
+        if is_path_in_allowed_roots(&canon_parent, allowed_roots) {
+            if is_link {
+                // Safe in-scope leaf symlink: highlight the symlink inside `canon_parent`
+                // without following it outside allowed roots.
+                return Ok((normalize_macos_firmlink_path(&safe_entry), true));
+            }
+            let canon = strip_extended_win_path(
+                &std::fs::canonicalize(to_extended_win_path(&safe_entry))
+                    .map_err(|_| (StatusCode::NOT_FOUND, "Path not found".to_string()))?,
+            );
+            if !is_path_in_allowed_roots(&canon, allowed_roots) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "Path is outside scanned roots".to_string(),
+                ));
+            }
+            return Ok((normalize_macos_firmlink_path(&canon), false));
+        }
+
+        // Parent is outside allowed roots; still allow revealing an exact non-symlink allowed root
+        // (e.g. revealing `/Users/alice` when allowed_roots contains `/Users/alice`).
+        if is_link {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Path is outside scanned roots".to_string(),
+            ));
+        }
+        let canon = strip_extended_win_path(
+            &std::fs::canonicalize(to_extended_win_path(&safe_entry))
+                .map_err(|_| (StatusCode::NOT_FOUND, "Path not found".to_string()))?,
+        );
+        if !is_path_in_allowed_roots(&canon, allowed_roots) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Path is outside scanned roots".to_string(),
+            ));
+        }
+        return Ok((normalize_macos_firmlink_path(&canon), false));
+    }
+
+    // Filesystem root (e.g. `/` or `C:\`).
+    let meta = std::fs::symlink_metadata(to_extended_win_path(&clean))
+        .map_err(|_| (StatusCode::NOT_FOUND, "Path not found".to_string()))?;
+    if meta.file_type().is_symlink() || is_windows_link_reparse_point(&clean, &meta) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Path is outside scanned roots".to_string(),
+        ));
+    }
+    let canon = strip_extended_win_path(
+        &std::fs::canonicalize(to_extended_win_path(&clean))
+            .map_err(|_| (StatusCode::NOT_FOUND, "Path not found".to_string()))?,
+    );
+    if !is_path_in_allowed_roots(&canon, allowed_roots) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Path is outside scanned roots".to_string(),
+        ));
+    }
+    Ok((normalize_macos_firmlink_path(&canon), false))
+}
+
+pub(super) fn resolve_terminal_dir(
+    raw: &str,
+    allowed_roots: &[PathBuf],
+) -> Result<PathBuf, (StatusCode, String)> {
+    if allowed_roots.is_empty() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Path is outside scanned roots".to_string(),
+        ));
+    }
+    let clean = strip_extended_win_path(&lexical_clean(Path::new(raw)));
+    let meta = std::fs::symlink_metadata(to_extended_win_path(&clean))
+        .map_err(|_| (StatusCode::NOT_FOUND, "Path not found".to_string()))?;
+    if meta.file_type().is_symlink() || is_windows_link_reparse_point(&clean, &meta) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Refusing to open terminal on symlink".to_string(),
+        ));
+    }
+    let canon = strip_extended_win_path(
+        &std::fs::canonicalize(to_extended_win_path(&clean))
+            .map_err(|_| (StatusCode::NOT_FOUND, "Path not found".to_string()))?,
+    );
+    if !is_path_in_allowed_roots(&canon, allowed_roots) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Path is outside scanned roots".to_string(),
+        ));
+    }
+    let dir = if canon.is_dir() {
+        canon
+    } else {
+        let parent = canon.parent().ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "Cannot resolve parent directory".to_string(),
+            )
+        })?;
+        let canon_parent = strip_extended_win_path(
+            &std::fs::canonicalize(to_extended_win_path(parent)).map_err(|_| {
+                (
+                    StatusCode::NOT_FOUND,
+                    "Parent directory not found".to_string(),
+                )
+            })?,
+        );
+        if !is_path_in_allowed_roots(&canon_parent, allowed_roots) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Path is outside scanned roots".to_string(),
+            ));
+        }
+        canon_parent
+    };
+    Ok(normalize_macos_firmlink_path(&dir))
+}
+
+pub(super) fn resolve_quicklook_target(
+    raw: &str,
+    allowed_roots: &[PathBuf],
+) -> Result<PathBuf, (StatusCode, String)> {
+    if allowed_roots.is_empty() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Path is outside scanned roots".to_string(),
+        ));
+    }
+    let clean = strip_extended_win_path(&lexical_clean(Path::new(raw)));
+    let meta = std::fs::symlink_metadata(to_extended_win_path(&clean))
+        .map_err(|_| (StatusCode::NOT_FOUND, "Path not found".to_string()))?;
+    if meta.file_type().is_symlink() || is_windows_link_reparse_point(&clean, &meta) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Refusing to preview symlink".to_string(),
+        ));
+    }
+    if !meta.is_file() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Quick Look requires a regular file".to_string(),
+        ));
+    }
+    let canon = strip_extended_win_path(
+        &std::fs::canonicalize(to_extended_win_path(&clean))
+            .map_err(|_| (StatusCode::NOT_FOUND, "Path not found".to_string()))?,
+    );
+    if !is_path_in_allowed_roots(&canon, allowed_roots) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Path is outside scanned roots".to_string(),
+        ));
+    }
+    Ok(normalize_macos_firmlink_path(&canon))
+}
+
 pub(super) async fn handle_reveal(
     State(state): State<Arc<AppState>>,
     req: Request<Body>,
@@ -146,47 +328,9 @@ pub(super) async fn handle_reveal(
     let state_bg = Arc::clone(&state);
     let raw_owned = raw.to_string();
     let res = tokio::task::spawn_blocking(move || {
-        let clean = strip_extended_win_path(&lexical_clean(Path::new(&raw_owned)));
-        let meta = std::fs::symlink_metadata(to_extended_win_path(&clean))
-            .map_err(|_| (StatusCode::NOT_FOUND, "Path not found".to_string()))?;
-        if meta.file_type().is_symlink() {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "Refusing to reveal symlink".to_string(),
-            ));
-        }
-        let canon = strip_extended_win_path(
-            &std::fs::canonicalize(to_extended_win_path(&clean))
-                .map_err(|_| (StatusCode::NOT_FOUND, "Path not found".to_string()))?,
-        );
-
-        let allowed_roots = collect_allowed_action_roots(&state_bg);
-        let norm_canon = dirstat_scan::platform::normalize_macos_firmlink_path(&canon);
-        let in_scope = allowed_roots.iter().any(|root| {
-            let norm_root = dirstat_scan::platform::normalize_macos_firmlink_path(root);
-            let direct = canon.starts_with(root)
-                || norm_canon.starts_with(root)
-                || norm_canon.starts_with(&norm_root);
-            #[cfg(target_os = "macos")]
-            {
-                direct
-                    || (root == Path::new("/System/Volumes/Data")
-                        && dirstat_scan::platform::normalize_macos_firmlink_path(&PathBuf::from(
-                            format!("/System/Volumes/Data{}", norm_canon.display()),
-                        )) == norm_canon)
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                direct
-            }
-        });
-        if allowed_roots.is_empty() || !in_scope {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "Path is outside scanned roots".to_string(),
-            ));
-        }
-        reveal_in_file_manager(state_bg.product, &norm_canon)
+        let allowed_roots = collect_allowed_ui_action_roots(&state_bg);
+        let (target, allow_leaf_symlink) = resolve_reveal_target(&raw_owned, &allowed_roots)?;
+        reveal_in_file_manager_safe(state_bg.product, &target, allow_leaf_symlink)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
     })
     .await;
@@ -196,6 +340,102 @@ pub(super) async fn handle_reveal(
         Ok(Err((status, msg))) => api_error(status, msg),
         Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
+}
+
+pub(super) async fn handle_open_terminal(
+    State(state): State<Arc<AppState>>,
+    req: Request<Body>,
+) -> Response {
+    if !state.product.profile().can_open_terminal {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "Open in terminal is not supported on this product",
+        );
+    }
+    let body = match axum::body::to_bytes(req.into_body(), 16 * 1024).await {
+        Ok(b) => b,
+        Err(_) => return api_error(StatusCode::BAD_REQUEST, "Invalid terminal request"),
+    };
+    let parsed: RevealRequest = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, format!("Invalid JSON: {e}")),
+    };
+    let raw = parsed.path.trim();
+    if raw.is_empty() || raw.contains('\0') || !Path::new(raw).is_absolute() {
+        return api_error(StatusCode::BAD_REQUEST, "Invalid absolute path");
+    }
+
+    let state_bg = Arc::clone(&state);
+    let raw_owned = raw.to_string();
+    let res = tokio::task::spawn_blocking(move || {
+        let allowed_roots = collect_allowed_ui_action_roots(&state_bg);
+        let dir = resolve_terminal_dir(&raw_owned, &allowed_roots)?;
+        open_in_terminal(state_bg.product, &dir).map_err(|e| {
+            let status = match e.kind() {
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput => {
+                    StatusCode::BAD_REQUEST
+                }
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (status, e.to_string())
+        })
+    })
+    .await;
+
+    match res {
+        Ok(Ok(())) => axum::Json(json!({ "success": true })).into_response(),
+        Ok(Err((status, msg))) => api_error(status, msg),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub(super) async fn handle_quick_look(
+    State(state): State<Arc<AppState>>,
+    req: Request<Body>,
+) -> Response {
+    if !state.product.profile().can_quick_look {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "Quick Look is not supported on this product",
+        );
+    }
+    let body = match axum::body::to_bytes(req.into_body(), 16 * 1024).await {
+        Ok(b) => b,
+        Err(_) => return api_error(StatusCode::BAD_REQUEST, "Invalid Quick Look request"),
+    };
+    let parsed: RevealRequest = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, format!("Invalid JSON: {e}")),
+    };
+    let raw = parsed.path.trim();
+    if raw.is_empty() || raw.contains('\0') || !Path::new(raw).is_absolute() {
+        return api_error(StatusCode::BAD_REQUEST, "Invalid absolute path");
+    }
+
+    let state_bg = Arc::clone(&state);
+    let raw_owned = raw.to_string();
+    let res = tokio::task::spawn_blocking(move || {
+        let allowed_roots = collect_allowed_action_roots(&state_bg);
+        let target = resolve_quicklook_target(&raw_owned, &allowed_roots)?;
+        quick_look_file(state_bg.product, &target).map_err(map_quicklook_io_error)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(())) => axum::Json(json!({ "success": true })).into_response(),
+        Ok(Err((status, msg))) => api_error(status, msg),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub(super) fn map_quicklook_io_error(e: std::io::Error) -> (StatusCode, String) {
+    let status = match e.kind() {
+        std::io::ErrorKind::Unsupported => StatusCode::CONFLICT,
+        std::io::ErrorKind::InvalidInput => StatusCode::BAD_REQUEST,
+        std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, e.to_string())
 }
 
 #[derive(Deserialize)]
@@ -268,6 +508,48 @@ pub(super) fn collect_allowed_action_roots(state: &AppState) -> Vec<PathBuf> {
                 if seen.insert(canon.clone()) {
                     roots.push(canon);
                 }
+            }
+        }
+    }
+    roots
+}
+
+/// Allowed roots for read-only desktop UI actions (`/api/reveal` and `/api/terminal`).
+/// Never used for destructive remediation. When `base_scan_roots` is empty, unions discovered
+/// volume mount paths (and their shares / non-root share parents) so right-clicking Volume Cards
+/// before the first scan succeeds instead of returning 403.
+pub(super) fn collect_allowed_ui_action_roots(state: &AppState) -> Vec<PathBuf> {
+    let mut roots = collect_allowed_action_roots(state);
+    if !state.base_scan_roots.is_empty() {
+        return roots;
+    }
+
+    let mut seen: HashSet<PathBuf> = roots.iter().cloned().collect();
+    let mut push_discovered = |p: &Path| {
+        if p.as_os_str().is_empty() || !p.is_absolute() {
+            return;
+        }
+        let lex = strip_extended_win_path(&lexical_clean(p));
+        if is_unc_like_path(&lex) {
+            return;
+        }
+        let resolved = std::fs::canonicalize(to_extended_win_path(&lex))
+            .map(|c| strip_extended_win_path(&c))
+            .unwrap_or(lex);
+        if seen.insert(resolved.clone()) {
+            roots.push(resolved);
+        }
+    };
+
+    for vol in discover_volumes(&RealPlatform) {
+        push_discovered(Path::new(&vol.mount_path));
+        for share in &vol.shares {
+            let sp = Path::new(&share.path);
+            push_discovered(sp);
+            if let Some(parent) = sp.parent()
+                && parent.parent().is_some()
+            {
+                push_discovered(parent);
             }
         }
     }

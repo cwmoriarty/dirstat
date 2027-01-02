@@ -1,10 +1,12 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Check,
   Link2,
   Pause,
   Play,
   Shield,
+  Trash2,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -13,6 +15,8 @@ import { formatBytes, getMediaVideoStoryboardUrl, getMediaVideoUrl } from '../ap
 
 interface DualVideoReviewerProps {
   group: DuplicateGroup | null;
+  selectedPaths?: Set<string>;
+  onToggleTarget?: (item: DuplicateItem) => void;
   onClose: () => void;
 }
 
@@ -32,7 +36,7 @@ export function formatMmSs(totalSeconds?: number): string {
 
 function formatBitrate(item: DuplicateItem): string {
   const kbps = item.bitrate_kbps ?? item.bitrate;
-  if (!kbps || kbps <= 0) return 'Bitrate —';
+  if (!kbps || kbps <= 0) return '—';
   if (kbps >= 1000) return `${(kbps / 1000).toFixed(1)} Mbps`;
   return `${kbps} kbps`;
 }
@@ -55,17 +59,23 @@ function VideoMetaBar({
   roleLabel,
   durationSecs,
   appliedOffsetSecs,
+  isSelected,
+  canSelect,
+  onToggleTarget,
 }: {
   item: DuplicateItem;
   roleLabel: string;
   durationSecs: number;
   appliedOffsetSecs: number;
+  isSelected?: boolean;
+  canSelect?: boolean;
+  onToggleTarget?: (item: DuplicateItem) => void;
 }) {
   return (
     <div className="media-meta-bar">
       <div className="media-meta-head">
-        <span className={`dsm-badge ${item.is_keeper ? 'dsm-badge-positive' : ''}`}>
-          {item.locked_keeper && <Shield size={11} strokeWidth={1.75} aria-hidden="true" />}
+        <span className={`dsm-badge ${!isSelected && item.is_keeper ? 'dsm-badge-positive' : ''}`}>
+          {item.locked_keeper && <Shield size={12} strokeWidth={1.5} aria-hidden="true" />}
           <span>{roleLabel}</span>
         </span>
         {item.similarity_pct !== undefined && (
@@ -86,11 +96,35 @@ function VideoMetaBar({
         {item.corrupt && (
           <span
             className="dsm-badge dsm-badge-danger"
-            title={item.defect_reason || 'Corrupt video file'}
+            title={item.defect_reason || 'Corrupt video'}
           >
-            <AlertTriangle size={11} strokeWidth={1.75} aria-hidden="true" />
+            <AlertTriangle size={12} strokeWidth={1.5} aria-hidden="true" />
             <span>Corrupt</span>
           </span>
+        )}
+        {onToggleTarget && !item.locked_keeper && (
+          <div className="media-meta-actions">
+            {isSelected ? (
+              <button
+                type="button"
+                className="dsm-btn dsm-btn-sm dsm-btn-primary"
+                onClick={() => onToggleTarget(item)}
+              >
+                <Check size={14} strokeWidth={1.5} aria-hidden="true" />
+                <span>Keep</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="dsm-btn dsm-btn-sm"
+                disabled={!canSelect}
+                onClick={() => onToggleTarget(item)}
+              >
+                <Trash2 size={14} strokeWidth={1.5} aria-hidden="true" />
+                <span>Remove</span>
+              </button>
+            )}
+          </div>
         )}
       </div>
 
@@ -99,13 +133,13 @@ function VideoMetaBar({
       </div>
 
       <div className="media-meta-specs tabular">
-        <span>{durationSecs > 0 ? formatMmSs(durationSecs) : 'Duration —'}</span>
+        <span>{durationSecs > 0 ? formatMmSs(durationSecs) : '—'}</span>
         <span>·</span>
         <span>
-          {item.width && item.height ? `${item.width}×${item.height}` : 'Resolution —'}
+          {item.width && item.height ? `${item.width}×${item.height}` : '—'}
         </span>
         <span>·</span>
-        <span>{item.codec || 'Codec —'}</span>
+        <span>{item.codec || '—'}</span>
         <span>·</span>
         <span>{formatBitrate(item)}</span>
         <span>·</span>
@@ -140,7 +174,7 @@ function VideoStoryboardFilmstrip({
     <div className="video-storyboard-wrap">
       <img
         src={getMediaVideoStoryboardUrl(path, 5)}
-        alt={`5-frame storyboard for ${label}`}
+        alt={`Storyboard for ${label}`}
         className="video-storyboard-img"
         loading="lazy"
         decoding="async"
@@ -149,7 +183,7 @@ function VideoStoryboardFilmstrip({
       <div
         className="video-storyboard-overlay"
         role="group"
-        aria-label={`${label} storyboard seek frames`}
+        aria-label={`${label} storyboard frames`}
       >
         {[0, 1, 2, 3, 4].map((idx) => {
           const pct = (idx * 2 + 1) * 10;
@@ -163,7 +197,7 @@ function VideoStoryboardFilmstrip({
               disabled={disabled || durationSecs <= 0}
               onClick={() => onSeekFrame(idx)}
               aria-label={`Seek ${label} to ${pct}%${timeLabel}`}
-              title={`Seek to ${pct}%${timeLabel}`}
+              title={`${pct}%${timeLabel}`}
             >
               <span className="video-storyboard-pct tabular">{pct}%</span>
             </button>
@@ -174,7 +208,12 @@ function VideoStoryboardFilmstrip({
   );
 }
 
-export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onClose }) => {
+export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({
+  group,
+  selectedPaths,
+  onToggleTarget,
+  onClose,
+}) => {
   const titleId = useId();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -234,7 +273,6 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
     return Number.isFinite(raw) && raw > 0 ? raw : 0;
   }, [group, keeper, rightItem, leftDuration, rightDuration]);
 
-  // Offset applies to whichever video is longer so both start at the matching scene.
   const { leftBaseOffset, rightBaseOffset } = useMemo(() => {
     if (offsetSecs <= 0) return { leftBaseOffset: 0, rightBaseOffset: 0 };
     if (leftDuration >= rightDuration) {
@@ -250,6 +288,11 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
     return Math.max(leftAvail, rightAvail);
   }, [leftDuration, rightDuration, leftBaseOffset, rightBaseOffset]);
 
+  const unselectedCount = useMemo(() => {
+    if (!group) return 0;
+    return group.items.filter((i) => !selectedPaths?.has(i.path)).length;
+  }, [group, selectedPaths]);
+
   const cleanupStreams = useCallback(() => {
     setPlaying(false);
     for (const ref of [leftVideoRef, rightVideoRef]) {
@@ -261,7 +304,6 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
     }
   }, []);
 
-  // Open / close native modal <dialog>
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
@@ -278,12 +320,10 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
     }
   }, [group, cleanupStreams]);
 
-  // Reset state when switching groups or right-hand video
   useEffect(() => {
     setSelectedRightPath(candidates[0]?.path ?? '');
   }, [group?.id, candidates]);
 
-  // Reset left video state only when keeper changes
   useEffect(() => {
     setPlaying(false);
     setScrubberTime(0);
@@ -292,7 +332,6 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
     initialAlignedRef.current = false;
   }, [keeper?.path]);
 
-  // Reset right video state only when right-hand candidate changes (keeps left keeper stream intact!)
   useEffect(() => {
     setPlaying(false);
     setScrubberTime(0);
@@ -301,8 +340,6 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
     initialAlignedRef.current = false;
   }, [rightItem?.path]);
 
-  // Separate stream cleanup hooks per video element so switching the right-hand comparison
-  // video never strips `src` off the unchanged left-hand keeper video.
   useEffect(() => {
     const leftEl = leftVideoRef.current;
     return () => {
@@ -323,7 +360,6 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
     };
   }, [group, rightItem?.path]);
 
-  // Wait until both videos have loaded metadata before performing initial alignment seek
   useEffect(() => {
     if (initialAlignedRef.current) return;
     if (leftLoadedDur <= 0 || rightLoadedDur <= 0) return;
@@ -366,7 +402,6 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
       return;
     }
 
-    // Re-align before resuming if drift grew while paused/seeking
     const rel = Math.max(0, left.currentTime - leftBaseOffset);
     if (Math.abs(right.currentTime - (rightBaseOffset + rel)) > 0.25) {
       right.currentTime = rightBaseOffset + rel;
@@ -507,7 +542,7 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
       <div className="dsm-dialog-head">
         <div className="media-dialog-title-wrap">
           <h1 id={titleId} className="dsm-dialog-title">
-            Dual Video Reviewer
+            Video compare
           </h1>
           {group?.similarity_pct !== undefined && (
             <span className="dsm-badge dsm-badge-accent tabular">
@@ -516,7 +551,7 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
           )}
           {offsetSecs > 0 && (
             <span className="dsm-badge dsm-badge-accent tabular">
-              Sub-clip offset {formatMmSs(offsetSecs)}
+              Offset {formatMmSs(offsetSecs)}
             </span>
           )}
         </div>
@@ -527,7 +562,7 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
               <span className="tb-label">Compare</span>
               <select
                 className="dsm-select dsm-select-sm"
-                aria-label="Select duplicate video to compare"
+                aria-label="Select duplicate video"
                 value={rightItem.path}
                 onChange={(e) => setSelectedRightPath(e.target.value)}
               >
@@ -551,13 +586,10 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
       {keeper && rightItem && (
         <div className="dsm-dialog-body media-dialog-body">
           <div className="video-compare-grid">
-            {/* Left: Keeper */}
             <section className="media-pane" aria-label="Keeper video">
               <div className="video-stage">
                 {leftError ? (
-                  <div className="media-fallback">
-                    Unable to play video in browser. Some containers/codecs (.mkv, .avi, .ts) are not supported by HTML5 video.
-                  </div>
+                  <div className="media-fallback">Cannot play in browser</div>
                 ) : (
                   <video
                     ref={leftVideoRef}
@@ -575,19 +607,19 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
                   />
                 )}
                 {!leftError && leftLoadedDur === 0 && (
-                  <span className="media-loading-pill">Loading video…</span>
+                  <span className="media-loading-pill">Loading…</span>
                 )}
                 <button
                   type="button"
                   className="dsm-btn dsm-btn-sm video-mute-btn"
                   onClick={() => setLeftMuted((m) => !m)}
-                  aria-label={leftMuted ? 'Unmute keeper video' : 'Mute keeper video'}
+                  aria-label={leftMuted ? 'Unmute keeper' : 'Mute keeper'}
                   title={leftMuted ? 'Unmute' : 'Mute'}
                 >
                   {leftMuted ? (
-                    <VolumeX size={13} strokeWidth={1.75} aria-hidden="true" />
+                    <VolumeX size={14} strokeWidth={1.5} aria-hidden="true" />
                   ) : (
-                    <Volume2 size={13} strokeWidth={1.75} aria-hidden="true" />
+                    <Volume2 size={14} strokeWidth={1.5} aria-hidden="true" />
                   )}
                 </button>
               </div>
@@ -600,19 +632,19 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
               />
               <VideoMetaBar
                 item={keeper}
-                roleLabel="Keeper"
+                roleLabel={selectedPaths?.has(keeper.path) ? 'Marked' : 'Keeper'}
                 durationSecs={leftDuration}
                 appliedOffsetSecs={leftBaseOffset}
+                isSelected={Boolean(selectedPaths?.has(keeper.path))}
+                canSelect={unselectedCount > 1}
+                onToggleTarget={onToggleTarget}
               />
             </section>
 
-            {/* Right: Duplicate */}
             <section className="media-pane" aria-label="Duplicate video">
               <div className="video-stage">
                 {rightError ? (
-                  <div className="media-fallback">
-                    Unable to play video in browser. Some containers/codecs (.mkv, .avi, .ts) are not supported by HTML5 video.
-                  </div>
+                  <div className="media-fallback">Cannot play in browser</div>
                 ) : (
                   <video
                     ref={rightVideoRef}
@@ -629,19 +661,19 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
                   />
                 )}
                 {!rightError && rightLoadedDur === 0 && (
-                  <span className="media-loading-pill">Loading video…</span>
+                  <span className="media-loading-pill">Loading…</span>
                 )}
                 <button
                   type="button"
                   className="dsm-btn dsm-btn-sm video-mute-btn"
                   onClick={() => setRightMuted((m) => !m)}
-                  aria-label={rightMuted ? 'Unmute duplicate video' : 'Mute duplicate video'}
+                  aria-label={rightMuted ? 'Unmute duplicate' : 'Mute duplicate'}
                   title={rightMuted ? 'Unmute' : 'Mute'}
                 >
                   {rightMuted ? (
-                    <VolumeX size={13} strokeWidth={1.75} aria-hidden="true" />
+                    <VolumeX size={14} strokeWidth={1.5} aria-hidden="true" />
                   ) : (
-                    <Volume2 size={13} strokeWidth={1.75} aria-hidden="true" />
+                    <Volume2 size={14} strokeWidth={1.5} aria-hidden="true" />
                   )}
                 </button>
               </div>
@@ -654,9 +686,12 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
               />
               <VideoMetaBar
                 item={rightItem}
-                roleLabel="Duplicate"
+                roleLabel={selectedPaths?.has(rightItem.path) ? 'Marked' : 'Duplicate'}
                 durationSecs={rightDuration}
                 appliedOffsetSecs={rightBaseOffset}
+                isSelected={Boolean(selectedPaths?.has(rightItem.path))}
+                canSelect={unselectedCount > 1}
+                onToggleTarget={onToggleTarget}
               />
             </section>
           </div>
@@ -670,12 +705,12 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
             >
               {playing ? (
                 <>
-                  <Pause size={13} strokeWidth={1.75} aria-hidden="true" />
+                  <Pause size={14} strokeWidth={1.5} aria-hidden="true" />
                   <span>Pause</span>
                 </>
               ) : (
                 <>
-                  <Play size={13} strokeWidth={1.75} aria-hidden="true" />
+                  <Play size={14} strokeWidth={1.5} aria-hidden="true" />
                   <span>Play</span>
                 </>
               )}
@@ -688,7 +723,7 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
             <input
               type="range"
               className="video-scrubber"
-              aria-label="Synchronized video timeline"
+              aria-label="Video timeline"
               min={0}
               max={sharedDuration > 0 ? sharedDuration : 1}
               step={0.1}
@@ -702,14 +737,9 @@ export const DualVideoReviewer: React.FC<DualVideoReviewerProps> = ({ group, onC
               className="dsm-btn dsm-btn-sm"
               onClick={handleAlignOffset}
               disabled={leftError || rightError}
-              title={
-                offsetSecs > 0
-                  ? `Seek both players to matching scene (${formatMmSs(offsetSecs)})`
-                  : 'Seek both players to 00:00'
-              }
             >
-              <Link2 size={13} strokeWidth={1.75} aria-hidden="true" />
-              <span>{offsetSecs > 0 ? `Align Offset (${formatMmSs(offsetSecs)})` : 'Align Offset'}</span>
+              <Link2 size={14} strokeWidth={1.5} aria-hidden="true" />
+              <span>{offsetSecs > 0 ? `Align (${formatMmSs(offsetSecs)})` : 'Align'}</span>
             </button>
           </div>
         </div>

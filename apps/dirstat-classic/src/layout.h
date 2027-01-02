@@ -21,6 +21,34 @@
 #define DS_REPARSE_TAG_CLOUD_MASK    0xFFFF0000u
 #define DS_REPARSE_TAG_CLOUD_PREFIX  0x90000000u
 
+#define DS_LIVE_MAX_BRANCHES         512
+#define DS_LIVE_SNAP_MAX             64
+#define DS_LIVE_NAME_MAX             128
+
+typedef struct {
+    uint32_t name_off;
+    uint16_t name_len;
+    uint8_t is_dir;
+    uint8_t is_overflow;
+    uint8_t color_idx;
+    uint8_t _pad[3];
+    uint64_t size;
+    uint64_t allocated;
+    uint32_t files;
+} DsLiveBranch;
+
+typedef struct {
+    uint64_t size;
+    uint64_t allocated;
+    uint32_t files;
+    uint8_t is_dir;
+    uint8_t is_overflow;
+    uint8_t color_idx;
+    uint8_t _pad;
+    uint16_t name_len;
+    uint16_t name[DS_LIVE_NAME_MAX];
+} DsLiveBranchSnap;
+
 typedef struct {
     int32_t parent;
     int32_t first_child;
@@ -615,6 +643,223 @@ static void ds_format_u32_ascii(uint32_t val, char *out, int cap) {
     int pos = 0;
     for (int i = rn - 1; i >= 0 && pos < cap - 1; i--) out[pos++] = rev[i];
     out[pos] = '\0';
+}
+
+/*
+ * Returns 1 if path refers to a Windows drive root (e.g. "C:", "C:\", "\\?\C:\").
+ * Writes uppercase drive letter to *out_drive_letter when non-NULL.
+ */
+static int ds_is_drive_root_u16(const uint16_t *path, uint16_t *out_drive_letter) {
+    if (!path || !path[0]) return 0;
+    const uint16_t *p = path;
+    size_t len = 0;
+    while (p[len]) len++;
+
+    if (len >= 4 && p[0] == '\\' && p[1] == '\\' && p[2] == '?' && p[3] == '\\') {
+        p += 4;
+        len -= 4;
+    }
+    while (len > 0 && (p[len - 1] == '\\' || p[len - 1] == '/')) len--;
+    if (len != 2 || p[1] != ':') return 0;
+
+    uint16_t ch = p[0];
+    if (ch >= 'a' && ch <= 'z') ch = (uint16_t)(ch - 32);
+    if (ch < 'A' || ch > 'Z') return 0;
+    if (out_drive_letter) *out_drive_letter = ch;
+    return 1;
+}
+
+/* Returns 1 if any path component matches "WinSxS" (ASCII case-insensitive). */
+static int ds_path_in_winsxs_u16(const uint16_t *path) {
+    if (!path) return 0;
+    size_t i = 0;
+    while (path[i]) {
+        while (path[i] == '\\' || path[i] == '/') i++;
+        if (!path[i]) break;
+        size_t start = i;
+        while (path[i] && path[i] != '\\' && path[i] != '/') i++;
+        if (ds_ieq_u16_ascii(path + start, i - start, "winsxs")) return 1;
+    }
+    return 0;
+}
+
+/*
+ * Strips \\?\UNC\ (converting to \\server\...) or \\?\ prefix into out[cap].
+ * Leaves ordinary paths unchanged. Always NUL-terminates when cap > 0.
+ */
+static void ds_strip_extended_prefix_u16(const uint16_t *in, uint16_t *out, size_t cap) {
+    if (!out || cap == 0) return;
+    if (!in) {
+        out[0] = 0;
+        return;
+    }
+    size_t len = 0;
+    while (in[len]) len++;
+
+    size_t pos = 0;
+    const uint16_t *src = in;
+    if (len >= 8 && in[0] == '\\' && in[1] == '\\' && in[2] == '?' && in[3] == '\\' &&
+        ds_ascii_lower16(in[4]) == 'u' && ds_ascii_lower16(in[5]) == 'n' &&
+        ds_ascii_lower16(in[6]) == 'c' && in[7] == '\\') {
+        if (pos + 2 < cap) {
+            out[pos++] = '\\';
+            out[pos++] = '\\';
+        }
+        src = in + 8;
+    } else if (len >= 4 && in[0] == '\\' && in[1] == '\\' && in[2] == '?' && in[3] == '\\') {
+        src = in + 4;
+    }
+
+    while (*src && pos + 1 < cap) {
+        out[pos++] = *src++;
+    }
+    out[pos] = 0;
+}
+
+/* Copies a UTF-16 path into out[cap], keeping "..." + tail when it exceeds cap - 1. */
+static void ds_abbreviate_path_u16(const uint16_t *in, uint16_t *out, size_t cap) {
+    if (!out || cap == 0) return;
+    if (!in) {
+        out[0] = 0;
+        return;
+    }
+    size_t len = 0;
+    while (in[len]) len++;
+
+    if (len < cap) {
+        for (size_t i = 0; i < len; i++) out[i] = in[i];
+        out[len] = 0;
+        return;
+    }
+    if (cap <= 4) {
+        for (size_t i = 0; i + 1 < cap; i++) out[i] = in[i];
+        out[cap - 1] = 0;
+        return;
+    }
+    out[0] = '.';
+    out[1] = '.';
+    out[2] = '.';
+    size_t tail_len = cap - 4;
+    const uint16_t *tail = in + (len - tail_len);
+    for (size_t i = 0; i < tail_len; i++) out[3 + i] = tail[i];
+    out[cap - 1] = 0;
+}
+
+/* Overflow-safe progress ratio in [0..990] permille (clamped below 100% until scan ends). */
+static uint32_t ds_calc_progress_permille(uint64_t cur, uint64_t total) {
+    if (total == 0 || cur == 0) return 0u;
+    if (cur >= total) return 990u;
+    uint64_t p;
+    if (cur <= (UINT64_MAX / 1000ULL)) {
+        p = (cur * 1000ULL) / total;
+    } else {
+        uint64_t denom = total / 1000ULL;
+        p = denom > 0 ? (cur / denom) : 990ULL;
+    }
+    if (p > 990ULL) p = 990ULL;
+    return (uint32_t)p;
+}
+
+/* Overflow-safe share ratio in [0..1000] permille (0.0% .. 100.0%). */
+static uint32_t ds_calc_share_permille(uint64_t part, uint64_t total) {
+    if (total == 0 || part == 0) return 0u;
+    if (part >= total) return 1000u;
+    uint64_t p;
+    if (part <= (UINT64_MAX / 1000ULL)) {
+        p = (part * 1000ULL) / total;
+    } else {
+        uint64_t denom = total / 1000ULL;
+        p = denom > 0 ? (part / denom) : 1000ULL;
+    }
+    if (p > 1000ULL) p = 1000ULL;
+    return (uint32_t)p;
+}
+
+static int ds_live_branch_better(const DsLiveBranch *a, const DsLiveBranch *b) {
+    if (a->size != b->size) return a->size > b->size;
+    if (a->allocated != b->allocated) return a->allocated > b->allocated;
+    if (a->files != b->files) return a->files > b->files;
+    return a->is_dir > b->is_dir;
+}
+
+/* Selects up to max_out branch indices sorted descending by size (with deterministic tie-breakers). */
+static int ds_select_top_live_branches(
+    const DsLiveBranch *branches,
+    int count,
+    int *out_indices,
+    int max_out
+) {
+    if (!branches || !out_indices || count <= 0 || max_out <= 0) return 0;
+    int n = 0;
+    for (int i = 0; i < count; i++) {
+        if (n == max_out && !ds_live_branch_better(&branches[i], &branches[out_indices[n - 1]])) {
+            continue;
+        }
+        int pos = (n < max_out) ? n++ : (max_out - 1);
+        while (pos > 0 && ds_live_branch_better(&branches[i], &branches[out_indices[pos - 1]])) {
+            out_indices[pos] = out_indices[pos - 1];
+            pos--;
+        }
+        out_indices[pos] = i;
+    }
+    return n;
+}
+
+/*
+ * Builds a synthetic flat DsNode tree (node 0 = root, nodes 1..snap_count = branches)
+ * so live scan snapshots render directly through ds_layout_treemap / ds_layout_sunburst_with_scratch.
+ * Returns number of children populated in out_children.
+ */
+static int ds_build_live_nodes(
+    const DsLiveBranchSnap *snaps,
+    int snap_count,
+    uint64_t total_bytes,
+    DsNode *out_nodes,
+    int32_t *out_children
+) {
+    if (!out_nodes || !out_children || !snaps || snap_count <= 0) return 0;
+    if (snap_count > DS_LIVE_SNAP_MAX) snap_count = DS_LIVE_SNAP_MAX;
+
+    uint64_t sum_snaps = 0;
+    for (int i = 0; i < snap_count; i++) {
+        sum_snaps += snaps[i].size;
+    }
+
+    out_nodes[0] = (DsNode){
+        .parent = -1,
+        .first_child = 1,
+        .next_sibling = -1,
+        .size = total_bytes > sum_snaps ? total_bytes : sum_snaps,
+        .allocated = 0,
+        .file_count = 0,
+        .dir_count = 0,
+        .name_off = 0,
+        .name_len = 0,
+        .is_dir = 1,
+        .is_cloud = 0,
+        .deleted = 0,
+        ._pad = 0
+    };
+
+    for (int i = 0; i < snap_count; i++) {
+        out_nodes[i + 1] = (DsNode){
+            .parent = 0,
+            .first_child = -1,
+            .next_sibling = (i + 1 < snap_count) ? (i + 2) : -1,
+            .size = snaps[i].size,
+            .allocated = snaps[i].allocated,
+            .file_count = snaps[i].files,
+            .dir_count = 0,
+            .name_off = 0,
+            .name_len = snaps[i].name_len,
+            .is_dir = snaps[i].is_dir,
+            .is_cloud = 0,
+            .deleted = 0,
+            ._pad = 0
+        };
+        out_children[i] = i + 1;
+    }
+    return snap_count;
 }
 
 #endif /* DIRSTAT_CLASSIC_LAYOUT_H */

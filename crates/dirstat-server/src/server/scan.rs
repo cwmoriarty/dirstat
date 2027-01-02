@@ -11,15 +11,18 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use dirstat_scan::db::{Database, DbError};
-use dirstat_scan::models::{ScanOptions, ScanSnapshot, SnapshotSummary};
-use dirstat_scan::platform::{strip_extended_win_path, to_extended_win_path};
+use dirstat_scan::models::{ScanOptions, ScanPhase, ScanProgress, ScanSnapshot, SnapshotSummary};
+use dirstat_scan::platform::{
+    PlatformOps, RealPlatform, normalize_macos_firmlink_path, strip_extended_win_path,
+    to_extended_win_path,
+};
 use dirstat_scan::product::ProductKind;
-use dirstat_scan::scanner::{ScanError, Scanner};
+use dirstat_scan::scanner::{ScanError, ScanEstimate, Scanner};
 use dirstat_scan::tree_json::{
     DEFAULT_INITIAL_TREE_DEPTH, LARGE_TREE_NODE_THRESHOLD, MAX_CHILDREN_PER_DIR,
     write_snapshot_json_with_depth,
 };
-use dirstat_scan::volumes::lexical_clean;
+use dirstat_scan::volumes::{get_volume_capacity, is_mount_root, lexical_clean};
 use futures_util::stream;
 use serde::Deserialize;
 use serde_json::json;
@@ -31,6 +34,196 @@ use crate::watcher::FsWatcher;
 
 use super::middleware::api_error;
 use super::{AppState, MAX_BODY_LIMIT};
+
+fn normalized_estimate_path(p: &Path) -> PathBuf {
+    normalize_macos_firmlink_path(&strip_extended_win_path(&lexical_clean(p)))
+}
+
+fn paths_equal_os(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.to_string_lossy()
+            .replace('/', "\\")
+            .eq_ignore_ascii_case(&b.to_string_lossy().replace('/', "\\"))
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn paths_match_for_estimate(a: &Path, b: &Path) -> bool {
+    let na = normalized_estimate_path(a);
+    let nb = normalized_estimate_path(b);
+    if paths_equal_os(&na, &nb) {
+        return true;
+    }
+    let ca = std::fs::canonicalize(to_extended_win_path(&na))
+        .ok()
+        .map(|p| normalize_macos_firmlink_path(&strip_extended_win_path(&p)));
+    let cb = std::fs::canonicalize(to_extended_win_path(&nb))
+        .ok()
+        .map(|p| normalize_macos_firmlink_path(&strip_extended_win_path(&p)));
+    if let (Some(ca), Some(cb)) = (ca.as_ref(), cb.as_ref())
+        && paths_equal_os(ca, cb)
+    {
+        return true;
+    }
+    if let Some(ca) = ca.as_ref()
+        && paths_equal_os(ca, &nb)
+    {
+        return true;
+    }
+    if let Some(cb) = cb.as_ref()
+        && paths_equal_os(&na, cb)
+    {
+        return true;
+    }
+    false
+}
+
+fn lookup_snapshot_for_path(db: &Database, path: &Path) -> Option<SnapshotSummary> {
+    let clean = strip_extended_win_path(&lexical_clean(path));
+    let clean_str = clean.to_string_lossy().into_owned();
+    if let Ok(Some(snap)) = db.latest_snapshot_for_root(&clean_str) {
+        return Some(snap);
+    }
+    let norm = normalize_macos_firmlink_path(&clean);
+    if norm != clean {
+        let norm_str = norm.to_string_lossy().into_owned();
+        if let Ok(Some(snap)) = db.latest_snapshot_for_root(&norm_str) {
+            return Some(snap);
+        }
+    }
+    if let Ok(canon) = std::fs::canonicalize(to_extended_win_path(&clean)) {
+        let canon = strip_extended_win_path(&canon);
+        if canon != clean && canon != norm {
+            let canon_str = canon.to_string_lossy().into_owned();
+            if let Ok(Some(snap)) = db.latest_snapshot_for_root(&canon_str) {
+                return Some(snap);
+            }
+            let canon_norm = normalize_macos_firmlink_path(&canon);
+            if canon_norm != canon && canon_norm != clean && canon_norm != norm {
+                let canon_norm_str = canon_norm.to_string_lossy().into_owned();
+                if let Ok(Some(snap)) = db.latest_snapshot_for_root(&canon_norm_str) {
+                    return Some(snap);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Computes a 4-tier priority `ScanEstimate` for `target_path`:
+/// 1. Exact previous snapshot for `target_path` (`"previous_scan"`).
+/// 2. Volume used capacity when `target_path` is a mount root (`"volume_used"`).
+/// 3. Matching entry in an ancestor snapshot's `top_children` up to 3 levels (`"parent_snapshot"`).
+/// 4. Subfolder fallback with `estimated_bytes = 0` and `volume_used_bytes` for volume-share context.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn compute_scan_estimate(db: &Database, target_path: &Path) -> ScanEstimate {
+    compute_scan_estimate_with_platform(db, target_path, None, &RealPlatform)
+}
+
+pub(super) fn compute_scan_estimate_with_platform(
+    db: &Database,
+    target_path: &Path,
+    prev_snap_hint: Option<&SnapshotSummary>,
+    platform: &dyn PlatformOps,
+) -> ScanEstimate {
+    let clean_target = strip_extended_win_path(&lexical_clean(target_path));
+    let vol_cap = get_volume_capacity(&clean_target, platform);
+    let volume_used_bytes = vol_cap.used_bytes;
+
+    // Tier 1: Exact previous snapshot for this root.
+    let prev_owned;
+    let prev_ref = match prev_snap_hint {
+        Some(prev) => Some(prev),
+        None => {
+            prev_owned = lookup_snapshot_for_path(db, &clean_target);
+            prev_owned.as_ref()
+        }
+    };
+    if let Some(prev) = prev_ref
+        && (prev.total_bytes > 0 || prev.total_allocated > 0)
+    {
+        return ScanEstimate {
+            estimated_bytes: prev.total_bytes,
+            estimated_allocated: prev.total_allocated,
+            estimate_source: Some("previous_scan"),
+            volume_used_bytes,
+        };
+    }
+
+    // Tier 2: Mount root check (/, /System/Volumes/Data, /volumeN, /Volumes/*, C:\, D:\).
+    let canon_target = std::fs::canonicalize(to_extended_win_path(&clean_target))
+        .ok()
+        .map(|p| strip_extended_win_path(&p));
+    let target_is_mount = is_mount_root(&clean_target, platform)
+        || canon_target
+            .as_ref()
+            .is_some_and(|c| is_mount_root(c, platform));
+    if target_is_mount && vol_cap.used_bytes > 0 {
+        let non_purgeable = vol_cap.used_bytes.saturating_sub(vol_cap.purgeable_bytes);
+        let estimated_allocated = if non_purgeable > 0 {
+            non_purgeable
+        } else {
+            vol_cap.used_bytes
+        };
+        return ScanEstimate {
+            estimated_bytes: vol_cap.used_bytes,
+            estimated_allocated,
+            estimate_source: Some("volume_used"),
+            volume_used_bytes: vol_cap.used_bytes,
+        };
+    }
+
+    // Tier 3: Ancestor snapshot top_children (up to 3 levels up).
+    let mut ancestor = clean_target.parent();
+    for _ in 0..3 {
+        let Some(anc) = ancestor else {
+            break;
+        };
+        let mut candidates = vec![anc.to_path_buf()];
+        #[cfg(target_os = "macos")]
+        {
+            if anc == Path::new("/") {
+                candidates.push(PathBuf::from("/System/Volumes/Data"));
+            } else if let Ok(rel) = anc.strip_prefix("/")
+                && !rel.as_os_str().is_empty()
+                && !anc.starts_with("/System/Volumes/Data")
+            {
+                candidates.push(Path::new("/System/Volumes/Data").join(rel));
+            }
+        }
+        for cand_anc in candidates {
+            if let Some(summary) = lookup_snapshot_for_path(db, &cand_anc) {
+                for child in &summary.top_children {
+                    if child.size == 0 && child.allocated == 0 {
+                        continue;
+                    }
+                    let child_path = Path::new(&summary.root_path).join(&child.name);
+                    if paths_match_for_estimate(&child_path, &clean_target) {
+                        return ScanEstimate {
+                            estimated_bytes: child.size,
+                            estimated_allocated: child.allocated,
+                            estimate_source: Some("parent_snapshot"),
+                            volume_used_bytes,
+                        };
+                    }
+                }
+            }
+        }
+        ancestor = anc.parent();
+    }
+
+    // Tier 4: Subfolder context fallback — indeterminate progress with live volume share context.
+    ScanEstimate {
+        estimated_bytes: 0,
+        estimated_allocated: 0,
+        estimate_source: None,
+        volume_used_bytes,
+    }
+}
 
 pub(super) struct ScanLaunchGuard(Arc<AtomicBool>);
 
@@ -94,15 +287,17 @@ pub(super) async fn execute_scan_task(
             .unwrap_or_default()
     };
 
-    let clean_str = lexical_clean(&target_path).to_string_lossy().into_owned();
-    let prev_snap: Option<SnapshotSummary> = {
+    let (prev_snap, estimate): (Option<SnapshotSummary>, ScanEstimate) = {
         let db_c = Arc::clone(&db);
-        let root_str = clean_str.clone();
-        tokio::task::spawn_blocking(move || db_c.latest_snapshot_for_root(&root_str))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .flatten()
+        let path_c = target_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let prev = lookup_snapshot_for_path(&db_c, &path_c);
+            let est =
+                compute_scan_estimate_with_platform(&db_c, &path_c, prev.as_ref(), &RealPlatform);
+            (prev, est)
+        })
+        .await
+        .unwrap_or_else(|_| (None, ScanEstimate::default()))
     };
 
     let mut opts = opts_override.unwrap_or_else(|| ScanOptions {
@@ -116,10 +311,8 @@ pub(super) async fn execute_scan_task(
     });
     opts.product = product;
 
-    if opts.estimated_bytes == 0
-        && let Some(ref prev) = prev_snap
-    {
-        opts.estimated_bytes = prev.total_bytes;
+    if opts.estimated_bytes == 0 && estimate.estimated_bytes > 0 {
+        opts.estimated_bytes = estimate.estimated_bytes;
     }
 
     let retention_days = settings.retention_days;
@@ -131,7 +324,7 @@ pub(super) async fn execute_scan_task(
     let save_err_hook = Arc::clone(&last_scan_save_error);
 
     let res = tokio::task::spawn_blocking(move || {
-        sc_clone.scan_path_with_hook(&path_clone, opts, |snapshot| {
+        sc_clone.scan_path_with_estimate_and_hook(&path_clone, opts, estimate, |snapshot| {
             match db_hook.save_snapshot(snapshot) {
                 Ok(saved_id) => {
                     snapshot.id = saved_id;
@@ -180,6 +373,7 @@ pub(super) async fn execute_scan_task(
                         &alert_snapshot,
                         prev_snap.as_ref(),
                         allow_local_webhooks,
+                        product,
                     )
                     .await
                     {
@@ -433,12 +627,55 @@ pub(super) async fn handle_scan(State(state): State<Arc<AppState>>, body: Bytes)
         .await;
     });
 
+    let initial_status = effective_scan_status(&state, Some(&clean_display));
     axum::Json(json!({
         "success": true,
         "message": format!("Scan initiated for {clean_display}"),
-        "status": state.scanner.status(),
+        "status": initial_status,
     }))
     .into_response()
+}
+
+fn effective_scan_status(state: &AppState, pending_root: Option<&str>) -> ScanProgress {
+    let mut status = state.scanner.status();
+    if state.scan_launch_active.load(Ordering::Acquire) {
+        if !status.active {
+            status.active = true;
+            status.phase = ScanPhase::Scanning;
+            status.error.clear();
+            status.scanned_files = 0;
+            status.scanned_dirs = 0;
+            status.scanned_bytes = 0;
+            status.scanned_allocated = 0;
+            status.elapsed_seconds = 0.0;
+            status.scan_rate = 0;
+            status.live_entries.clear();
+            if let Some(root) = pending_root {
+                status.root_path = root.to_string();
+                status.current_path = root.to_string();
+            } else if let Some(ref active_root) = *state
+                .active_scan_root
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+            {
+                let s = active_root.to_string_lossy().into_owned();
+                status.root_path = s.clone();
+                status.current_path = s;
+            }
+        } else if status.phase == ScanPhase::Idle {
+            status.phase = ScanPhase::Scanning;
+        }
+    } else if !status.active
+        && status.error.is_empty()
+        && let Some(save_err) = state
+            .last_scan_save_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    {
+        status.error = save_err;
+    }
+    status
 }
 
 pub(super) async fn handle_scan_cancel(State(state): State<Arc<AppState>>) -> Response {
@@ -451,37 +688,14 @@ pub(super) async fn handle_scan_cancel(State(state): State<Arc<AppState>>) -> Re
 }
 
 pub(super) async fn handle_scan_status(State(state): State<Arc<AppState>>) -> Response {
-    let mut status = state.scanner.status();
-    if state.scan_launch_active.load(Ordering::Acquire) {
-        status.active = true;
-    } else if !status.active
-        && status.error.is_empty()
-        && let Some(save_err) = state
-            .last_scan_save_error
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    {
-        status.error = save_err;
-    }
-    axum::Json(status).into_response()
+    axum::Json(effective_scan_status(&state, None)).into_response()
 }
 
 pub(super) async fn handle_scan_events(
     State(state): State<Arc<AppState>>,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, std::convert::Infallible>>> {
-    let mut initial_status = state.scanner.status();
-    if !initial_status.active
-        && initial_status.error.is_empty()
-        && let Some(save_err) = state
-            .last_scan_save_error
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    {
-        initial_status.error = save_err;
-    }
     let rx = state.scanner.subscribe();
+    let initial_status = effective_scan_status(&state, None);
     let shutdown_rx = state.shutdown_rx.clone();
     let save_err_slot = Arc::clone(&state.last_scan_save_error);
 

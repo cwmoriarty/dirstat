@@ -188,7 +188,7 @@ export function downloadAuditReport(
   .num { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }
   .kpis { display:grid; grid-template-columns:repeat(4,1fr); gap:12px; margin-bottom:22px; }
   .kpi { border:1px solid var(--border); border-radius:5px; padding:10px 12px; background:#fbfcfd; }
-  .kpi-label { font-size:11px; color:var(--muted); text-transform:uppercase; letter-spacing:0.04em; }
+  .kpi-label { font-size:12px; color:var(--muted); }
   .kpi-val { font-size:17px; font-weight:600; margin-top:2px; font-variant-numeric:tabular-nums; }
   .split { display:grid; grid-template-columns:280px 1fr; gap:22px; align-items:start; margin-bottom:24px; }
   h2 { font-size:14px; margin:20px 0 8px; padding-bottom:4px; border-bottom:1px solid var(--border); letter-spacing:-0.01em; }
@@ -216,10 +216,10 @@ export function downloadAuditReport(
   </div>
 
   <div class="kpis">
-    <div class="kpi"><div class="kpi-label">Logical Size</div><div class="kpi-val">${escHtml(formatBytes(snapshot.total_bytes))}</div></div>
-    <div class="kpi"><div class="kpi-label">Allocated</div><div class="kpi-val">${escHtml(formatBytes(snapshot.total_allocated))}</div></div>
-    <div class="kpi"><div class="kpi-label">Files / Folders</div><div class="kpi-val">${snapshot.total_files.toLocaleString()} / ${snapshot.total_dirs.toLocaleString()}</div></div>
-    <div class="kpi"><div class="kpi-label">Scan Time</div><div class="kpi-val">${snapshot.duration_secs.toFixed(2)}s</div></div>
+    <div class="kpi"><div class="kpi-label">Logical</div><div class="kpi-val">${escHtml(formatBytes(snapshot.total_bytes))}</div></div>
+    <div class="kpi"><div class="kpi-label">On disk</div><div class="kpi-val">${escHtml(formatBytes(snapshot.total_allocated))}</div></div>
+    <div class="kpi"><div class="kpi-label">Files / folders</div><div class="kpi-val">${snapshot.total_files.toLocaleString()} / ${snapshot.total_dirs.toLocaleString()}</div></div>
+    <div class="kpi"><div class="kpi-label">Duration</div><div class="kpi-val">${snapshot.duration_secs.toFixed(2)}s</div></div>
   </div>
 
   <div class="split">
@@ -251,8 +251,8 @@ export function downloadAuditReport(
   </table>
 
   <div class="foot">
-    <span>Generated locally by ${escHtml(product.name)} (dirstat.app) — zero cloud upload.</span>
-    <span class="mono">Hardlink savings: ${escHtml(formatBytes(snapshot.hardlink_saved_bytes ?? 0))} · Skipped dirs: ${(snapshot.inaccessible_dirs ?? 0).toLocaleString()}</span>
+    <span>Generated locally by ${escHtml(product.name)} (dirstat.app)</span>
+    <span class="mono">Hardlink savings: ${escHtml(formatBytes(snapshot.hardlink_saved_bytes ?? 0))} · Skipped: ${(snapshot.inaccessible_dirs ?? 0).toLocaleString()}</span>
   </div>
 </div>
 </body>

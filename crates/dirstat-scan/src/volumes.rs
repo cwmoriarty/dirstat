@@ -143,16 +143,37 @@ pub fn discover_volumes(_platform: &dyn PlatformOps) -> Vec<VolumeInfo> {
             }
 
             // Discover mounted external drives under /Volumes on macOS via getfsstat(MNT_NOWAIT)
-            // so stale unmounted directories, MNT_NOBROWSE internal mounts, and hanging network mounts are skipped.
+            // so stale unmounted directories, MNT_DONTBROWSE internal mounts, and hanging network mounts are skipped.
+            // Deduplicate against `/` and `/System/Volumes/Data` by `statfs.f_fsid` rather than a hardcoded name.
             #[cfg(target_os = "macos")]
             {
                 use std::ffi::{CStr, OsStr};
                 use std::os::unix::ffi::OsStrExt;
-                let mut ext_vols: Vec<PathBuf> = crate::platform::macos_getfsstat()
+                let fsid_key = |fsid: libc::fsid_t| -> [i32; 2] {
+                    const _: () = assert!(
+                        std::mem::size_of::<libc::fsid_t>() == std::mem::size_of::<[i32; 2]>()
+                    );
+                    // SAFETY: `libc::fsid_t` is a plain `#[repr(C)]` `[i32; 2]` with no padding.
+                    unsafe { std::mem::transmute::<libc::fsid_t, [i32; 2]>(fsid) }
+                };
+                let all_mounts = crate::platform::macos_getfsstat();
+                let mut system_fsids: std::collections::HashSet<[i32; 2]> =
+                    std::collections::HashSet::new();
+                for st in &all_mounts {
+                    // SAFETY: `f_mntonname` is a NUL-terminated C string from `getfsstat`.
+                    let mnt_bytes = unsafe { CStr::from_ptr(st.f_mntonname.as_ptr()) }.to_bytes();
+                    if mnt_bytes == b"/" || mnt_bytes == b"/System/Volumes/Data" {
+                        system_fsids.insert(fsid_key(st.f_fsid));
+                    }
+                }
+                let mut ext_vols: Vec<PathBuf> = all_mounts
                     .into_iter()
                     .filter_map(|st| {
                         #[allow(clippy::unnecessary_cast)]
                         if (u64::from(st.f_flags) & (libc::MNT_DONTBROWSE as u64)) != 0 {
+                            return None;
+                        }
+                        if system_fsids.contains(&fsid_key(st.f_fsid)) {
                             return None;
                         }
                         // SAFETY: `f_fstypename` and `f_mntonname` are NUL-terminated C strings from `getfsstat`.
@@ -181,7 +202,6 @@ pub fn discover_volumes(_platform: &dyn PlatformOps) -> Vec<VolumeInfo> {
                                 | "xarts"
                                 | "iSCPreboot"
                                 | "Hardware"
-                                | "Macintosh HD"
                         ) || name_str.starts_with('.')
                         {
                             return None;
@@ -224,7 +244,10 @@ pub fn discover_volumes(_platform: &dyn PlatformOps) -> Vec<VolumeInfo> {
                     mounts.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
                     for m in mounts {
                         let mp = m.mount_point.to_string_lossy();
-                        if mp == "/" || is_ignored_linux_mount(&mp, &m.fs_type) {
+                        if mp == "/"
+                            || is_ignored_linux_mount(&mp, &m.fs_type)
+                            || crate::platform::is_network_fstype_name(&m.fs_type)
+                        {
                             continue;
                         }
                         if m.fs_type.eq_ignore_ascii_case("btrfs")
@@ -516,6 +539,9 @@ fn collect_macos_top_folders() -> Vec<SharedFolder> {
 
 #[cfg(any(target_os = "linux", test))]
 fn is_ignored_linux_mount(mount_path: &str, fs_type: &str) -> bool {
+    if crate::platform::is_network_fstype_name(fs_type) {
+        return true;
+    }
     let ignored_fs = matches!(
         fs_type,
         "proc"
@@ -1275,6 +1301,10 @@ mod tests {
         assert!(is_ignored_linux_mount("/sysroot", "btrfs"));
         assert!(is_ignored_linux_mount("/.snapshots", "btrfs"));
         assert!(is_ignored_linux_mount("/mnt/img", "erofs"));
+        assert!(is_ignored_linux_mount("/mnt/nas", "nfs"));
+        assert!(is_ignored_linux_mount("/mnt/nas4", "nfs4"));
+        assert!(is_ignored_linux_mount("/mnt/smb", "cifs"));
+        assert!(is_ignored_linux_mount("/mnt/ssh", "fuse.sshfs"));
         assert!(!is_ignored_linux_mount("/mnt/data", "ext4"));
         assert!(!is_ignored_linux_mount("/home", "btrfs"));
     }

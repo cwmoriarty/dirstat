@@ -17,7 +17,7 @@ pub struct DirCounts {
     pub dirs: u64,
 }
 
-const CHILD_COUNT_MASK: u32 = (1 << 26) - 1;
+pub(crate) const CHILD_COUNT_MASK: u32 = (1 << 26) - 1;
 const FLAG_IS_DIR: u32 = 1 << 26;
 const FLAG_IS_RECYCLE: u32 = 1 << 27;
 const FLAG_IS_SYNO_META: u32 = 1 << 28;
@@ -142,6 +142,42 @@ impl ArenaNode {
             None
         } else {
             Some(NodeId(self.parent))
+        }
+    }
+
+    pub(crate) fn flags_byte(&self) -> u8 {
+        ((self.child_count_flags >> 26) & 0x1f) as u8
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_dst1_parts(
+        size: u64,
+        allocated: u64,
+        mtime: i64,
+        ino: u64,
+        name_off: u32,
+        first_child: u32,
+        parent: u32,
+        child_count: u32,
+        mtime_nsec: u32,
+        name_len: u16,
+        dev_idx: u16,
+        flags: u8,
+    ) -> Self {
+        let child_count_flags =
+            (child_count & CHILD_COUNT_MASK) | ((u32::from(flags & 0x1f)) << 26);
+        Self {
+            size,
+            allocated,
+            mtime,
+            ino,
+            name_off,
+            first_child,
+            parent,
+            child_count_flags,
+            mtime_nsec,
+            name_len,
+            dev_idx,
         }
     }
 }

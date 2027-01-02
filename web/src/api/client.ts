@@ -24,7 +24,7 @@ import type {
   VolumeInfo,
 } from '../types';
 
-export const AUTH_REQUIRED_EVENT = 'syndirstat:auth-required';
+export const AUTH_REQUIRED_EVENT = 'dirstat:auth-required';
 
 /** fetch wrapper: same-origin credentials, and a global signal when the access lock engages. */
 async function api(input: string, init?: RequestInit): Promise<Response> {
@@ -111,6 +111,16 @@ export async function fetchSubtree(path: string, snapshotId?: string): Promise<F
 export async function revealPath(path: string): Promise<void> {
   const res = await postJSON('/api/reveal', { path });
   if (!res.ok) throw await errorFrom(res, 'Failed to reveal path');
+}
+
+export async function openInTerminal(path: string): Promise<void> {
+  const res = await postJSON('/api/terminal', { path });
+  if (!res.ok) throw await errorFrom(res, 'Failed to open terminal');
+}
+
+export async function quickLookPath(path: string): Promise<void> {
+  const res = await postJSON('/api/quicklook', { path });
+  if (!res.ok) throw await errorFrom(res, 'Failed to open Quick Look');
 }
 
 export async function remediateCollector(

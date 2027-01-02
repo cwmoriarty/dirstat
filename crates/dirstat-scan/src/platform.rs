@@ -1438,8 +1438,180 @@ pub fn normalize_macos_firmlink_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+fn strip_macos_data_prefix(path: &Path) -> Option<PathBuf> {
+    const DATA_PREFIX: &str = "/System/Volumes/Data/";
+    let raw = path.to_string_lossy();
+    let rest = raw.strip_prefix(DATA_PREFIX)?;
+    if rest.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(format!("/{rest}")))
+}
+
+fn push_unique_path(variants: &mut Vec<PathBuf>, p: PathBuf) {
+    if !variants.contains(&p) {
+        variants.push(p);
+    }
+}
+
+fn normalize_root_variants(path: &Path, resolve_leaf_canonical: bool) -> Vec<PathBuf> {
+    let clean = strip_extended_win_path(&crate::volumes::lexical_clean(path));
+    let mut variants = Vec::with_capacity(4);
+
+    push_unique_path(&mut variants, clean.clone());
+    if let Some(stripped) = strip_macos_data_prefix(&clean) {
+        push_unique_path(&mut variants, stripped);
+    }
+
+    let resolved = if resolve_leaf_canonical {
+        fs::canonicalize(to_extended_win_path(&clean))
+            .ok()
+            .map(|p| strip_extended_win_path(&p))
+    } else if let (Some(parent), Some(fname)) = (clean.parent(), clean.file_name()) {
+        fs::canonicalize(to_extended_win_path(parent))
+            .ok()
+            .map(|cp| strip_extended_win_path(&cp.join(fname)))
+    } else {
+        None
+    };
+
+    if let Some(res) = resolved {
+        if let Some(stripped) = strip_macos_data_prefix(&res) {
+            push_unique_path(&mut variants, stripped);
+        }
+        push_unique_path(&mut variants, res);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let snapshot = variants.clone();
+        for v in snapshot {
+            let norm = normalize_macos_firmlink_path(&v);
+            if norm != v {
+                push_unique_path(&mut variants, norm);
+            }
+            if let Ok(rel) = v.strip_prefix("/")
+                && !rel.as_os_str().is_empty()
+                && !v.starts_with("/System/Volumes/Data")
+            {
+                let data_cand = Path::new("/System/Volumes/Data").join(rel);
+                if let (Ok(m1), Ok(m2)) =
+                    (fs::symlink_metadata(&v), fs::symlink_metadata(&data_cand))
+                    && m1.dev() == m2.dev()
+                    && m1.ino() == m2.ino()
+                {
+                    push_unique_path(&mut variants, data_cand);
+                }
+            }
+        }
+    }
+
+    variants
+}
+
+fn path_starts_with_os(candidate: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let mut c_comps = candidate.components();
+        for r_comp in root.components() {
+            let Some(c_comp) = c_comps.next() else {
+                return false;
+            };
+            if !c_comp
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&r_comp.as_os_str().to_string_lossy())
+            {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        candidate.starts_with(root)
+    }
+}
+
+fn path_eq_os(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.to_string_lossy()
+            .replace('/', "\\")
+            .eq_ignore_ascii_case(&b.to_string_lossy().replace('/', "\\"))
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+/// Returns `true` if `path` is inside (or equal to) at least one root in `allowed_roots`,
+/// normalizing macOS `/System/Volumes/Data/...` firmlinks on both sides.
+pub fn is_path_in_allowed_roots(path: &Path, allowed_roots: &[PathBuf]) -> bool {
+    if !path.is_absolute() || allowed_roots.is_empty() {
+        return false;
+    }
+    let path_variants = normalize_root_variants(path, false);
+    for root in allowed_roots {
+        if !root.is_absolute() {
+            continue;
+        }
+        let root_variants = normalize_root_variants(root, true);
+        for pv in &path_variants {
+            for rv in &root_variants {
+                if path_starts_with_os(pv, rv) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` if `path` is strictly beneath at least one root in `allowed_roots`
+/// (never equal to any allowed root or its firmlink/canonical equivalent).
+pub fn is_path_strictly_in_allowed_roots(path: &Path, allowed_roots: &[PathBuf]) -> bool {
+    if !path.is_absolute() || allowed_roots.is_empty() {
+        return false;
+    }
+    let path_variants = normalize_root_variants(path, false);
+    let mut inside_any = false;
+    for root in allowed_roots {
+        if !root.is_absolute() {
+            continue;
+        }
+        let root_variants = normalize_root_variants(root, true);
+        for pv in &path_variants {
+            for rv in &root_variants {
+                if path_eq_os(pv, rv) {
+                    return false;
+                }
+                if path_starts_with_os(pv, rv) {
+                    inside_any = true;
+                }
+            }
+        }
+    }
+    inside_any
+}
+
+/// Reveals `path` in the native OS file manager (`open -R` on macOS FinderStat,
+/// `xdg-open` on Linux LinDirStat, `explorer.exe /select,"<path>"` on Windows DirStat).
 /// Refuses symlinks and unsupported products, checks launch errors on macOS, and avoids blocking HTTP workers.
 pub fn reveal_in_file_manager(product: crate::product::ProductKind, path: &Path) -> io::Result<()> {
+    reveal_in_file_manager_safe(product, path, false)
+}
+
+/// Reveals `path` in the native OS file manager. When `allow_leaf_symlink` is `true`,
+/// verifies `symlink_metadata(path)` succeeds without rejecting a leaf symlink and
+/// passes the normalized path directly to the OS file manager (or its parent on Linux).
+pub fn reveal_in_file_manager_safe(
+    product: crate::product::ProductKind,
+    path: &Path,
+    allow_leaf_symlink: bool,
+) -> io::Result<()> {
     use std::process::{Command, Stdio};
 
     if !product.profile().can_reveal_in_os {
@@ -1455,7 +1627,9 @@ pub fn reveal_in_file_manager(product: crate::product::ProductKind, path: &Path)
         ));
     }
     let meta = fs::symlink_metadata(to_extended_win_path(path))?;
-    if meta.file_type().is_symlink() || is_windows_link_reparse_point(path, &meta) {
+    if !allow_leaf_symlink
+        && (meta.file_type().is_symlink() || is_windows_link_reparse_point(path, &meta))
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "refusing to reveal symlink target",
@@ -1500,7 +1674,7 @@ pub fn reveal_in_file_manager(product: crate::product::ProductKind, path: &Path)
                         "no graphical display available (DISPLAY/WAYLAND_DISPLAY not set)",
                     ));
                 }
-                let target_dir = if meta.is_dir() {
+                let target_dir = if !meta.file_type().is_symlink() && meta.is_dir() {
                     path
                 } else {
                     path.parent().unwrap_or(path)
@@ -1562,6 +1736,236 @@ pub fn reveal_in_file_manager(product: crate::product::ProductKind, path: &Path)
             io::ErrorKind::Unsupported,
             "reveal in file manager is not supported on SynDirStat",
         )),
+    }
+}
+
+/// Opens a native OS terminal with its working directory set to `dir` (using `.current_dir(dir)`
+/// with zero shell interpolation). Unsupported on `SynDirStat`.
+pub fn open_in_terminal(product: crate::product::ProductKind, dir: &Path) -> io::Result<()> {
+    use std::process::{Command, Stdio};
+
+    if !product.profile().can_open_terminal {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "open in terminal is not supported on this product",
+        ));
+    }
+    if !dir.is_absolute() || dir.to_string_lossy().starts_with('-') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "open in terminal requires an absolute non-option directory path",
+        ));
+    }
+    let meta = fs::symlink_metadata(to_extended_win_path(dir))?;
+    if meta.file_type().is_symlink() || is_windows_link_reparse_point(dir, &meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to open terminal on symlink target",
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "open in terminal target must be a directory",
+        ));
+    }
+
+    match product {
+        crate::product::ProductKind::FinderStat => {
+            #[cfg(target_os = "macos")]
+            {
+                let target_dir = normalize_macos_firmlink_path(dir);
+                let out = Command::new("/usr/bin/open")
+                    .args(["-b", "com.apple.Terminal", "--"])
+                    .arg(&target_dir)
+                    .current_dir(&target_dir)
+                    .stdin(Stdio::null())
+                    .output()?;
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    return Err(io::Error::other(if stderr.is_empty() {
+                        format!("open Terminal exited with status {}", out.status)
+                    } else {
+                        stderr
+                    }));
+                }
+                Ok(())
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (dir, Command::new::<&str>, Stdio::null);
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Open in Terminal requires macOS for FinderStat",
+                ))
+            }
+        }
+        crate::product::ProductKind::DirStat => {
+            #[cfg(windows)]
+            {
+                let clean_dir = strip_extended_win_path(dir);
+                let candidates: &[(&str, &[&str])] = &[
+                    ("wt.exe", &["-d", "."]),
+                    ("powershell.exe", &["-NoExit"]),
+                    ("cmd.exe", &[]),
+                ];
+                for &(exe, args) in candidates {
+                    match Command::new(exe)
+                        .args(args)
+                        .current_dir(&clean_dir)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                    {
+                        Ok(mut child) => {
+                            std::thread::spawn(move || {
+                                let _ = child.wait();
+                            });
+                            return Ok(());
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "no Windows terminal executable found",
+                ))
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (dir, Command::new::<&str>, Stdio::null);
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Open in Terminal requires Windows for DirStat",
+                ))
+            }
+        }
+        crate::product::ProductKind::LinDirStat => {
+            #[cfg(target_os = "linux")]
+            {
+                if !has_linux_graphical_display() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "no graphical display available (DISPLAY/WAYLAND_DISPLAY not set)",
+                    ));
+                }
+                let mut candidates: Vec<std::ffi::OsString> = Vec::with_capacity(9);
+                if let Some(env_term) = std::env::var_os("TERMINAL")
+                    && !env_term.is_empty()
+                {
+                    candidates.push(env_term);
+                }
+                for bin in [
+                    "x-terminal-emulator",
+                    "gnome-terminal",
+                    "konsole",
+                    "xfce4-terminal",
+                    "kitty",
+                    "alacritty",
+                    "foot",
+                    "xterm",
+                ] {
+                    candidates.push(std::ffi::OsString::from(bin));
+                }
+                for bin in candidates {
+                    match Command::new(&bin)
+                        .current_dir(dir)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                    {
+                        Ok(mut child) => {
+                            std::thread::spawn(move || {
+                                let _ = child.wait();
+                            });
+                            return Ok(());
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "no supported Linux terminal emulator found",
+                ))
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (dir, Command::new::<&str>, Stdio::null);
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Open in Terminal requires Linux for LinDirStat",
+                ))
+            }
+        }
+        crate::product::ProductKind::SynDirStat => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "open in terminal is not supported on SynDirStat",
+        )),
+    }
+}
+
+#[cfg(target_os = "macos")]
+static QL_CHILD: Mutex<Option<std::process::Child>> = Mutex::new(None);
+
+/// Opens macOS Quick Look (`qlmanage -p`) for `path` on `FinderStat`, rejecting symlinks
+/// and offline cloud-only placeholders, and replacing any previously spawned Quick Look child.
+pub fn quick_look_file(product: crate::product::ProductKind, path: &Path) -> io::Result<()> {
+    if !product.profile().can_quick_look {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Quick Look is only supported on macOS FinderStat",
+        ));
+    }
+    if !path.is_absolute() || path.to_string_lossy().starts_with('-') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Quick Look requires an absolute non-option path",
+        ));
+    }
+    let meta = fs::symlink_metadata(to_extended_win_path(path))?;
+    if meta.file_type().is_symlink() || is_windows_link_reparse_point(path, &meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to preview symlink target",
+        ));
+    }
+    if is_cloud_placeholder_meta(&meta) || is_cloud_placeholder(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Cloud-only file cannot be previewed without downloading",
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::{Command, Stdio};
+        let target = normalize_macos_firmlink_path(path);
+        let mut guard = QL_CHILD.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut prev) = guard.take() {
+            let _ = prev.kill();
+            let _ = prev.wait();
+        }
+        let child = Command::new("/usr/bin/qlmanage")
+            .arg("-p")
+            .arg(&target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        *guard = Some(child);
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Quick Look requires macOS",
+        ))
     }
 }
 
@@ -1813,16 +2217,44 @@ pub fn open_full_disk_access_settings(product: crate::product::ProductKind) -> i
     }
 }
 
+/// Returns `true` if `meta` belongs to an offline cloud placeholder (macOS `SF_DATALESS` or
+/// Windows OneDrive/Cloud Files `RECALL_ON_DATA_ACCESS` / `RECALL_ON_OPEN` / `OFFLINE`).
+/// Reuses already-fetched metadata to avoid an extra `lstat` / `GetFileAttributesW` syscall.
+pub fn is_cloud_placeholder_meta(meta: &fs::Metadata) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        const SF_DATALESS: u32 = 0x4000_0000;
+        (meta.st_flags() & SF_DATALESS) != 0
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+        const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+        const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+        let attrs = meta.file_attributes();
+        (attrs
+            & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+                | FILE_ATTRIBUTE_RECALL_ON_OPEN
+                | FILE_ATTRIBUTE_OFFLINE))
+            != 0
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
 /// Returns `true` if `path` is an offline cloud placeholder (macOS `SF_DATALESS` or
 /// Windows OneDrive/Cloud Files `RECALL_ON_DATA_ACCESS` / `RECALL_ON_OPEN` / `OFFLINE`).
 /// Opening such files would force the OS to download remote data onto disk.
 pub fn is_cloud_placeholder(path: &Path) -> bool {
     #[cfg(target_os = "macos")]
     {
-        use std::os::macos::fs::MetadataExt;
-        const SF_DATALESS: u32 = 0x4000_0000;
         std::fs::symlink_metadata(path)
-            .map(|m| (m.st_flags() & SF_DATALESS) != 0)
+            .map(|m| is_cloud_placeholder_meta(&m))
             .unwrap_or(false)
     }
 
@@ -1884,6 +2316,55 @@ pub fn is_cloud_sync_path(path: &Path) -> Option<&'static str> {
     None
 }
 
+#[cfg(windows)]
+pub(crate) fn file_dev_ino_nlink_win(path: &Path) -> Option<(u64, u64, u64)> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        GetFileInformationByHandle, OPEN_EXISTING,
+    };
+    let ext = to_extended_win_path(path);
+    let mut wide: Vec<u16> = ext.as_os_str().encode_wide().collect();
+    wide.push(0);
+    // SAFETY: `wide` is valid NUL-terminated UTF-16; desired access 0 reads metadata only.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
+    // SAFETY: `handle` is valid and `info` is valid writable storage.
+    let ok = unsafe { GetFileInformationByHandle(handle, info.as_mut_ptr()) };
+    // SAFETY: closing owned handle returned by `CreateFileW`.
+    unsafe {
+        CloseHandle(handle);
+    }
+    if ok == 0 {
+        return None;
+    }
+    // SAFETY: `GetFileInformationByHandle` succeeded.
+    let info = unsafe { info.assume_init() };
+    let dev = u64::from(info.dwVolumeSerialNumber);
+    let ino = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    let nlink = u64::from(info.nNumberOfLinks.max(1));
+    if ino == 0 {
+        None
+    } else {
+        Some((dev, ino, nlink))
+    }
+}
+
 /// Returns `(dev, ino, nlink)` uniquely identifying the underlying file on Unix (via `stat`)
 /// and Windows NTFS/ReFS (via `GetFileInformationByHandle`). Returns `None` if the
 /// filesystem does not expose a stable non-zero file index (e.g. FAT32).
@@ -1896,52 +2377,8 @@ pub fn file_dev_ino_nlink(path: &Path, meta: &fs::Metadata) -> Option<(u64, u64,
     }
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-        use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS,
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-            GetFileInformationByHandle, OPEN_EXISTING,
-        };
         let _ = meta;
-        let ext = to_extended_win_path(path);
-        let mut wide: Vec<u16> = ext.as_os_str().encode_wide().collect();
-        wide.push(0);
-        // SAFETY: `wide` is valid NUL-terminated UTF-16; desired access 0 reads metadata only.
-        let handle = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                0,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                std::ptr::null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return None;
-        }
-        let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
-        // SAFETY: `handle` is valid and `info` is valid writable storage.
-        let ok = unsafe { GetFileInformationByHandle(handle, info.as_mut_ptr()) };
-        // SAFETY: closing owned handle returned by `CreateFileW`.
-        unsafe {
-            CloseHandle(handle);
-        }
-        if ok == 0 {
-            return None;
-        }
-        // SAFETY: `GetFileInformationByHandle` succeeded.
-        let info = unsafe { info.assume_init() };
-        let dev = u64::from(info.dwVolumeSerialNumber);
-        let ino = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-        let nlink = u64::from(info.nNumberOfLinks.max(1));
-        if ino == 0 {
-            None
-        } else {
-            Some((dev, ino, nlink))
-        }
+        file_dev_ino_nlink_win(path)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -2377,6 +2814,107 @@ mod tests {
         #[cfg(not(target_os = "macos"))]
         {
             assert_eq!(has_macos_full_disk_access(), None);
+        }
+    }
+
+    #[test]
+    fn allowed_roots_handles_macos_firmlink_equivalence_and_strict_checks() {
+        let roots = vec![PathBuf::from("/Users/alice")];
+        assert!(is_path_in_allowed_roots(
+            Path::new("/System/Volumes/Data/Users/alice/Downloads/f.zip"),
+            &roots
+        ));
+        assert!(is_path_strictly_in_allowed_roots(
+            Path::new("/System/Volumes/Data/Users/alice/Downloads/f.zip"),
+            &roots
+        ));
+        assert!(is_path_in_allowed_roots(
+            Path::new("/System/Volumes/Data/Users/alice"),
+            &roots
+        ));
+        assert!(!is_path_strictly_in_allowed_roots(
+            Path::new("/System/Volumes/Data/Users/alice"),
+            &roots
+        ));
+        assert!(!is_path_in_allowed_roots(
+            Path::new("/System/Volumes/Data/Users/alice2/f.zip"),
+            &roots
+        ));
+
+        let data_roots = vec![PathBuf::from("/System/Volumes/Data/Users/alice")];
+        assert!(is_path_in_allowed_roots(
+            Path::new("/Users/alice/Documents/a.txt"),
+            &data_roots
+        ));
+        assert!(!is_path_strictly_in_allowed_roots(
+            Path::new("/Users/alice"),
+            &data_roots
+        ));
+    }
+
+    #[test]
+    fn open_in_terminal_quick_look_and_reveal_safe_enforce_product_and_input_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sample.txt");
+        fs::write(&file, b"hi").unwrap();
+
+        // SynDirStat must reject terminal, quick look, and reveal
+        assert_eq!(
+            open_in_terminal(crate::product::ProductKind::SynDirStat, dir.path())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            quick_look_file(crate::product::ProductKind::SynDirStat, &file)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            quick_look_file(crate::product::ProductKind::LinDirStat, &file)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            reveal_in_file_manager_safe(crate::product::ProductKind::SynDirStat, &file, true)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+
+        // open_in_terminal rejects non-directory and option-like paths
+        assert_eq!(
+            open_in_terminal(crate::product::ProductKind::FinderStat, &file)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            open_in_terminal(crate::product::ProductKind::FinderStat, Path::new("-rf"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // Symlinks rejected when allow_leaf_symlink = false and for Quick Look / Terminal
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.txt");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert_eq!(
+                reveal_in_file_manager_safe(crate::product::ProductKind::FinderStat, &link, false)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                quick_look_file(crate::product::ProductKind::FinderStat, &link)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
         }
     }
 }

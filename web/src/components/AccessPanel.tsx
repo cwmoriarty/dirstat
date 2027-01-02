@@ -12,7 +12,7 @@ interface AccessPanelProps {
 
 type Mode = 'idle' | 'enable' | 'change' | 'disable';
 
-export const AccessPanel: React.FC<AccessPanelProps> = ({ product, enabled, onChanged, onSignedOut }) => {
+export const AccessPanel: React.FC<AccessPanelProps> = ({ enabled, onChanged, onSignedOut }) => {
   const [mode, setMode] = useState<Mode>('idle');
   const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
@@ -47,7 +47,7 @@ export const AccessPanel: React.FC<AccessPanelProps> = ({ product, enabled, onCh
       onChanged(nowEnabled);
       setMessage({
         kind: 'ok',
-        text: removing ? 'Access password removed' : mode === 'change' ? 'Password changed. Other browsers were signed out.' : 'Access password turned on',
+        text: removing ? 'Password removed' : mode === 'change' ? 'Password changed' : 'Password enabled',
       });
       reset();
     } catch (err: unknown) {
@@ -67,34 +67,33 @@ export const AccessPanel: React.FC<AccessPanelProps> = ({ product, enabled, onCh
       <h3>Access</h3>
 
       <div className="setting-row">
-        <div style={{ display: 'flex', gap: '12px', alignItems: 'flex-start' }}>
-          <span className={enabled ? 'text-positive' : 'text-warn'} style={{ marginTop: '2px' }}>
-            {enabled ? <ShieldCheck size={18} strokeWidth={1.5} /> : <ShieldOff size={18} strokeWidth={1.5} />}
+        <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+          <span className={enabled ? 'text-positive' : 'text-warn'}>
+            {enabled ? (
+              <ShieldCheck size={16} strokeWidth={1.5} aria-hidden="true" />
+            ) : (
+              <ShieldOff size={16} strokeWidth={1.5} aria-hidden="true" />
+            )}
           </span>
-          <div>
-            <div className="setting-title">Access password {enabled ? 'on' : 'off'}</div>
-            <div className="setting-desc">
-              {enabled
-                ? 'Folder and file names are only visible after signing in. Sessions last 30 days.'
-                : product.platform === 'synology'
-                  ? `Anyone who can reach this NAS on port ${product.default_port} can browse folder and file names.`
-                  : `Anyone who can reach this server on port ${product.default_port} can browse folder and file names.`}
-            </div>
-          </div>
+          <div className="setting-title">Password {enabled ? 'on' : 'off'}</div>
         </div>
         {mode === 'idle' && (
           <div style={{ display: 'flex', gap: '8px', flexShrink: 0 }}>
             {enabled ? (
               <>
-                <button type="button" className="dsm-btn" onClick={() => reset('change')}>Change</button>
-                <button type="button" className="dsm-btn" onClick={() => reset('disable')}>Turn off</button>
-                <button type="button" className="dsm-btn" onClick={handleSignOut}>
-                  <LogOut size={14} strokeWidth={1.5} />
+                <button type="button" className="dsm-btn dsm-btn-sm" onClick={() => reset('change')}>
+                  Change
+                </button>
+                <button type="button" className="dsm-btn dsm-btn-sm" onClick={() => reset('disable')}>
+                  Turn off
+                </button>
+                <button type="button" className="dsm-btn dsm-btn-sm" onClick={handleSignOut}>
+                  <LogOut size={14} strokeWidth={1.5} aria-hidden="true" />
                   <span>Sign out</span>
                 </button>
               </>
             ) : (
-              <button type="button" className="dsm-btn dsm-btn-primary" onClick={() => reset('enable')}>
+              <button type="button" className="dsm-btn dsm-btn-primary dsm-btn-sm" onClick={() => reset('enable')}>
                 Set password
               </button>
             )}
@@ -131,8 +130,8 @@ export const AccessPanel: React.FC<AccessPanelProps> = ({ product, enabled, onCh
               <input
                 type="password"
                 className="dsm-input"
-                placeholder="Confirm new password"
-                aria-label="Confirm new password"
+                placeholder="Confirm password"
+                aria-label="Confirm password"
                 autoComplete="new-password"
                 value={confirm}
                 onChange={(e) => setConfirm(e.target.value)}
@@ -145,7 +144,7 @@ export const AccessPanel: React.FC<AccessPanelProps> = ({ product, enabled, onCh
               className={`dsm-btn ${mode === 'disable' ? 'dsm-btn-danger' : 'dsm-btn-primary'}`}
               disabled={busy}
             >
-              {mode === 'enable' ? 'Turn on' : mode === 'change' ? 'Save password' : 'Remove password'}
+              {mode === 'enable' ? 'Enable' : mode === 'change' ? 'Save' : 'Remove'}
             </button>
             <button type="button" className="dsm-btn" onClick={() => reset()} disabled={busy}>
               Cancel
@@ -155,14 +154,14 @@ export const AccessPanel: React.FC<AccessPanelProps> = ({ product, enabled, onCh
       )}
 
       {message && (
-        <div className={message.kind === 'ok' ? 'text-positive' : 'text-danger'} style={{ fontSize: '12px', marginTop: '8px' }}>
+        <div
+          className={message.kind === 'ok' ? 'text-positive' : 'text-danger'}
+          style={{ fontSize: '12px', marginTop: '8px' }}
+          role="status"
+        >
           {message.text}
         </div>
       )}
-
-      <p className="setting-desc" style={{ marginTop: '12px' }}>
-        Forgot the password? Run the binary with <code>--reset-password</code> to clear the lock without losing scan history.
-      </p>
     </div>
   );
 };
