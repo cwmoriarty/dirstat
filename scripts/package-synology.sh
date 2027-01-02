@@ -94,12 +94,7 @@ build_spk() {
 
     # 3. Create package.tgz
     export COPYFILE_DISABLE=1
-    python3 -c "
-import sys
-sys.path.insert(0, '${SCRIPT_DIR}')
-from build_spk import make_package_tgz
-make_package_tgz('${WORK_DIR}/package', '${WORK_DIR}/package.tgz')
-"
+    python3 "${SCRIPT_DIR}/build_spk.py" --make-tgz "${WORK_DIR}/package" "${WORK_DIR}/package.tgz"
 
     # 4. Checksum & INFO
     local PKG_CHECKSUM

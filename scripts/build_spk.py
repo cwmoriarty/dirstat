@@ -3,18 +3,9 @@
 SynDirStat SPK Packager for Synology DSM 7
 Constructs true POSIX GNU tar SPK archives compatible with Synology DSM Package Center.
 """
-import hashlib
 import os
-import shutil
 import sys
 import tarfile
-
-def get_md5(filepath):
-    h = hashlib.md5()
-    with open(filepath, "rb") as f:
-        while chunk := f.read(65536):
-            h.update(chunk)
-    return h.hexdigest()
 
 def make_package_tgz(package_content_dir, output_file):
     with tarfile.open(output_file, "w:gz", format=tarfile.GNU_FORMAT) as tar:
@@ -86,7 +77,7 @@ def assemble_spk(work_dir, output_spk):
                         sub_ti.gid = 0
                         sub_ti.uname = "root"
                         sub_ti.gname = "root"
-                        if "scripts" in rel:
+                        if rel.startswith(f"scripts{os.sep}"):
                             sub_ti.mode = 0o755
                         else:
                             sub_ti.mode = 0o644
@@ -103,9 +94,10 @@ def assemble_spk(work_dir, output_spk):
                     tar.addfile(ti, content)
 
 if __name__ == "__main__":
-    if len(sys.argv) < 3:
-        print("Usage: build_spk.py <work_dir> <output_spk>")
+    if len(sys.argv) == 4 and sys.argv[1] == "--make-tgz":
+        make_package_tgz(sys.argv[2], sys.argv[3])
+    elif len(sys.argv) == 3:
+        assemble_spk(sys.argv[1], sys.argv[2])
+    else:
+        print("Usage: build_spk.py [--make-tgz <package_content_dir> <output_file> | <work_dir> <output_spk>]")
         sys.exit(1)
-    work_dir = sys.argv[1]
-    output_spk = sys.argv[2]
-    assemble_spk(work_dir, output_spk)
