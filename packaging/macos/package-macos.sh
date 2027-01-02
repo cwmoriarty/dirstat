@@ -44,9 +44,16 @@ cp "${ROOT_DIR}/THIRD_PARTY_NOTICES.md" "${APP_DIR}/Contents/Resources/THIRD_PAR
 chmod 644 "${APP_DIR}/Contents/Resources/LICENSE" \
           "${APP_DIR}/Contents/Resources/THIRD_PARTY_NOTICES.md"
 
-# Ad-hoc code sign for clean local launch on Apple Silicon
+# Developer ID code signing (Hardened Runtime + timestamp) when MACOS_SIGN_IDENTITY
+# is provided; otherwise fall back to ad-hoc signing for local Apple Silicon launch.
 if command -v codesign >/dev/null 2>&1; then
-    codesign --force --deep --sign - "${APP_DIR}"
+    if [ -n "${MACOS_SIGN_IDENTITY:-}" ]; then
+        echo ">>> Signing ${APP_DIR} with Developer ID (${MACOS_SIGN_IDENTITY})..."
+        codesign --force --deep --options runtime --timestamp --sign "${MACOS_SIGN_IDENTITY}" "${APP_DIR}"
+        codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
+    else
+        codesign --force --deep --sign - "${APP_DIR}"
+    fi
 fi
 
 echo ">>> Creating disk image ${DMG_PATH}..."
@@ -64,4 +71,27 @@ hdiutil create \
     "${DMG_PATH}"
 
 rm -rf "${STAGE_DIR}"
+
+if [ -n "${MACOS_SIGN_IDENTITY:-}" ] && command -v codesign >/dev/null 2>&1; then
+    echo ">>> Signing disk image ${DMG_PATH}..."
+    codesign --force --timestamp --sign "${MACOS_SIGN_IDENTITY}" "${DMG_PATH}"
+    codesign --verify --verbose=2 "${DMG_PATH}"
+
+    if [ -n "${APPLE_NOTARY_PROFILE:-}" ]; then
+        echo ">>> Submitting ${DMG_PATH} for Apple notarization (keychain profile)..."
+        xcrun notarytool submit "${DMG_PATH}" --keychain-profile "${APPLE_NOTARY_PROFILE}" --wait
+        xcrun stapler staple "${DMG_PATH}"
+        xcrun stapler validate "${DMG_PATH}"
+    elif [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ]; then
+        echo ">>> Submitting ${DMG_PATH} for Apple notarization (Apple ID)..."
+        xcrun notarytool submit "${DMG_PATH}" \
+            --apple-id "${APPLE_ID}" \
+            --team-id "${APPLE_TEAM_ID}" \
+            --password "${APPLE_APP_PASSWORD}" \
+            --wait
+        xcrun stapler staple "${DMG_PATH}"
+        xcrun stapler validate "${DMG_PATH}"
+    fi
+fi
+
 echo ">>> Created ${DMG_PATH} ($(du -h "${DMG_PATH}" | cut -f1))"

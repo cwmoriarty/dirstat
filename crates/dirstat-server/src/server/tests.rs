@@ -4191,3 +4191,117 @@ async fn env_fallbacks_and_gzip_streaming_large_payload() {
     let parsed: Value = serde_json::from_str(&decoded).expect("valid JSON");
     assert_eq!(parsed["total_files"], 800);
 }
+
+#[tokio::test]
+async fn files_endpoint_returns_deep_files_with_filtering_sorting_and_pagination() {
+    let (dir, _state, router) = test_app();
+
+    // No snapshot yet -> 404
+    let (st_empty, _, _) = send_json(&router, Method::GET, "/api/files", None, None).await;
+    assert_eq!(st_empty, StatusCode::NOT_FOUND);
+
+    let root = dir.path().join("deep_files_root");
+    let deep_dir = root.join("d1/d2/d3/d4/d5/d6/d7/d8");
+    fs::create_dir_all(&deep_dir).unwrap();
+    fs::write(deep_dir.join("deep_hog.mkv"), vec![1u8; 20_000]).unwrap();
+    fs::write(root.join("alpha.txt"), vec![2u8; 1_000]).unwrap();
+    fs::write(root.join("mid.mkv"), vec![3u8; 5_000]).unwrap();
+    fs::write(root.join("README"), vec![4u8; 500]).unwrap();
+
+    let (st, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/scan",
+        Some(json!({ "path": root })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    wait_for_scan_done(&router, None, None).await;
+
+    let (st, _, latest) = send_json(&router, Method::GET, "/api/scan/latest", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let snap_id = latest["id"].as_str().unwrap().to_string();
+
+    // Default query returns all 4 files sorted by size desc, including depth-9 deep_hog.mkv.
+    let (st, _, page) = send_json(
+        &router,
+        Method::GET,
+        &format!("/api/files?snapshot_id={snap_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(page["total_matches"], 4);
+    assert_eq!(page["total_bytes"], 26_500);
+    assert_eq!(page["has_more"], false);
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[0]["name"], "deep_hog.mkv");
+    assert_eq!(items[0]["size"], 20_000);
+    assert!(
+        items[0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("d7/d8/deep_hog.mkv")
+            || items[0]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with(r"d7\d8\deep_hog.mkv")
+    );
+
+    // Extension filter (without leading dot) + min_bytes filter
+    let (st, _, mkv) = send_json(
+        &router,
+        Method::GET,
+        &format!("/api/files?snapshot_id={snap_id}&ext=mkv&min_bytes=10000"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mkv["total_matches"], 1);
+    assert_eq!(mkv["total_bytes"], 20_000);
+    assert_eq!(mkv["items"][0]["name"], "deep_hog.mkv");
+
+    // Cross-separator path query finds deep file
+    let (st, _, by_path) = send_json(
+        &router,
+        Method::GET,
+        &format!("/api/files?snapshot_id={snap_id}&q=d8/deep_hog"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(by_path["total_matches"], 1);
+    assert_eq!(by_path["items"][0]["name"], "deep_hog.mkv");
+
+    // Pagination + ascending name sort
+    let (st, _, p1) = send_json(
+        &router,
+        Method::GET,
+        &format!("/api/files?snapshot_id={snap_id}&sort=name&dir=asc&limit=2&offset=0"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(p1["has_more"], true);
+    assert_eq!(p1["items"][0]["name"], "alpha.txt");
+    assert_eq!(p1["items"][1]["name"], "deep_hog.mkv");
+
+    let (st, _, p2) = send_json(
+        &router,
+        Method::GET,
+        &format!("/api/files?snapshot_id={snap_id}&sort=name&dir=asc&limit=2&offset=2"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(p2["has_more"], false);
+    assert_eq!(p2["items"][0]["name"], "mid.mkv");
+    assert_eq!(p2["items"][1]["name"], "README");
+}

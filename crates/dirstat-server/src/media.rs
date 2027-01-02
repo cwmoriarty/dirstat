@@ -956,6 +956,16 @@ fn image_mime_for_ext(ext: &str) -> Option<&'static str> {
         "bmp" => Some("image/bmp"),
         "tiff" | "tif" => Some("image/tiff"),
         "ico" => Some("image/x-icon"),
+        #[cfg(target_os = "macos")]
+        "heic" => Some("image/heic"),
+        #[cfg(target_os = "macos")]
+        "heif" => Some("image/heif"),
+        #[cfg(target_os = "macos")]
+        "avif" => Some("image/avif"),
+        #[cfg(target_os = "macos")]
+        "dng" | "cr2" | "cr3" | "nef" | "arw" | "orf" | "raf" | "rw2" => {
+            Some("application/octet-stream")
+        }
         _ => None,
     }
 }

@@ -13,6 +13,7 @@ use crate::dedupe::{
     fstat_matches, inspect_cached_extent, verify_file_lstat,
 };
 use crate::io_sched::{Cancelled, IoScheduler, ScheduledFile};
+use crate::mih::{BitHashEntry, find_mih_candidates, partition_star_clusters};
 use dirstat_scan::db::Database;
 use dirstat_scan::models::{
     DedupeGroupKind, DedupeMode, DedupeProgress, DuplicateGroup, DuplicateItem, DuplicateReport,
@@ -55,6 +56,12 @@ enum ImageCodecKind {
     Bmp,
     Tiff,
     Ico,
+    #[cfg(target_os = "macos")]
+    Heic,
+    #[cfg(target_os = "macos")]
+    Avif,
+    #[cfg(target_os = "macos")]
+    Raw,
 }
 
 impl ImageCodecKind {
@@ -80,6 +87,26 @@ impl ImageCodecKind {
         } else if ext.eq_ignore_ascii_case("ico") {
             Some(Self::Ico)
         } else {
+            #[cfg(target_os = "macos")]
+            {
+                if ext.eq_ignore_ascii_case("heic") || ext.eq_ignore_ascii_case("heif") {
+                    return Some(Self::Heic);
+                }
+                if ext.eq_ignore_ascii_case("avif") {
+                    return Some(Self::Avif);
+                }
+                if ext.eq_ignore_ascii_case("dng")
+                    || ext.eq_ignore_ascii_case("cr2")
+                    || ext.eq_ignore_ascii_case("cr3")
+                    || ext.eq_ignore_ascii_case("nef")
+                    || ext.eq_ignore_ascii_case("arw")
+                    || ext.eq_ignore_ascii_case("orf")
+                    || ext.eq_ignore_ascii_case("raf")
+                    || ext.eq_ignore_ascii_case("rw2")
+                {
+                    return Some(Self::Raw);
+                }
+            }
             None
         }
     }
@@ -98,14 +125,24 @@ impl ImageCodecKind {
             Self::Bmp => "bmp",
             Self::Tiff => "tiff",
             Self::Ico => "ico",
+            #[cfg(target_os = "macos")]
+            Self::Heic => "heic",
+            #[cfg(target_os = "macos")]
+            Self::Avif => "avif",
+            #[cfg(target_os = "macos")]
+            Self::Raw => "raw",
         }
     }
 
     fn is_lossless_by_format(self, bytes: Option<&[u8]>) -> bool {
         match self {
             Self::Png | Self::Tiff | Self::Bmp => true,
+            #[cfg(target_os = "macos")]
+            Self::Raw => true,
             Self::Webp => bytes.is_some_and(is_webp_lossless),
             Self::Jpeg | Self::Gif | Self::Ico => false,
+            #[cfg(target_os = "macos")]
+            Self::Heic | Self::Avif => false,
         }
     }
 }
@@ -579,44 +616,6 @@ impl<T: Clone> VpTree<T> {
     }
 }
 
-struct UnionFind {
-    parent: Vec<usize>,
-    rank: Vec<u8>,
-}
-
-impl UnionFind {
-    fn new(n: usize) -> Self {
-        Self {
-            parent: (0..n).collect(),
-            rank: vec![0; n],
-        }
-    }
-
-    fn find(&mut self, mut x: usize) -> usize {
-        while self.parent[x] != x {
-            self.parent[x] = self.parent[self.parent[x]];
-            x = self.parent[x];
-        }
-        x
-    }
-
-    fn union(&mut self, a: usize, b: usize) {
-        let ra = self.find(a);
-        let rb = self.find(b);
-        if ra == rb {
-            return;
-        }
-        match self.rank[ra].cmp(&self.rank[rb]) {
-            std::cmp::Ordering::Less => self.parent[ra] = rb,
-            std::cmp::Ordering::Greater => self.parent[rb] = ra,
-            std::cmp::Ordering::Equal => {
-                self.parent[rb] = ra;
-                self.rank[ra] = self.rank[ra].saturating_add(1);
-            }
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 struct ProcessedImage {
     file: FileEntry,
@@ -885,7 +884,6 @@ pub fn find_image_duplicates(
         let done_counter = AtomicUsize::new(0);
         let bytes_counter = AtomicU64::new(0);
         let hash_type = params.hash_type;
-        let flag_corrupt_jpeg = params.flag_corrupt_jpeg;
         let onnx_ref = onnx_embedder.as_deref();
         // Periodically flush computed media signatures to SQLite DURING batch reads so
         // cancelling a large photo library scan preserves already-computed signatures.
@@ -913,7 +911,6 @@ pub fn find_image_duplicates(
                     *codec,
                     hash_type,
                     effective_bits,
-                    flag_corrupt_jpeg,
                     onnx_ref,
                     cancel,
                     buf,
@@ -1068,14 +1065,15 @@ pub fn find_image_duplicates(
         *last = format!("… and {} more warnings omitted", omitted_warnings + 1);
     }
 
-    // Match images that have computed signatures using BK-Tree / VPTree + secondary SSIM verification.
+    // Match images using Pigeonhole MIH (bit hashes) or VP-Tree/Cauchy-Schwarz + secondary SSIM,
+    // partitioned with Star-Pivot clustering to prevent transitive chaining.
     let hashable_indices: Vec<usize> = processed
         .iter()
         .enumerate()
         .filter_map(|(i, p)| p.signature.as_ref().map(|_| i))
         .collect();
 
-    let mut uf = UnionFind::new(processed.len());
+    let mut verified_edges: Vec<(usize, usize, f32)> = Vec::new();
     let mut pair_sims: HashMap<(usize, usize), f32> = HashMap::new();
     let min_ssim = min_ssim_for_threshold(effective_sim);
 
@@ -1083,9 +1081,59 @@ pub fn find_image_duplicates(
         ImageHashType::PHash | ImageHashType::DHash | ImageHashType::WHash => {
             let max_hamming =
                 (((100.0 - effective_sim) / 100.0) * f32::from(effective_bits)).round() as u32;
-            let mut tree = BkTree::new();
-            for (step, &idx) in hashable_indices.iter().enumerate() {
-                if step.is_multiple_of(256)
+            let entries: Vec<BitHashEntry> = hashable_indices
+                .iter()
+                .filter_map(|&idx| match processed[idx].signature {
+                    Some(ParsedSignature::Bit(hash)) => Some(BitHashEntry {
+                        item_idx: idx,
+                        hash,
+                    }),
+                    _ => None,
+                })
+                .collect();
+            let Some(mih_graph) =
+                find_mih_candidates(&entries, effective_bits, max_hamming, cancel)
+            else {
+                emit_cancelled(
+                    "matching",
+                    files_hashed as u64,
+                    files_hashed as u64,
+                    bytes_hashed,
+                    &last_pool_mode,
+                    &on_progress,
+                );
+                return Err("image deduplication cancelled".to_string());
+            };
+
+            // Identical-hash buckets (Hamming distance == 0).
+            for node in &mih_graph.nodes {
+                if node.members.len() < 2 {
+                    continue;
+                }
+                let mut members = node.members.clone();
+                members.sort_unstable();
+                if members.len() <= 32 {
+                    for i in 0..members.len() {
+                        for j in (i + 1)..members.len() {
+                            let (a, b) = (members[i], members[j]);
+                            if verify_thumbnail_pair(&processed[a], &processed[b], min_ssim) {
+                                verified_edges.push((a, b, 100.0));
+                            }
+                        }
+                    }
+                } else {
+                    let head = members[0];
+                    for &m in &members[1..] {
+                        if verify_thumbnail_pair(&processed[head], &processed[m], min_ssim) {
+                            verified_edges.push((head, m, 100.0));
+                        }
+                    }
+                }
+            }
+
+            // Inter-node MIH candidates within `max_hamming`.
+            for (step, edge) in mih_graph.edges.iter().enumerate() {
+                if step.is_multiple_of(512)
                     && check_cancelled(
                         cancel,
                         "matching",
@@ -1098,23 +1146,28 @@ pub fn find_image_duplicates(
                 {
                     return Err("image deduplication cancelled".to_string());
                 }
-                if let Some(ParsedSignature::Bit(ref bh)) = processed[idx].signature {
-                    let hits = tree.query(bh, max_hamming);
-                    for (other_idx, dist) in hits {
-                        if uf.find(idx) != uf.find(other_idx)
-                            && verify_thumbnail_pair(
-                                &processed[idx],
-                                &processed[other_idx],
-                                min_ssim,
-                            )
-                        {
-                            let sim = (1.0 - (dist as f32 / f32::from(effective_bits))) * 100.0;
-                            let key = ordered_pair(idx, other_idx);
-                            pair_sims.insert(key, sim.clamp(0.0, 100.0));
-                            uf.union(idx, other_idx);
+                let sim = ((1.0 - (f32::from(edge.dist) / f32::from(effective_bits))) * 100.0)
+                    .clamp(0.0, 100.0);
+                let ma = &mih_graph.nodes[edge.u].members;
+                let mb = &mih_graph.nodes[edge.v].members;
+                if ma.len() * mb.len() <= 64 {
+                    for &a in ma {
+                        for &b in mb {
+                            if verify_thumbnail_pair(&processed[a], &processed[b], min_ssim) {
+                                let (lo, hi) = ordered_pair(a, b);
+                                verified_edges.push((lo, hi, sim));
+                            }
                         }
                     }
-                    tree.insert(idx, *bh);
+                } else if verify_thumbnail_pair(&processed[ma[0]], &processed[mb[0]], min_ssim) {
+                    for &b in mb {
+                        let (lo, hi) = ordered_pair(ma[0], b);
+                        verified_edges.push((lo, hi, sim));
+                    }
+                    for &a in &ma[1..] {
+                        let (lo, hi) = ordered_pair(a, mb[0]);
+                        verified_edges.push((lo, hi, sim));
+                    }
                 }
             }
         }
@@ -1153,12 +1206,10 @@ pub fn find_image_duplicates(
                 let hits = vp.query(&idx, max_dist, &haar_dist);
                 for (other_idx, dist) in hits {
                     if idx < other_idx
-                        && uf.find(idx) != uf.find(other_idx)
                         && verify_thumbnail_pair(&processed[idx], &processed[other_idx], min_ssim)
                     {
                         let sim = ((1.0 - dist) * 100.0).clamp(0.0, 100.0);
-                        pair_sims.insert((idx, other_idx), sim);
-                        uf.union(idx, other_idx);
+                        verified_edges.push((idx, other_idx, sim));
                     }
                 }
             }
@@ -1216,9 +1267,6 @@ pub fn find_image_duplicates(
                     let bn_i = block_norms[i];
                     for j in (i + 1)..vn {
                         let idx_j = valid_indices[j];
-                        if uf.find(idx_i) == uf.find(idx_j) {
-                            continue;
-                        }
                         // Exact Cauchy-Schwarz upper bound across 4 quadrants:
                         // dot(a, b) <= sum_k ||a_k||_2 * ||b_k||_2.
                         let bn_j = block_norms[j];
@@ -1239,8 +1287,8 @@ pub fn find_image_duplicates(
                                     min_ssim,
                                 ))
                         {
-                            pair_sims.insert(ordered_pair(idx_i, idx_j), cos_sim * 100.0);
-                            uf.union(idx_i, idx_j);
+                            let (lo, hi) = ordered_pair(idx_i, idx_j);
+                            verified_edges.push((lo, hi, cos_sim * 100.0));
                         }
                     }
                 }
@@ -1248,17 +1296,24 @@ pub fn find_image_duplicates(
         }
     }
 
-    let mut components: HashMap<usize, Vec<usize>> = HashMap::new();
-    for &idx in &hashable_indices {
-        components.entry(uf.find(idx)).or_default().push(idx);
+    for &(a, b, sim) in &verified_edges {
+        pair_sims
+            .entry(ordered_pair(a, b))
+            .and_modify(|s| *s = s.max(sim))
+            .or_insert(sim);
     }
-    components.retain(|_, members| members.len() >= 2);
+
+    let clusters: Vec<Vec<usize>> = partition_star_clusters(&verified_edges)
+        .into_iter()
+        .map(|c| c.members)
+        .filter(|members| members.len() >= 2)
+        .collect();
 
     let mut extent_cache: HashMap<PathBuf, ExtentSummary> = HashMap::new();
-    let mut used_group_ids: HashSet<String> = HashSet::with_capacity(components.len());
-    let mut groups: Vec<DuplicateGroup> = Vec::with_capacity(components.len());
+    let mut used_group_ids: HashSet<String> = HashSet::with_capacity(clusters.len());
+    let mut groups: Vec<DuplicateGroup> = Vec::with_capacity(clusters.len());
 
-    for (_, mut members) in components {
+    for mut members in clusters {
         members.sort_unstable();
         let mut group_edge_sims = Vec::new();
         for a_pos in 0..members.len() {
@@ -1307,8 +1362,12 @@ pub fn find_image_duplicates(
                     lossless: p.lossless,
                     exif_timestamp: p.exif_timestamp,
                     exif_fields: p.exif_fields,
-                    corrupt: p.corrupt,
-                    defect_reason: p.corrupt_reason.clone(),
+                    corrupt: params.flag_corrupt_jpeg && p.corrupt,
+                    defect_reason: if params.flag_corrupt_jpeg {
+                        p.corrupt_reason.clone()
+                    } else {
+                        None
+                    },
                     physical_non_shared: Some(
                         ext_summary.physical_non_shared.min(p.file.scan_size),
                     ),
@@ -1423,7 +1482,6 @@ fn read_and_fingerprint_image(
     codec: ImageCodecKind,
     hash_type: ImageHashType,
     hash_bits: u16,
-    flag_corrupt_jpeg: bool,
     onnx_embedder: Option<&OnnxEmbedder>,
     cancel: &AtomicBool,
     buf: &mut [u8],
@@ -1462,19 +1520,62 @@ fn read_and_fingerprint_image(
     let mut corrupt = false;
     let mut corrupt_reason: Option<String> = None;
 
-    if flag_corrupt_jpeg
-        && codec == ImageCodecKind::Jpeg
+    // Always inspect JPEG integrity so toggling `flag_corrupt_jpeg` never serves stale cache rows.
+    if codec == ImageCodecKind::Jpeg
         && let Some(reason) = inspect_jpeg_header_and_eoi(&bytes)
     {
         corrupt = true;
         corrupt_reason = Some(reason);
     }
 
+    #[cfg(target_os = "macos")]
+    if matches!(
+        codec,
+        ImageCodecKind::Heic | ImageCodecKind::Avif | ImageCodecKind::Raw
+    ) {
+        let Ok(decoded) = crate::macos_imageio::decode_with_imageio(&bytes, 512) else {
+            return Ok(Some(ProcessedImage {
+                file: file_entry.clone(),
+                codec,
+                width: None,
+                height: None,
+                lossless: codec.is_lossless_by_format(Some(&bytes)),
+                exif_fields: exif_info.fields_count,
+                exif_timestamp: exif_info.timestamp,
+                corrupt: true,
+                corrupt_reason: Some("unable to decode macOS ImageIO asset".to_string()),
+                signature: None,
+                thumb: None,
+            }));
+        };
+        let thumb_img = decoded
+            .image
+            .resize_exact(THUMB_SIZE as u32, THUMB_SIZE as u32, FilterType::Lanczos3)
+            .to_luma8();
+        let mut thumb = [0u8; THUMB_BYTES];
+        thumb.copy_from_slice(thumb_img.as_raw());
+        let signature =
+            compute_image_signature(&decoded.image, &thumb, hash_type, hash_bits, onnx_embedder);
+        return Ok(Some(ProcessedImage {
+            file: file_entry.clone(),
+            codec,
+            width: Some(decoded.original_width),
+            height: Some(decoded.original_height),
+            lossless: codec.is_lossless_by_format(Some(&bytes)),
+            exif_fields: exif_info.fields_count,
+            exif_timestamp: exif_info.timestamp,
+            corrupt: false,
+            corrupt_reason: None,
+            signature,
+            thumb: Some(thumb),
+        }));
+    }
+
     let decoded = decode_image_with_fallback(&bytes, codec, corrupt_reason.as_deref());
     let img_opt = match decoded {
         Ok(img) => Some(img),
         Err(err_reason) => {
-            if codec == ImageCodecKind::Jpeg && flag_corrupt_jpeg {
+            if codec == ImageCodecKind::Jpeg {
                 corrupt = true;
                 if corrupt_reason.is_none() {
                     corrupt_reason = Some(err_reason);
@@ -1502,11 +1603,7 @@ fn read_and_fingerprint_image(
 
     // Inspect 8x8 JPEG MCU boundaries BEFORE applying EXIF orientation so non-mod-8
     // rotations/flips cannot shift the native JPEG block grid off `x % 8 == 0`.
-    if flag_corrupt_jpeg
-        && codec == ImageCodecKind::Jpeg
-        && !corrupt
-        && has_extreme_jpeg_blockiness(&img)
-    {
+    if codec == ImageCodecKind::Jpeg && !corrupt && has_extreme_jpeg_blockiness(&img) {
         corrupt = true;
         corrupt_reason = Some("extreme JPEG blockiness".to_string());
     }
@@ -1664,6 +1761,14 @@ fn decode_image_with_fallback(
     codec: ImageCodecKind,
     defect_hint: Option<&str>,
 ) -> Result<DynamicImage, String> {
+    #[cfg(target_os = "macos")]
+    if matches!(
+        codec,
+        ImageCodecKind::Heic | ImageCodecKind::Avif | ImageCodecKind::Raw
+    ) {
+        return crate::macos_imageio::decode_with_imageio(bytes, 2048).map(|d| d.image);
+    }
+
     let format = match codec {
         ImageCodecKind::Jpeg => image::ImageFormat::Jpeg,
         ImageCodecKind::Png => image::ImageFormat::Png,
@@ -1672,6 +1777,8 @@ fn decode_image_with_fallback(
         ImageCodecKind::Bmp => image::ImageFormat::Bmp,
         ImageCodecKind::Tiff => image::ImageFormat::Tiff,
         ImageCodecKind::Ico => image::ImageFormat::Ico,
+        #[cfg(target_os = "macos")]
+        ImageCodecKind::Heic | ImageCodecKind::Avif | ImageCodecKind::Raw => unreachable!(),
     };
     if let Ok(img) = decode_bytes_with_limits(bytes, Some(format)) {
         return Ok(img);
@@ -1915,6 +2022,23 @@ pub fn render_oriented_image_preview(
 ) -> Result<(Vec<u8>, &'static str), String> {
     let codec =
         ImageCodecKind::from_path(path).ok_or_else(|| "unsupported image extension".to_string())?;
+    let clamped_dim = max_dim.clamp(64, 2048);
+
+    #[cfg(target_os = "macos")]
+    if matches!(
+        codec,
+        ImageCodecKind::Heic | ImageCodecKind::Avif | ImageCodecKind::Raw
+    ) {
+        let decoded = crate::macos_imageio::decode_with_imageio(bytes, clamped_dim)?;
+        let rgb = decoded.image.to_rgb8();
+        let mut out = Vec::new();
+        let mut cursor = Cursor::new(&mut out);
+        let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, 85);
+        rgb.write_with_encoder(enc)
+            .map_err(|e| format!("jpeg encode failed: {e}"))?;
+        return Ok((out, "image/jpeg"));
+    }
+
     let exif_info = parse_exif_metadata(bytes);
     let defect_hint = if codec == ImageCodecKind::Jpeg {
         inspect_jpeg_header_and_eoi(bytes)
@@ -1925,7 +2049,6 @@ pub fn render_oriented_image_preview(
     if exif_info.orientation > 1 {
         img = apply_exif_orientation(img, exif_info.orientation);
     }
-    let clamped_dim = max_dim.clamp(64, 2048);
     if img.width() > clamped_dim || img.height() > clamped_dim {
         img = img.resize(clamped_dim, clamped_dim, FilterType::Triangle);
     }

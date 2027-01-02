@@ -184,6 +184,7 @@ export const App: React.FC = () => {
   const toastIdRef = useRef(0);
 
   const [collectedItems, setCollectedItems] = useState<CollectedItem[]>([]);
+  const [prunedPaths, setPrunedPaths] = useState<Set<string>>(() => new Set());
   const [sizeMetric, setSizeMetric] = useState<SizeMetric>('logical');
 
   const collectedPaths = useMemo(
@@ -540,6 +541,7 @@ export const App: React.FC = () => {
             const latest = await fetchLatestSnapshot();
             if (mounted) {
               loadedSnapshotIdRef.current = latest.id;
+              setPrunedPaths(new Set());
               setSnapshot(latest);
             }
           } catch {
@@ -571,6 +573,7 @@ export const App: React.FC = () => {
             loadedSnapshotIdRef.current = snap.id;
             setSunburstFocusPath(null);
             setTreemapFocusPath(null);
+            setPrunedPaths(new Set());
             setSnapshot(snap);
             if (finishedScan) {
               const msg = `Scan complete: ${snap.total_files.toLocaleString()} files (${formatBytes(snap.total_bytes)})`;
@@ -605,6 +608,7 @@ export const App: React.FC = () => {
       loadedSnapshotIdRef.current = snap.id;
       setSunburstFocusPath(null);
       setTreemapFocusPath(null);
+      setPrunedPaths(new Set());
       setSnapshot(snap);
       setCurrentTab('treemap');
     } catch (err: unknown) {
@@ -712,6 +716,11 @@ export const App: React.FC = () => {
     (removedPaths: string[], freedBytes: number, action: CollectorAction) => {
       const removedSet = new Set(removedPaths);
       setCollectedItems((prev) => prev.filter((item) => !removedSet.has(item.path)));
+      setPrunedPaths((prev) => {
+        const next = new Set(prev);
+        for (const p of removedPaths) next.add(p);
+        return next;
+      });
       setSnapshot((prev) => prunePathsFromSnapshot(prev, removedPaths));
       const verb = action === 'trash' ? `Moved to ${product.trash_label}` : 'Deleted';
       setCollectorNotice(
@@ -724,6 +733,11 @@ export const App: React.FC = () => {
 
   const handleDuplicatePathsRemoved = useCallback(
     (removedPaths: string[]) => {
+      setPrunedPaths((prev) => {
+        const next = new Set(prev);
+        for (const p of removedPaths) next.add(p);
+        return next;
+      });
       setSnapshot((prev) => prunePathsFromSnapshot(prev, removedPaths));
       refreshVolumes();
     },
@@ -950,6 +964,8 @@ export const App: React.FC = () => {
           {!isZeroStateLiveAnalyze && currentTab === 'files' && (
             <FileList
               rootNode={snapshot?.root || null}
+              snapshotId={snapshot?.id}
+              prunedPaths={prunedPaths}
               product={product}
               initialExt={fileExtFilter}
               onOpenInSunburst={handleOpenInSunburst}

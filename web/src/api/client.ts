@@ -10,6 +10,8 @@ import type {
   DuplicateReport,
   DuplicatesRequest,
   FileNode,
+  FilesPageQuery,
+  FilesPageResponse,
   JournalEntry,
   KeepPolicy,
   MediaCapabilities,
@@ -106,6 +108,28 @@ export async function fetchSubtree(path: string, snapshotId?: string): Promise<F
   if (!res.ok) throw await errorFrom(res, 'Failed to load folder subtree');
   const node: FileNode = await res.json();
   return hydrateNodePaths(node, path);
+}
+
+export async function fetchFilesPage(
+  query: FilesPageQuery = {},
+  signal?: AbortSignal,
+): Promise<FilesPageResponse> {
+  const params = new URLSearchParams();
+  if (query.snapshot_id) params.set('snapshot_id', query.snapshot_id);
+  if (query.q) params.set('q', query.q);
+  if (query.ext) params.set('ext', query.ext);
+  if (query.min_bytes && query.min_bytes > 0) params.set('min_bytes', String(query.min_bytes));
+  if (query.min_age_days && query.min_age_days > 0) {
+    params.set('min_age_days', String(query.min_age_days));
+  }
+  if (query.sort) params.set('sort', query.sort);
+  if (query.dir) params.set('dir', query.dir);
+  if (query.limit !== undefined) params.set('limit', String(query.limit));
+  if (query.offset !== undefined && query.offset > 0) params.set('offset', String(query.offset));
+  const qs = params.toString();
+  const res = await api(qs ? `/api/files?${qs}` : '/api/files', { signal });
+  if (!res.ok) throw await errorFrom(res, 'Failed to load files');
+  return res.json();
 }
 
 export async function revealPath(path: string): Promise<void> {

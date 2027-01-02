@@ -15,10 +15,10 @@ use dirstat_scan::platform::{
     strip_extended_win_path, to_extended_win_path,
 };
 use dirstat_scan::remediate::{CollectorAction, remediate_collector_paths};
-use dirstat_scan::tree::join_display_path;
+use dirstat_scan::tree::{NodeId, ScanTree, join_display_path};
 use dirstat_scan::tree_json::{MAX_CHILDREN_PER_DIR, write_subtree_json};
 use dirstat_scan::volumes::{discover_volumes, lexical_clean};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::auth::{AuthManager, MIN_PASSWORD_LEN, client_ip_from_request};
@@ -115,6 +115,303 @@ pub(super) async fn handle_tree_subtree(
         move |writer| write_subtree_json(writer, &snap, &target_path, max_children, Some(depth)),
     )
     .await
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(super) struct FilesQuery {
+    pub snapshot_id: Option<String>,
+    pub q: Option<String>,
+    pub ext: Option<String>,
+    pub min_bytes: Option<u64>,
+    pub min_age_days: Option<u64>,
+    pub sort: Option<String>,
+    pub dir: Option<String>,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct FileListItem {
+    name: String,
+    path: String,
+    is_dir: bool,
+    size: u64,
+    allocated: u64,
+    mtime: i64,
+    ext: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    is_recycle: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    is_syno_meta: bool,
+}
+
+#[derive(Serialize)]
+struct FilesPageResponse {
+    snapshot_id: String,
+    total_matches: usize,
+    total_bytes: u64,
+    has_more: bool,
+    items: Vec<FileListItem>,
+}
+
+#[derive(Clone, Copy)]
+enum FilesSort {
+    Size,
+    Allocated,
+    Mtime,
+    Name,
+    Ext,
+}
+
+fn cmp_str_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.chars().flat_map(char::to_lowercase))
+        .then_with(|| a.cmp(b))
+}
+
+fn display_path_for_node(tree: &ScanTree, root_path: &str, id: NodeId) -> String {
+    let mut chain = Vec::new();
+    let mut cur = id;
+    while let Some(node) = tree.get(cur) {
+        if cur == tree.root_id() || node.parent().is_none() {
+            break;
+        }
+        chain.push(cur);
+        cur = node.parent().expect("checked above");
+    }
+    let mut path = root_path.to_string();
+    for nid in chain.into_iter().rev() {
+        let name = tree.name_lossy(nid);
+        path = join_display_path(&path, &name);
+    }
+    path
+}
+
+fn query_snapshot_files(snap: &ScanSnapshot, q: &FilesQuery) -> FilesPageResponse {
+    let limit = q.limit.unwrap_or(200).clamp(1, 2000);
+    let offset = q.offset.unwrap_or(0);
+    let min_bytes = q.min_bytes.unwrap_or(0);
+    let min_age_days = q.min_age_days.unwrap_or(0);
+    let cutoff_sec = if min_age_days > 0 {
+        let secs = i64::try_from(min_age_days)
+            .unwrap_or(i64::MAX / 86_400)
+            .saturating_mul(86_400);
+        Some(now_unix_secs().saturating_sub(secs))
+    } else {
+        None
+    };
+
+    let q_lower =
+        q.q.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+    let q_has_sep = q_lower
+        .as_deref()
+        .is_some_and(|s| s.contains('/') || s.contains('\\'));
+
+    let ext_filter = q
+        .ext
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            let lower = raw.to_lowercase();
+            if lower.starts_with('.') || lower == "[no extension]" {
+                lower
+            } else {
+                format!(".{lower}")
+            }
+        });
+
+    let sort_key = match q.sort.as_deref().unwrap_or("size") {
+        "allocated" => FilesSort::Allocated,
+        "mtime" => FilesSort::Mtime,
+        "name" => FilesSort::Name,
+        "ext" => FilesSort::Ext,
+        _ => FilesSort::Size,
+    };
+    let asc = match q.dir.as_deref() {
+        Some(d) if d.eq_ignore_ascii_case("asc") => true,
+        Some(d) if d.eq_ignore_ascii_case("desc") => false,
+        _ => matches!(sort_key, FilesSort::Name | FilesSort::Ext),
+    };
+
+    let tree = &snap.tree;
+    if tree.is_empty() {
+        return FilesPageResponse {
+            snapshot_id: snap.id.clone(),
+            total_matches: 0,
+            total_bytes: 0,
+            has_more: false,
+            items: Vec::new(),
+        };
+    }
+
+    let mut matched: Vec<NodeId> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    if let Some(ref needle) = q_lower {
+        let sep = if snap.root_path.contains('\\') && !snap.root_path.starts_with('/') {
+            '\\'
+        } else {
+            '/'
+        };
+        let normalized_needle = if q_has_sep {
+            if sep == '\\' {
+                needle.replace('/', "\\")
+            } else {
+                needle.replace('\\', "/")
+            }
+        } else {
+            needle.clone()
+        };
+        let mut stack = vec![(tree.root_id(), snap.root_path.to_lowercase())];
+        while let Some((dir_id, dir_lower)) = stack.pop() {
+            let dir_matches = !q_has_sep && dir_lower.contains(normalized_needle.as_str());
+            for &cid in tree.children(dir_id) {
+                let node = tree.node(cid);
+                if node.is_dir() {
+                    let child_name_lower = tree.name_lossy(cid).to_lowercase();
+                    let child_dir_lower = join_display_path(&dir_lower, &child_name_lower);
+                    stack.push((cid, child_dir_lower));
+                    continue;
+                }
+                if node.size < min_bytes {
+                    continue;
+                }
+                if let Some(cutoff) = cutoff_sec
+                    && (node.mtime <= 0 || node.mtime > cutoff)
+                {
+                    continue;
+                }
+                if let Some(ref want_ext) = ext_filter
+                    && tree.ext(cid) != *want_ext
+                {
+                    continue;
+                }
+                let text_hit = if dir_matches {
+                    true
+                } else {
+                    let name_lower = tree.name_lossy(cid).to_lowercase();
+                    if name_lower.contains(normalized_needle.as_str()) {
+                        true
+                    } else if q_has_sep {
+                        let full = if dir_lower.ends_with('/') || dir_lower.ends_with('\\') {
+                            format!("{dir_lower}{name_lower}")
+                        } else {
+                            format!("{dir_lower}{sep}{name_lower}")
+                        };
+                        full.contains(normalized_needle.as_str())
+                    } else {
+                        false
+                    }
+                };
+                if text_hit {
+                    matched.push(cid);
+                    total_bytes = total_bytes.saturating_add(node.size);
+                }
+            }
+        }
+    } else {
+        for idx in 0..tree.len() {
+            let id = NodeId(idx as u32);
+            let node = tree.node(id);
+            if node.is_dir() {
+                continue;
+            }
+            if node.size < min_bytes {
+                continue;
+            }
+            if let Some(cutoff) = cutoff_sec
+                && (node.mtime <= 0 || node.mtime > cutoff)
+            {
+                continue;
+            }
+            if let Some(ref want_ext) = ext_filter
+                && tree.ext(id) != *want_ext
+            {
+                continue;
+            }
+            matched.push(id);
+            total_bytes = total_bytes.saturating_add(node.size);
+        }
+    }
+
+    let total_matches = matched.len();
+    let start = offset.min(total_matches);
+    let end = start.saturating_add(limit).min(total_matches);
+
+    if start < end {
+        let cmp = |&a: &NodeId, &b: &NodeId| {
+            let na = tree.node(a);
+            let nb = tree.node(b);
+            let ord = match sort_key {
+                FilesSort::Size => na.size.cmp(&nb.size),
+                FilesSort::Allocated => na.allocated.cmp(&nb.allocated),
+                FilesSort::Mtime => na.mtime.cmp(&nb.mtime),
+                FilesSort::Name => cmp_str_ci(&tree.name_lossy(a), &tree.name_lossy(b)),
+                FilesSort::Ext => tree
+                    .ext(a)
+                    .cmp(&tree.ext(b))
+                    .then_with(|| cmp_str_ci(&tree.name_lossy(a), &tree.name_lossy(b))),
+            };
+            let directed = if asc { ord } else { ord.reverse() };
+            directed.then_with(|| a.0.cmp(&b.0))
+        };
+        if end < total_matches {
+            matched.select_nth_unstable_by(end, cmp);
+        }
+        matched[..end].sort_unstable_by(cmp);
+    }
+
+    let items = matched[start..end]
+        .iter()
+        .map(|&id| {
+            let node = tree.node(id);
+            FileListItem {
+                name: tree.name_lossy(id).into_owned(),
+                path: display_path_for_node(tree, &snap.root_path, id),
+                is_dir: false,
+                size: node.size,
+                allocated: node.allocated,
+                mtime: node.mtime,
+                ext: tree.ext(id),
+                is_recycle: node.is_recycle(),
+                is_syno_meta: node.is_syno_meta(),
+            }
+        })
+        .collect();
+
+    FilesPageResponse {
+        snapshot_id: snap.id.clone(),
+        total_matches,
+        total_bytes,
+        has_more: end < total_matches,
+        items,
+    }
+}
+
+pub(super) async fn handle_files_list(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<FilesQuery>,
+) -> Response {
+    let snap = if let Some(ref id) = q.snapshot_id
+        && !id.is_empty()
+    {
+        load_snapshot_by_id(&state, id).await
+    } else {
+        load_latest_snapshot(&state).await
+    };
+    let Some(snap) = snap else {
+        return api_error(StatusCode::NOT_FOUND, "No scan result available");
+    };
+    match tokio::task::spawn_blocking(move || query_snapshot_files(&snap, &q)).await {
+        Ok(page) => axum::Json(page).into_response(),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
 }
 
 #[derive(Deserialize)]

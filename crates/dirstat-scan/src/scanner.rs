@@ -1518,7 +1518,9 @@ fn run_worker(worker_id: u16, arena: &mut WorkerArena, queue: &WorkQueue, ctx: &
         }
         dir_counter = dir_counter.wrapping_add(1);
 
+        #[allow(unused_mut)]
         let mut scan_res: Option<DirScanResult> = None;
+        #[allow(unused_mut)]
         let mut access_err: Option<String> = None;
 
         #[cfg(target_os = "macos")]
@@ -3052,17 +3054,14 @@ fn scan_dir_windows_bulk(
                     let entry_path = item.path.join(&os_name);
                     let name_lossy = os_name.to_string_lossy();
                     let mut skip = false;
-                    if ctx.opts.skip_snapshots && is_snapshot_dir_name(&name_lossy) {
-                        skip = true;
-                    } else if !ctx.opts.scan_dsm_internals && is_known_dsm_internal_dir(&name_lossy)
+                    if (ctx.opts.skip_snapshots && is_snapshot_dir_name(&name_lossy))
+                        || (!ctx.opts.scan_dsm_internals && is_known_dsm_internal_dir(&name_lossy))
+                        || (ctx.opts.one_filesystem
+                            && should_skip_mount_boundary(&entry_path, 0, ctx.root_dev, ctx.mounts))
                     {
                         skip = true;
                     } else if has_excluder && ctx.excluder.matches(&entry_path, &name_lossy) {
                         arena.skipped_dirs.push((item.worker_id, item.local_idx));
-                        skip = true;
-                    } else if ctx.opts.one_filesystem
-                        && should_skip_mount_boundary(&entry_path, 0, ctx.root_dev, ctx.mounts)
-                    {
                         skip = true;
                     }
 

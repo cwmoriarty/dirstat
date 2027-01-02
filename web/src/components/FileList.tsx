@@ -14,11 +14,13 @@ import {
   Terminal,
 } from 'lucide-react';
 import { CollectedItem, FileNode, ProductProfile } from '../types';
-import { formatBytes, getExtensionColor, revealPath } from '../api/client';
+import { fetchFilesPage, formatBytes, getExtensionColor, revealPath } from '../api/client';
 import { ContextMenu, isMacPlatform, type ContextMenuItem, type ContextMenuState } from './ContextMenu';
 
 interface FileListProps {
   rootNode: FileNode | null;
+  snapshotId?: string;
+  prunedPaths?: Set<string>;
   product?: ProductProfile;
   initialExt?: string;
   onOpenInSunburst?: (path: string) => void;
@@ -33,6 +35,20 @@ interface FileListProps {
 
 type SortKey = 'name' | 'ext' | 'size' | 'allocated' | 'mtime';
 
+const FILES_PAGE_SIZE = 200;
+
+function isPathPruned(path: string, pruned?: Set<string>): boolean {
+  if (!pruned || pruned.size === 0) return false;
+  if (pruned.has(path)) return true;
+  for (const removed of pruned) {
+    const base = removed.replace(/[\\/]+$/, '');
+    if (path.startsWith(`${base}/`) || path.startsWith(`${base}\\`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function parentDirectoryOf(path: string): string | null {
   const cleaned = path.replace(/[\\/]+$/, '');
   const idx = Math.max(cleaned.lastIndexOf('/'), cleaned.lastIndexOf('\\'));
@@ -44,6 +60,8 @@ function parentDirectoryOf(path: string): string | null {
 
 export const FileList: React.FC<FileListProps> = ({
   rootNode,
+  snapshotId,
+  prunedPaths,
   product,
   initialExt,
   onOpenInSunburst,
@@ -57,21 +75,163 @@ export const FileList: React.FC<FileListProps> = ({
 }) => {
   const [filterText, setFilterText] = useState('');
   const [extFilter, setExtFilter] = useState(initialExt || '');
+  const [debouncedFilter, setDebouncedFilter] = useState('');
+  const [debouncedExt, setDebouncedExt] = useState(initialExt || '');
   const [minSizeMB, setMinSizeMB] = useState<number>(0);
   const [minAgeDays, setMinAgeDays] = useState<number>(0);
-  const [limit, setLimit] = useState(200);
+  const [limit, setLimit] = useState(FILES_PAGE_SIZE);
   const [sortBy, setSortBy] = useState<SortKey>('size');
   const [sortAsc, setSortAsc] = useState(false);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const rowRefs = useRef<Map<string, HTMLTableRowElement>>(new Map());
 
+  const [serverItems, setServerItems] = useState<FileNode[]>([]);
+  const [serverTotal, setServerTotal] = useState(0);
+  const [serverBytes, setServerBytes] = useState(0);
+  const [serverHasMore, setServerHasMore] = useState(false);
+  const [serverLoading, setServerLoading] = useState(false);
+  const [serverLoadingMore, setServerLoadingMore] = useState(false);
+  const [serverFailed, setServerFailed] = useState(false);
+  const loadMoreAbortRef = useRef<AbortController | null>(null);
+
   useEffect(() => {
     if (initialExt !== undefined) {
       setExtFilter(initialExt);
-      setLimit(200);
+      setDebouncedExt(initialExt);
+      setLimit(FILES_PAGE_SIZE);
     }
   }, [initialExt]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedFilter(filterText);
+      setDebouncedExt(extFilter);
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [filterText, extFilter]);
+
+  const useServerQuery = Boolean(snapshotId) && !serverFailed;
+
+  useEffect(() => {
+    setServerFailed(false);
+  }, [snapshotId]);
+
+  useEffect(() => {
+    if (!snapshotId) {
+      setServerItems([]);
+      setServerTotal(0);
+      setServerBytes(0);
+      setServerHasMore(false);
+      return;
+    }
+    loadMoreAbortRef.current?.abort();
+    loadMoreAbortRef.current = null;
+    const controller = new AbortController();
+    setServerLoading(true);
+    setServerLoadingMore(false);
+
+    fetchFilesPage(
+      {
+        snapshot_id: snapshotId,
+        q: debouncedFilter.trim() || undefined,
+        ext: debouncedExt.trim() || undefined,
+        min_bytes: minSizeMB > 0 ? minSizeMB * 1024 * 1024 : undefined,
+        min_age_days: minAgeDays > 0 ? minAgeDays : undefined,
+        sort: sortBy,
+        dir: sortAsc ? 'asc' : 'desc',
+        limit: FILES_PAGE_SIZE,
+        offset: 0,
+      },
+      controller.signal,
+    )
+      .then((page) => {
+        if (controller.signal.aborted) return;
+        setServerItems(page.items);
+        setServerTotal(page.total_matches);
+        setServerBytes(page.total_bytes);
+        setServerHasMore(page.has_more);
+        setServerFailed(false);
+      })
+      .catch((err: unknown) => {
+        if (controller.signal.aborted) return;
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        setServerFailed(true);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setServerLoading(false);
+      });
+
+    return () => {
+      controller.abort();
+      loadMoreAbortRef.current?.abort();
+      loadMoreAbortRef.current = null;
+    };
+  }, [snapshotId, debouncedFilter, debouncedExt, minSizeMB, minAgeDays, sortBy, sortAsc]);
+
+  const handleLoadMore = useCallback(() => {
+    if (!useServerQuery || !snapshotId) {
+      setLimit((l) => l + FILES_PAGE_SIZE);
+      return;
+    }
+    if (serverLoadingMore || !serverHasMore) return;
+    loadMoreAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadMoreAbortRef.current = controller;
+    setServerLoadingMore(true);
+
+    fetchFilesPage(
+      {
+        snapshot_id: snapshotId,
+        q: debouncedFilter.trim() || undefined,
+        ext: debouncedExt.trim() || undefined,
+        min_bytes: minSizeMB > 0 ? minSizeMB * 1024 * 1024 : undefined,
+        min_age_days: minAgeDays > 0 ? minAgeDays : undefined,
+        sort: sortBy,
+        dir: sortAsc ? 'asc' : 'desc',
+        limit: FILES_PAGE_SIZE,
+        offset: serverItems.length,
+      },
+      controller.signal,
+    )
+      .then((page) => {
+        if (controller.signal.aborted) return;
+        setServerItems((prev) => {
+          const seen = new Set(prev.map((f) => f.path));
+          const merged = [...prev];
+          for (const item of page.items) {
+            if (!seen.has(item.path)) {
+              seen.add(item.path);
+              merged.push(item);
+            }
+          }
+          return merged;
+        });
+        setServerTotal(page.total_matches);
+        setServerBytes(page.total_bytes);
+        setServerHasMore(page.has_more);
+      })
+      .catch((err: unknown) => {
+        if (controller.signal.aborted) return;
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        setServerFailed(true);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setServerLoadingMore(false);
+      });
+  }, [
+    debouncedExt,
+    debouncedFilter,
+    minAgeDays,
+    minSizeMB,
+    serverHasMore,
+    serverItems.length,
+    serverLoadingMore,
+    snapshotId,
+    sortAsc,
+    sortBy,
+    useServerQuery,
+  ]);
 
   const handleCopyPath = useCallback(
     (path: string) => {
@@ -82,7 +242,7 @@ export const FileList: React.FC<FileListProps> = ({
   );
 
   const allFiles = useMemo(() => {
-    if (!rootNode) return [];
+    if (useServerQuery || !rootNode) return [];
     const list: FileNode[] = [];
     const stack: FileNode[] = [rootNode];
     while (stack.length) {
@@ -95,12 +255,13 @@ export const FileList: React.FC<FileListProps> = ({
     }
     list.sort((a, b) => b.size - a.size);
     return list;
-  }, [rootNode]);
+  }, [rootNode, useServerQuery]);
 
   const deferredFilter = useDeferredValue(filterText);
   const deferredExt = useDeferredValue(extFilter);
 
-  const { matchedFiles, matchedBytes } = useMemo(() => {
+  const { matchedFiles, matchedBytes: localMatchedBytes } = useMemo(() => {
+    if (useServerQuery) return { matchedFiles: [] as FileNode[], matchedBytes: 0 };
     const minBytes = minSizeMB * 1024 * 1024;
     const cutoffSec = minAgeDays > 0 ? Math.floor(Date.now() / 1000) - minAgeDays * 86400 : 0;
     const normFilter = deferredFilter.trim().toLowerCase();
@@ -150,18 +311,65 @@ export const FileList: React.FC<FileListProps> = ({
       return sortAsc ? cmp : -cmp;
     });
     return { matchedFiles: sorted, matchedBytes: bytes };
-  }, [allFiles, deferredFilter, deferredExt, minSizeMB, minAgeDays, sortBy, sortAsc]);
+  }, [allFiles, deferredFilter, deferredExt, minSizeMB, minAgeDays, sortBy, sortAsc, useServerQuery]);
 
-  const visibleFiles = useMemo(() => matchedFiles.slice(0, limit), [matchedFiles, limit]);
-  const totalMatches = matchedFiles.length;
+  const { visibleFiles, totalMatches, matchedBytes, hasMore } = useMemo(() => {
+    if (!useServerQuery) {
+      const slice = matchedFiles.slice(0, limit);
+      return {
+        visibleFiles: slice,
+        totalMatches: matchedFiles.length,
+        matchedBytes: localMatchedBytes,
+        hasMore: matchedFiles.length > slice.length,
+      };
+    }
+    if (!prunedPaths || prunedPaths.size === 0) {
+      return {
+        visibleFiles: serverItems,
+        totalMatches: serverTotal,
+        matchedBytes: serverBytes,
+        hasMore: serverHasMore,
+      };
+    }
+    let removedCount = 0;
+    let removedBytes = 0;
+    const filtered: FileNode[] = [];
+    for (const item of serverItems) {
+      if (isPathPruned(item.path, prunedPaths)) {
+        removedCount += 1;
+        removedBytes += item.size;
+      } else {
+        filtered.push(item);
+      }
+    }
+    return {
+      visibleFiles: filtered,
+      totalMatches: Math.max(filtered.length, serverTotal - removedCount),
+      matchedBytes: Math.max(0, serverBytes - removedBytes),
+      hasMore: serverHasMore,
+    };
+  }, [
+    limit,
+    localMatchedBytes,
+    matchedFiles,
+    prunedPaths,
+    serverBytes,
+    serverHasMore,
+    serverItems,
+    serverTotal,
+    useServerQuery,
+  ]);
+
   const hasActiveFilters = Boolean(filterText || extFilter || minSizeMB > 0 || minAgeDays > 0);
 
   const handleResetFilters = () => {
     setFilterText('');
     setExtFilter('');
+    setDebouncedFilter('');
+    setDebouncedExt('');
     setMinSizeMB(0);
     setMinAgeDays(0);
-    setLimit(200);
+    setLimit(FILES_PAGE_SIZE);
   };
 
   const handleSort = (col: SortKey) => {
@@ -447,7 +655,9 @@ export const FileList: React.FC<FileListProps> = ({
           </button>
         )}
         <span className="text-muted tabular" style={{ fontSize: '12px' }}>
-          {visibleFiles.length.toLocaleString()} / {totalMatches.toLocaleString()} · {formatBytes(matchedBytes)}
+          {serverLoading && visibleFiles.length === 0
+            ? 'Loading…'
+            : `${visibleFiles.length.toLocaleString()} / ${totalMatches.toLocaleString()} · ${formatBytes(matchedBytes)}`}
         </span>
       </div>
 
@@ -542,17 +752,18 @@ export const FileList: React.FC<FileListProps> = ({
         </table>
       </div>
 
-      {totalMatches > visibleFiles.length && (
+      {hasMore && (
         <div className="table-footer-bar">
           <span className="tabular">
-            {(totalMatches - visibleFiles.length).toLocaleString()} more
+            {Math.max(0, totalMatches - visibleFiles.length).toLocaleString()} more
           </span>
           <button
             type="button"
             className="dsm-btn dsm-btn-sm"
-            onClick={() => setLimit((l) => l + 200)}
+            disabled={serverLoadingMore}
+            onClick={handleLoadMore}
           >
-            Load 200 more
+            {serverLoadingMore ? 'Loading…' : 'Load 200 more'}
           </button>
         </div>
       )}

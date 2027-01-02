@@ -154,6 +154,11 @@ function isItemProtected(item: DuplicateItem): boolean {
   return Boolean(item.locked_keeper);
 }
 
+function isPhotosLibraryPath(path?: string): boolean {
+  if (!path) return false;
+  return /(?:^|[\\/])[^\\/]+\.photoslibrary(?:$|[\\/])/i.test(path);
+}
+
 const ImageRowThumb: React.FC<{ path: string; name: string; onClick?: () => void }> = ({
   path,
   name,
@@ -768,6 +773,12 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
     [visibleGroups, visibleLimit],
   );
 
+  const hasPhotosLibrary = useMemo(() => {
+    if (isPhotosLibraryPath(rootPath) || isPhotosLibraryPath(scopePath)) return true;
+    if (!report) return false;
+    return report.groups.some((g) => g.items.some((item) => isPhotosLibraryPath(item.path)));
+  }, [rootPath, scopePath, report]);
+
   if (!snapshotId) {
     return (
       <div className="empty-state">
@@ -1229,6 +1240,25 @@ export const DuplicatesView: React.FC<DuplicatesViewProps> = ({
             >
               <X size={14} strokeWidth={1.5} aria-hidden="true" />
             </button>
+          </div>
+        )}
+
+        {hasPhotosLibrary && (
+          <div className="access-callout" style={{ marginTop: 0 }} role="status">
+            <div className="access-callout-title">
+              <Shield size={14} strokeWidth={1.5} aria-hidden="true" />
+              <span>
+                Apple Photos libraries are locked to prevent catalog corruption. Use{' '}
+                <a
+                  href="https://cwmoriarty.com/apple-photos-dedupe/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  apple-photos-dedupe
+                </a>{' '}
+                for Photos libraries.
+              </span>
+            </div>
           </div>
         )}
 

@@ -1557,6 +1557,89 @@ fn protected_root_guards_block_os_home_windows_and_synology_paths_for_all_action
     }
 }
 
+#[test]
+fn photos_library_items_are_locked_and_blocked_from_remediation_and_collector() {
+    let tmp = TempDir::new().unwrap();
+    let photos_orig = tmp
+        .path()
+        .join("Pictures/Photos Library.photoslibrary/originals/0/IMG_0001.JPG");
+    let outside_copy = tmp.path().join("Pictures/Exports/IMG_0001.JPG");
+    fs::create_dir_all(photos_orig.parent().unwrap()).unwrap();
+    fs::create_dir_all(outside_copy.parent().unwrap()).unwrap();
+    fs::write(&photos_orig, b"same-photo-bytes").unwrap();
+    fs::write(&outside_copy, b"same-photo-bytes").unwrap();
+
+    assert!(is_inside_photos_library(&photos_orig));
+    assert!(!is_inside_photos_library(&outside_copy));
+    assert!(
+        check_protected_root_target(&photos_orig, "", "recycle")
+            .unwrap_err()
+            .contains("apple-photos-dedupe")
+    );
+
+    let mut report = DuplicateReport {
+        mode: DedupeMode::Exact,
+        groups: vec![DuplicateGroup {
+            id: "g1".to_string(),
+            kind: DedupeGroupKind::File,
+            hash: "h1".to_string(),
+            size: 16,
+            items: vec![
+                DuplicateItem::new(
+                    outside_copy.to_string_lossy().into_owned(),
+                    "IMG_0001.JPG".to_string(),
+                    16,
+                    16,
+                    100,
+                    1,
+                    1,
+                    false,
+                ),
+                DuplicateItem::new(
+                    photos_orig.to_string_lossy().into_owned(),
+                    "IMG_0001.JPG".to_string(),
+                    16,
+                    16,
+                    200,
+                    1,
+                    2,
+                    false,
+                ),
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    apply_keep_policy(&mut report, &KeepPolicy::default());
+    let photos_item = report.groups[0]
+        .items
+        .iter()
+        .find(|i| i.path.contains(".photoslibrary"))
+        .unwrap();
+    assert!(photos_item.locked_keeper);
+    assert!(photos_item.is_keeper);
+
+    let db = Database::new_unchecked_for_test(&tmp.path().join("db")).unwrap();
+    let outcome = remediate_collector_paths(
+        std::slice::from_ref(&photos_orig),
+        CollectorAction::Trash,
+        true,
+        crate::product::ProductKind::FinderStat,
+        &db,
+        &[tmp.path().to_path_buf()],
+    )
+    .unwrap();
+    assert_eq!(outcome.succeeded, 0);
+    assert_eq!(outcome.failed, 1);
+    assert!(
+        outcome.results[0]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("apple-photos-dedupe")
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn ostree_symlink_above_scan_root_is_allowed_while_symlink_inside_scan_root_is_rejected() {

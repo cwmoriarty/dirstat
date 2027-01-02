@@ -420,6 +420,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/browse", post(system::handle_browse))
         .route("/api/open-fda", post(system::handle_open_fda))
         .route("/api/tree", get(system::handle_tree_subtree))
+        .route("/api/files", get(system::handle_files_list))
         .route(
             "/api/collector/remediate",
             post(system::handle_collector_remediate),

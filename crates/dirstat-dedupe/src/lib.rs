@@ -2,5 +2,8 @@ pub mod dedupe;
 pub mod governor;
 pub mod image_dedupe;
 pub mod io_sched;
+#[cfg(target_os = "macos")]
+pub mod macos_imageio;
+pub mod mih;
 #[cfg(feature = "video-dedupe")]
 pub mod video_dedupe;

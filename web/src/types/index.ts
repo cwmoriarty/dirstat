@@ -36,6 +36,26 @@ export interface FileNode {
   error?: string;
 }
 
+export interface FilesPageQuery {
+  snapshot_id?: string;
+  q?: string;
+  ext?: string;
+  min_bytes?: number;
+  min_age_days?: number;
+  sort?: 'name' | 'ext' | 'size' | 'allocated' | 'mtime';
+  dir?: 'asc' | 'desc';
+  limit?: number;
+  offset?: number;
+}
+
+export interface FilesPageResponse {
+  snapshot_id: string;
+  total_matches: number;
+  total_bytes: number;
+  has_more: boolean;
+  items: FileNode[];
+}
+
 export interface ExtensionStat {
   ext: string;
   size: number;

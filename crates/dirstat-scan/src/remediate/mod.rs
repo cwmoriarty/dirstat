@@ -227,7 +227,7 @@ pub fn apply_keep_policy(report: &mut DuplicateReport, policy: &KeepPolicy) {
             .map(|mut item| {
                 let clean_path = lexical_clean(Path::new(&item.path));
                 let is_protected = path_matches_any(&clean_path, &protected_roots).is_some();
-                item.locked_keeper = is_protected;
+                item.locked_keeper = is_protected || is_inside_photos_library(&clean_path);
 
                 let is_recycled = item.in_recycle || has_recycle_component(&clean_path);
                 let intact = check_item_intact(&item, &clean_path, group.kind, item.size);
@@ -254,7 +254,7 @@ pub fn apply_keep_policy(report: &mut DuplicateReport, policy: &KeepPolicy) {
                     not_corrupt: !item.corrupt,
                     is_recycled,
                     intact,
-                    is_protected,
+                    is_protected: item.locked_keeper,
                     preferred_rank,
                     duration_ms,
                     pixel_area,
@@ -827,11 +827,31 @@ fn path_matches_user_home(norm_candidate: &str) -> bool {
     false
 }
 
+/// Returns `true` when `path` is an Apple Photos library bundle (`*.photoslibrary`) or any
+/// file/directory nested inside one. Mutating files directly inside `.photoslibrary` corrupts
+/// Apple Photos' SQLite catalog; users should deduplicate Photos libraries via `apple-photos-dedupe`.
+pub fn is_inside_photos_library(path: &Path) -> bool {
+    path.components().any(|comp| {
+        if let Component::Normal(seg) = comp {
+            let lower = seg.to_string_lossy().to_ascii_lowercase();
+            lower.ends_with(".photoslibrary") && lower.len() > ".photoslibrary".len()
+        } else {
+            false
+        }
+    })
+}
+
 pub(super) fn check_protected_root_target(
     clean_target: &Path,
     scan_root: &str,
     verb: &str,
 ) -> Result<(), String> {
+    if is_inside_photos_library(clean_target) {
+        return Err(format!(
+            "refusing to {verb} Apple Photos library item (use apple-photos-dedupe at https://cwmoriarty.com/apple-photos-dedupe/): {}",
+            clean_target.display()
+        ));
+    }
     let lexical_norm = normalize_guard_path(clean_target);
     if let Some(kind) = is_protected_system_path_str(&lexical_norm) {
         return Err(format!(
@@ -847,6 +867,12 @@ pub(super) fn check_protected_root_target(
     }
 
     if let Ok(canon) = fs::canonicalize(to_extended_win_path(clean_target)) {
+        if is_inside_photos_library(&canon) {
+            return Err(format!(
+                "refusing to {verb} Apple Photos library item (use apple-photos-dedupe at https://cwmoriarty.com/apple-photos-dedupe/): {}",
+                clean_target.display()
+            ));
+        }
         let canon_norm = normalize_guard_path(&canon);
         if let Some(kind) = is_protected_system_path_str(&canon_norm) {
             return Err(format!(
