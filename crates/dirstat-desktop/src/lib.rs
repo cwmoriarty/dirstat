@@ -33,6 +33,7 @@ fn bg_color_for_theme(is_dark: bool) -> (u8, u8, u8, u8) {
 }
 
 #[cfg(any(feature = "desktop", test))]
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DesktopUserEvent {
     DropPath(PathBuf),
