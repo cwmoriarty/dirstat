@@ -2819,37 +2819,65 @@ mod tests {
 
     #[test]
     fn allowed_roots_handles_macos_firmlink_equivalence_and_strict_checks() {
-        let roots = vec![PathBuf::from("/Users/alice")];
-        assert!(is_path_in_allowed_roots(
-            Path::new("/System/Volumes/Data/Users/alice/Downloads/f.zip"),
-            &roots
-        ));
-        assert!(is_path_strictly_in_allowed_roots(
-            Path::new("/System/Volumes/Data/Users/alice/Downloads/f.zip"),
-            &roots
-        ));
-        assert!(is_path_in_allowed_roots(
-            Path::new("/System/Volumes/Data/Users/alice"),
-            &roots
-        ));
-        assert!(!is_path_strictly_in_allowed_roots(
-            Path::new("/System/Volumes/Data/Users/alice"),
-            &roots
-        ));
-        assert!(!is_path_in_allowed_roots(
-            Path::new("/System/Volumes/Data/Users/alice2/f.zip"),
-            &roots
-        ));
+        #[cfg(unix)]
+        {
+            let roots = vec![PathBuf::from("/Users/alice")];
+            assert!(is_path_in_allowed_roots(
+                Path::new("/System/Volumes/Data/Users/alice/Downloads/f.zip"),
+                &roots
+            ));
+            assert!(is_path_strictly_in_allowed_roots(
+                Path::new("/System/Volumes/Data/Users/alice/Downloads/f.zip"),
+                &roots
+            ));
+            assert!(is_path_in_allowed_roots(
+                Path::new("/System/Volumes/Data/Users/alice"),
+                &roots
+            ));
+            assert!(!is_path_strictly_in_allowed_roots(
+                Path::new("/System/Volumes/Data/Users/alice"),
+                &roots
+            ));
+            assert!(!is_path_in_allowed_roots(
+                Path::new("/System/Volumes/Data/Users/alice2/f.zip"),
+                &roots
+            ));
 
-        let data_roots = vec![PathBuf::from("/System/Volumes/Data/Users/alice")];
-        assert!(is_path_in_allowed_roots(
-            Path::new("/Users/alice/Documents/a.txt"),
-            &data_roots
-        ));
-        assert!(!is_path_strictly_in_allowed_roots(
-            Path::new("/Users/alice"),
-            &data_roots
-        ));
+            let data_roots = vec![PathBuf::from("/System/Volumes/Data/Users/alice")];
+            assert!(is_path_in_allowed_roots(
+                Path::new("/Users/alice/Documents/a.txt"),
+                &data_roots
+            ));
+            assert!(!is_path_strictly_in_allowed_roots(
+                Path::new("/Users/alice"),
+                &data_roots
+            ));
+        }
+
+        #[cfg(windows)]
+        {
+            let roots = vec![PathBuf::from(r"C:\Users\Alice")];
+            assert!(is_path_in_allowed_roots(
+                Path::new(r"c:\users\alice\Downloads\f.zip"),
+                &roots
+            ));
+            assert!(is_path_strictly_in_allowed_roots(
+                Path::new(r"C:\Users\Alice\Downloads\f.zip"),
+                &roots
+            ));
+            assert!(is_path_in_allowed_roots(
+                Path::new(r"c:\users\alice"),
+                &roots
+            ));
+            assert!(!is_path_strictly_in_allowed_roots(
+                Path::new(r"c:\users\alice"),
+                &roots
+            ));
+            assert!(!is_path_in_allowed_roots(
+                Path::new(r"C:\Users\Alice2\f.zip"),
+                &roots
+            ));
+        }
     }
 
     #[test]

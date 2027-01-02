@@ -2908,7 +2908,7 @@ fn windows_file_alloc(
     // Query NTFS file identity and link count for files >= 64 KiB or inside hardlink-heavy
     // Windows system directories (`WinSxS`, `System32`, `ProgramData`) using a metadata-only
     // handle (desired_access = 0).
-    let (dev, ino, nlink) = if logical_size >= 65_536 || check_hardlinks_all {
+    let (dev, ino, nlink) = if logical_size >= 16_384 || check_hardlinks_all {
         crate::platform::file_dev_ino_nlink(path, meta).unwrap_or((0, 0, 1))
     } else {
         (0, 0, 1)
@@ -3054,8 +3054,15 @@ fn scan_dir_windows_bulk(
                     let entry_path = item.path.join(&os_name);
                     let name_lossy = os_name.to_string_lossy();
                     let mut skip = false;
-                    if (ctx.opts.skip_snapshots && is_snapshot_dir_name(&name_lossy))
-                        || (!ctx.opts.scan_dsm_internals && is_known_dsm_internal_dir(&name_lossy))
+                    if ctx.opts.skip_snapshots && is_snapshot_dir_name(&name_lossy) {
+                        if ctx.opts.product == ProductKind::SynDirStat
+                            && ctx.opts.scan_dsm_internals
+                        {
+                            arena.snapshot_roots.push(entry_path.clone());
+                        }
+                        skip = true;
+                    } else if (!ctx.opts.scan_dsm_internals
+                        && is_known_dsm_internal_dir(&name_lossy))
                         || (ctx.opts.one_filesystem
                             && should_skip_mount_boundary(&entry_path, 0, ctx.root_dev, ctx.mounts))
                     {
@@ -3110,7 +3117,7 @@ fn scan_dir_windows_bulk(
                     let needs_compressed = !is_cloud
                         && (attrs & (FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_COMPRESSED)) != 0;
                     let needs_hardlink =
-                        !is_cloud && (logical_size >= 65_536 || check_hardlinks_all);
+                        !is_cloud && (logical_size >= 16_384 || check_hardlinks_all);
                     let entry_path = if has_excluder || needs_compressed || needs_hardlink {
                         Some(item.path.join(&os_name))
                     } else {
