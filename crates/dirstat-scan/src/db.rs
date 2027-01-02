@@ -1616,15 +1616,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::new(dir.path()).unwrap();
 
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(1_800_000_000);
+        let base_unix = now_unix - 12 * 3600;
+
         for i in 0..5 {
-            let ts = format!("2026-12-03T1{i}:00:00Z");
+            let ts = crate::models::unix_to_rfc3339(base_unix + (i as i64) * 3600);
             let tree = build_sample_tree(&[("sub", true, (i + 1) as u64 * 100, 100)]);
             let snap = make_sample_snapshot(&format!("s-{i}"), &ts, "/volume1/media", tree);
             db.save_snapshot(&snap).unwrap();
         }
+        let other_ts = crate::models::unix_to_rfc3339(base_unix + 6 * 3600);
         let other = make_sample_snapshot(
             "other-1",
-            "2026-12-03T19:00:00Z",
+            &other_ts,
             "/volume1/docs",
             build_sample_tree(&[("doc.pdf", false, 50, 100)]),
         );

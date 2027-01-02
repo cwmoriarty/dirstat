@@ -183,6 +183,7 @@ pub(super) fn compute_scan_estimate_with_platform(
         let Some(anc) = ancestor else {
             break;
         };
+        #[allow(unused_mut)]
         let mut candidates = vec![anc.to_path_buf()];
         #[cfg(target_os = "macos")]
         {
